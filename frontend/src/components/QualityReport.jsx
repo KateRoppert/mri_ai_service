@@ -92,9 +92,15 @@ const QualityReport = ({ runId, visible, onClose }) => {
   /**
    * Создаём элементы Collapse для каждого отчёта
    */
+  // Сколько исследований в прогоне требуют повторной съёмки. `suitable`
+  // приходит только из новых отчётов, поэтому сравнение строгое: отсутствие
+  // заключения — это не «требуется повторная съёмка».
+  const rescanCount = reports.filter((r) => r.suitable === false).length;
+
   const collapseItems = reports.map((report, index) => {
     const qualityConfig = getQualityConfig(report.quality_category);
-    
+    const needsRescan = report.suitable === false;
+
     return {
       key: index.toString(),
       label: (
@@ -103,10 +109,28 @@ const QualityReport = ({ runId, visible, onClose }) => {
           <Tag color={qualityConfig.color} icon={qualityConfig.icon}>
             {qualityConfig.text} ({report.quality_score.toFixed(1)}/100)
           </Tag>
+          {/* Видно в списке, без раскрытия каждого отчёта по очереди */}
+          {needsRescan && (
+            <Tag color="error" icon={<CloseCircleOutlined />}>
+              Повторная съёмка
+            </Tag>
+          )}
         </Space>
       ),
       children: (
         <div>
+          {/* Заключение о пригодности и рекомендация оператору.
+              Отчёты, посчитанные до их появления, заключения не несут. */}
+          {report.conclusion && (
+            <Alert
+              type={needsRescan ? 'error' : 'success'}
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={report.conclusion}
+              description={report.recommendation || null}
+            />
+          )}
+
           {/* Основная информация */}
           <Row gutter={16} style={{ marginBottom: 16 }}>
             <Col span={8}>
@@ -192,7 +216,7 @@ const QualityReport = ({ runId, visible, onClose }) => {
 
       {error && (
         <Alert
-          title="Ошибка"
+          message="Ошибка"
           description={error}
           type="error"
           showIcon
@@ -202,12 +226,17 @@ const QualityReport = ({ runId, visible, onClose }) => {
       {reports.length > 0 && !loading && (
         <>
           <Alert
-            type="info"
+            type={rescanCount > 0 ? 'warning' : 'info'}
             showIcon
             style={{ marginBottom: 16 }}
+            message={
+              rescanCount > 0
+                ? `Рекомендована повторная съёмка: ${rescanCount} из ${total}`
+                : null
+            }
             description={`Обработано ${total} файлов. Раскройте каждый для просмотра детальных метрик качества.`}
           />
-          
+
           <Collapse 
             items={collapseItems}
             defaultActiveKey={['0']}  // Первый отчёт раскрыт по умолчанию

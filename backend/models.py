@@ -398,6 +398,14 @@ class QualityReportResponse(BaseModel):
     quality_category: QualityCategory = Field(..., description="Категория качества")
     quality_category_ru: str = Field(..., description="Категория качества на русском")
     metrics: QualityMetrics = Field(..., description="Подробные метрики")
+    # Verdict fields (stage 04 `quality_verdict`). Optional on purpose: runs
+    # processed before they existed must keep opening, so an old report
+    # without them is valid and simply carries no verdict.
+    suitable: Optional[bool] = Field(
+        None, description="Заключение о пригодности для дальнейшего анализа")
+    conclusion: str = Field("", description="Заключение о пригодности, текстом")
+    recommendation: str = Field(
+        "", description="Рекомендация оператору; пусто, если ничего не требуется")
 
 class QualityReportListResponse(BaseModel):
     total: int
