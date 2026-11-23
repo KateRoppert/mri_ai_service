@@ -75,6 +75,8 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
 - `configs/lesion_types.yaml` — required modalities + reference + reports
 - `configs/services.yaml` — URL сегментационных сервисов (docker DNS)
 - `configs/kappa_datasets.yaml` — Kappa dataset id по lesion_type
+- `configs/roles.yaml` — логин Kappa → роль (`radiologist` / `expert`), ПМИ таблица 18
+- `configs/quality_config.yaml` — пороги оценки качества, откалиброваны по клинической выборке
 - `backend/schema.sql` — SQLite-схема (не Postgres/Mongo)
 - `backend/data/` — volume: `brain_lesion.db` создаётся при первом запуске
 - `docs/SPEC.md` — MAS-рефакторинг; актуальный статус — `ROADMAP.md`
@@ -132,6 +134,14 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
   `preprocessing_versions` в БД; `configs/preprocessing_versions.json` только
   читается, писать в него из приложения нельзя (он в гите, `configs/`
   смонтирован на запись).
+- **Роли проверяются на сервере, а не только в интерфейсе.** Экспертные
+  эндпоинты (правка масок, открытие в Slicer, голосование валидации) зовут
+  `roles.require_expert(session_id)` первой строкой: 401 — сессии нет, 403 —
+  роль не та. Роль берётся по логину Kappa из `configs/roles.yaml`, у самой
+  Kappa понятия наших ролей нет (`userTypeId` — про её модель). Всё
+  непонятное — нет файла, битый YAML, опечатка в роли, незнакомый логин —
+  даёт `radiologist`, то есть наименьшие права. Файл читается на каждый
+  запрос, правка роли работает без перезапуска.
 - **Реестр пациентов — одна строка на (исследование, датасет Kappa).** Не на
   исследование: один человек в двух датасетах — это две записи со своими
   `kappa_entity_id` (KI-084). Искать сущность надо с датасетом

@@ -2,7 +2,7 @@
  * Главный компонент приложения
  */
 import { useState, useEffect, useRef } from 'react';
-import { Layout, Typography, Space, Divider, Tabs, Card, Button, Alert, Modal, message } from 'antd';
+import { Layout, Typography, Space, Divider, Tabs, Card, Button, Alert, Modal, message, Tag } from 'antd';
 import { RocketOutlined, HistoryOutlined, LogoutOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import KappaLogin from './components/KappaLogin';
 import PipelineForm from './components/PipelineForm';
@@ -335,6 +335,13 @@ function App() {
             <Text style={{ color: 'white', whiteSpace: 'nowrap' }}>
               {kappaSession.first_name} {kappaSession.last_name}
             </Text>
+            {/* Роль видна сразу: по ней отличается набор доступных действий
+                (ПМИ, таблица 18). */}
+            {kappaSession.role_ru && (
+              <Tag color={kappaSession.role === 'expert' ? 'gold' : 'blue'}>
+                {kappaSession.role_ru}
+              </Tag>
+            )}
             <Button
               icon={<LogoutOutlined />}
               onClick={handleLogout}
