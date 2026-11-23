@@ -831,6 +831,25 @@ class PipelineManager:
     def _dataset_mapping_path(self, output_path: str) -> Path:
         return Path(output_path) / "bids_organized" / "dataset_mapping.json"
 
+    def get_validation_errors(self, output_path: str) -> Optional[Dict[str, Any]]:
+        """Отчёт этапа 01 об отклонённых входных файлах.
+
+        None — отчёта нет: либо этап 01 ещё не завершён, либо прогон старше
+        самой проверки. Это не то же самое, что «отклонённых файлов нет»:
+        при пройденной проверке отчёт существует и содержит нулевой счётчик.
+        """
+        report_path = (Path(output_path) / "bids_organized"
+                       / "01_validation_errors.json")
+        if not report_path.is_file():
+            logger.info(f"Отчёт о проверке входных данных не найден: {report_path}")
+            return None
+        try:
+            with open(report_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.error(f"Отчёт о проверке входных данных не читается: {exc}")
+            return None
+
     def _build_metadata_extractor(self) -> Optional['MetadataExtractor']:
         """
         Same anonymization config stage 01 uses (configs/dicom_tags.yaml, see

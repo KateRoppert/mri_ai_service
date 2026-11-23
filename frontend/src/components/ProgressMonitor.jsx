@@ -12,6 +12,7 @@ import {
 } from '@ant-design/icons';
 import StageProgress from './StageProgress';
 import QualityReport from './QualityReport';
+import ValidationErrorsAlert from './ValidationErrorsAlert';
 import NIfTIViewer from './NIfTIViewer';
 import ClinicalReport from './ClinicalReport';
 import IncompletePatients from './IncompletePatients';
@@ -363,6 +364,9 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
         </Tag>
       }
     >
+      {/* Отклонённые входные файлы: плашки нет, если отклонять было нечего. */}
+      <ValidationErrorsAlert runId={runId} />
+
       {parentRunId && (
         <Alert
           type="info"

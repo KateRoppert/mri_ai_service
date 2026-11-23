@@ -36,6 +36,7 @@ from scripts.metadata_extractor import MetadataExtractor
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.config_loader import load_lesion_type_config, load_series_scoring_config
 from utils.dicom_file_ops import is_dicom_file, find_dicom_files, MODALITY_BIDS_SUFFIX, copy_and_anonymize_series
+from utils.dicom_validation import validate_dicom_file
 
 # Single source of truth for modalities the pipeline knows how to process.
 # Maps internal modality name → BIDS suffix used in output filenames.
@@ -1146,6 +1147,14 @@ class FileOrganizer:
         self.files_copied = 0
         self.files_would_copy = 0
         self.validation_failed = []
+        # Files refused by validate_dicom_file, with the operator-facing
+        # reason. Separate from validation_failed, which is the slice-count
+        # check on a series that WAS copied.
+        self.rejected_files: List[Dict[str, str]] = []
+        # Per source directory, how many files were deliberately refused —
+        # validate_copy subtracts these, or every patient with one broken
+        # file would be reported as a slice-count mismatch.
+        self._rejected_by_dir: Dict[str, int] = {}
         self.metadata_extractor = metadata_extractor
         self.metadata_dir = metadata_dir
         self.metadata_saved = 0
@@ -1201,6 +1210,18 @@ class FileOrganizer:
             self.logger.warning(f"No DICOM files in {source_dir}")
             return 0
 
+        # Acceptance protocol, table 19: a corrupted file gets an explicit
+        # error and is not processed further, while the valid files of the
+        # same series are processed as usual. is_dicom_file trusts the .dcm
+        # extension (KI-029), so a broken file reaches this point unexamined.
+        source_files = self._refuse_broken_files(
+            source_files, source_dir, patient_id, session_id, modality)
+        if not source_files:
+            self.logger.error(
+                f"    {patient_id}/{session_id}/{modality}: все файлы серии "
+                f"отклонены как некорректные, серия не скопирована")
+            return 0
+
         if self.dry_run:
             count = len(source_files)
             self.files_would_copy += count
@@ -1246,6 +1267,39 @@ class FileOrganizer:
             self.logger.debug(f"    Metadata saved for {patient_id}/{session_id}/{modality}")
         return success
 
+    def _refuse_broken_files(
+        self,
+        source_files: List[Path],
+        source_dir: Path,
+        patient_id: str,
+        session_id: str,
+        modality: str,
+    ) -> List[Path]:
+        """Keep the usable files; record each refusal with its reason."""
+        accepted: List[Path] = []
+        for source_file in source_files:
+            reason = validate_dicom_file(source_file)
+            if reason is None:
+                accepted.append(source_file)
+                continue
+            self.logger.error(
+                f"    {patient_id}/{session_id}/{modality}: "
+                f"{source_file.name} отклонён — {reason}")
+            self.rejected_files.append({
+                "patient_id": patient_id,
+                "session_id": session_id,
+                "modality": modality,
+                "file": source_file.name,
+                "path": str(source_file),
+                "reason": reason,
+            })
+
+        refused = len(source_files) - len(accepted)
+        if refused:
+            self._rejected_by_dir[str(source_dir)] = (
+                self._rejected_by_dir.get(str(source_dir), 0) + refused)
+        return accepted
+
     def validate_copy(
         self,
         source_dir: Path,
@@ -1265,7 +1319,10 @@ class FileOrganizer:
             # Skip validation in dry run
             return True
         
-        source_count = len(find_dicom_files(source_dir))
+        # Files refused as corrupted were never meant to be copied, so they
+        # are not a mismatch. Anything else missing still is.
+        source_count = (len(find_dicom_files(source_dir))
+                        - self._rejected_by_dir.get(str(source_dir), 0))
         # Target is always written by copy_series() with a .dcm extension —
         # only the source side can have non-.dcm/extensionless DICOM (KI-029).
         target_count = len(list(target_dir.glob("*.dcm")))
@@ -1294,6 +1351,25 @@ def save_mapping_file(mapping_data: Dict, output_dir: Path):
     mapping_file = output_dir / 'dataset_mapping.json'
     with open(mapping_file, 'w') as f:
         json.dump(mapping_data, f, indent=2)
+
+
+def save_validation_errors_report(rejected_files: List[Dict], output_dir: Path) -> Path:
+    """Write the list of refused input files beside the other stage-01 reports.
+
+    Written even when nothing was refused: an empty report states that the
+    check ran and found nothing, which is not the same as no check at all.
+    """
+    report = {
+        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'stage': '01_reorganize_folders',
+        'total_rejected': len(rejected_files),
+        'rejected_files': rejected_files,
+    }
+    report_path = output_dir / '01_validation_errors.json'
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(report_path, 'w', encoding='utf-8') as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+    return report_path
 
 
 def save_completeness_report(completeness_data: Dict, output_dir: Path) -> Path:
@@ -1414,6 +1490,13 @@ def print_summary(
     else:
         print(f"  ✗ {len(file_organizer.validation_failed)} series failed validation")
         print("    See log file for details")
+
+    rejected = getattr(file_organizer, 'rejected_files', [])
+    if not rejected:
+        print("  ✓ Все входные файлы прошли проверку корректности DICOM")
+    else:
+        print(f"  ✗ Отклонено файлов как некорректные: {len(rejected)}")
+        print("    Подробности: 01_validation_errors.json")
 
     print("\n⚡ Performance:")
     print(f"  • Total time: {total_time:.1f}s")
@@ -1548,6 +1631,7 @@ def _process_one_patient_core(
     files_before = file_organizer.files_copied
     metadata_before = file_organizer.metadata_saved
     val_failed_before = len(file_organizer.validation_failed)
+    rejected_before = len(file_organizer.rejected_files)
 
     # Group by date into sessions
     sessions = grouper.group_by_date(series_list)
@@ -1620,6 +1704,7 @@ def _process_one_patient_core(
     patient_data['files_copied'] = file_organizer.files_copied - files_before
     patient_data['metadata_saved'] = file_organizer.metadata_saved - metadata_before
     patient_data['validation_failed'] = list(file_organizer.validation_failed[val_failed_before:])
+    patient_data['rejected_files'] = list(file_organizer.rejected_files[rejected_before:])
 
     return patient_data
 
@@ -1970,6 +2055,7 @@ def run_sequential(
         patient_data.pop('files_copied', None)
         patient_data.pop('metadata_saved', None)
         patient_data.pop('validation_failed', None)
+        patient_data.pop('rejected_files', None)
 
         mapping_data['patients'][new_patient_id] = patient_data
         patients_processed_this_run += 1
@@ -2131,6 +2217,7 @@ def run_parallel(
     total_files_copied = 0
     total_metadata_saved = 0
     all_validation_failed: List[str] = []
+    all_rejected_files: List[Dict] = []
 
     for pr in results:
         if pr.get("status") != "ok":
@@ -2144,23 +2231,28 @@ def run_parallel(
         files_copied = patient_data.pop('files_copied', 0)
         metadata_saved = patient_data.pop('metadata_saved', 0)
         validation_failed = patient_data.pop('validation_failed', [])
+        rejected_files = patient_data.pop('rejected_files', [])
 
         total_duplicates_removed += duplicates
         total_files_copied += files_copied
         total_metadata_saved += metadata_saved
         all_validation_failed.extend(validation_failed)
+        all_rejected_files.extend(rejected_files)
 
         mapping_data['patients'][new_patient_id] = patient_data
 
     # Create a mock FileOrganizer for stats (parallel doesn't use single organizer)
     class FileOrganizerStats:
-        def __init__(self, files_copied, validation_failed, metadata_saved):
+        def __init__(self, files_copied, validation_failed, metadata_saved,
+                     rejected_files):
             self.files_copied = files_copied
             self.validation_failed = validation_failed
             self.metadata_saved = metadata_saved
+            self.rejected_files = rejected_files
 
     file_organizer = FileOrganizerStats(
-        total_files_copied, all_validation_failed, total_metadata_saved
+        total_files_copied, all_validation_failed, total_metadata_saved,
+        all_rejected_files
     )
 
     run_counters = {**counters, "failed_patients": failed_patients}
@@ -2444,6 +2536,12 @@ def main():
 
         logger.info("Saving completeness report...")
         save_completeness_report(completeness_data, args.output_dir)
+
+        # Refused input files (acceptance protocol, table 19). Written even
+        # when empty: that states the check ran and found nothing.
+        logger.info("Saving input validation report...")
+        save_validation_errors_report(
+            list(getattr(file_organizer, 'rejected_files', [])), args.output_dir)
 
     # Save benchmark metrics
     if args.benchmark and performance_metrics:
