@@ -533,11 +533,49 @@ class LongitudinalPoint(BaseModel):
     scan_date: Optional[str] = None
     total_volume_cm3: float
     lesion_count: Optional[int] = None
+    # Клинические классы глиобластомы из отчёта этапа 06. У РС их нет, у ГБМ
+    # нет lesion_count: очаг один, мерой служит объём. total_volume_cm3 у ГБМ
+    # равен tumor_core — так основная линия графика остаётся одной и той же.
+    tumor_core_cm3: Optional[float] = None
+    ce_positive_cm3: Optional[float] = None
+    ce_negative_cm3: Optional[float] = None
+    edema_cm3: Optional[float] = None
 
 class LongitudinalResponse(BaseModel):
     patient_id: str
     lesion_type: str
     points: List[LongitudinalPoint]
+
+class VolumeDeltaEntry(BaseModel):
+    """Изменение объёма одного класса между двумя сессиями"""
+    name: str = Field(..., description="tumor_core | ce_positive | ce_negative | edema")
+    name_ru: str = Field(..., description="Название класса для оператора")
+    from_cm3: float = Field(..., description="Объём в более ранней сессии, см³")
+    to_cm3: float = Field(..., description="Объём в более поздней сессии, см³")
+    delta_cm3: float = Field(..., description="Разница объёмов, см³")
+    delta_percent: Optional[float] = Field(
+        None,
+        description="Относительное изменение, %. None, если в ранней сессии "
+                    "объём нулевой — делить не на что",
+    )
+    # Направление по знаку разницы, без клинической трактовки. Категории
+    # ответа на лечение (RANO и подобные) требуют врачебных порогов, которых
+    # у нас нет: выдумывать их в коде нельзя.
+    direction: str = Field(..., description="growth | reduction | stable")
+
+class VolumeDiffPair(BaseModel):
+    """Динамика объёмов между двумя соседними по времени сессиями"""
+    from_session_id: str
+    to_session_id: str
+    from_scan_date: Optional[str] = None
+    to_scan_date: Optional[str] = None
+    classes: List[VolumeDeltaEntry]
+
+class VolumeDiffResponse(BaseModel):
+    """Количественная оценка динамики по всем парам соседних сессий"""
+    patient_id: str
+    lesion_type: str
+    pairs: List[VolumeDiffPair]
 
 class LesionDiffEntry(BaseModel):
     """Классификация одного очага между двумя сессиями"""

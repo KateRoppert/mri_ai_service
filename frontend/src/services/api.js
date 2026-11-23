@@ -118,6 +118,18 @@ export const getLongitudinalDiff = async (patientId, lesionType = 'multiple_scle
 };
 
 /**
+ * Количественная оценка динамики объёма поражения между сессиями (ГБМ).
+ * У глиобластомы очаг один, поэтому мерой изменения служит объём по
+ * клиническим классам, а не сопоставление отдельных очагов, как у МС.
+ */
+export const getLongitudinalVolumeDiff = async (patientId, lesionType = 'glioblastoma', runId = null) => {
+  const response = await apiClient.get(`/longitudinal/${patientId}/volume-diff`, {
+    params: { lesion_type: lesionType, ...(runId ? { run_id: runId } : {}) },
+  });
+  return response.data;
+};
+
+/**
  * Получить список доступных NIfTI файлов для визуализации
  */
 export const getNIfTIFiles = async (runId) => {
