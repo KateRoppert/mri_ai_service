@@ -58,6 +58,68 @@ def _plan_workers_for_inputs(input_files, requested, cpu_cap=None, budget_bytes=
     )
 
 
+# Operator-facing metric names. The report is read by a radiologist, not by
+# whoever wrote the metric modules.
+_METRIC_NAMES_RU = {
+    "snr": "соотношение сигнал/шум (SNR)",
+    "cnr": "контраст/шум (CNR)",
+    "efc": "фокусировка (EFC)",
+    "fber": "передний/задний фон (FBER)",
+    "gradient_sharpness": "резкость",
+    "voxel_anisotropy": "анизотропия вокселя",
+    "intensity_variance": "дисперсия интенсивности",
+    "coefficient_of_variation": "коэффициент вариации",
+}
+
+# A normalized metric below this counts as "failing" and is worth naming to
+# the operator. Normalized scores run 0..1 between the poor and good
+# thresholds, so 0.5 is the midpoint of that band.
+_FAILING_METRIC = 0.5
+_MAX_NAMED_METRICS = 3
+
+
+def quality_verdict(category, normalized):
+    """Fitness conclusion and, when the image is poor, a rescan recommendation.
+
+    Required by the acceptance protocol: table 6 asks the report to carry a
+    conclusion about the image's fitness for further analysis, and table 2
+    asks for a repeat-study recommendation when quality is low.
+
+    Args:
+        category: "GOOD" | "ACCEPTABLE" | "POOR" as get_quality_category returns
+        normalized: metric name -> normalized score (0..1)
+
+    Returns:
+        Dict with 'suitable' (bool), 'conclusion' (str), 'recommendation' (str).
+        'recommendation' is empty when nothing needs doing.
+    """
+    suitable = str(category).upper() in ("GOOD", "ACCEPTABLE")
+    if suitable:
+        return {
+            "suitable": True,
+            "conclusion": "Пригодно для дальнейшего анализа",
+            "recommendation": "",
+        }
+
+    failing = sorted(
+        ((name, score) for name, score in (normalized or {}).items()
+         if score < _FAILING_METRIC),
+        key=lambda item: item[1],
+    )[:_MAX_NAMED_METRICS]
+
+    recommendation = "Рекомендовано повторное исследование"
+    if failing:
+        named = ", ".join(_METRIC_NAMES_RU.get(name, name) for name, _ in failing)
+        recommendation = (
+            f"{recommendation}. Наихудшие показатели: {named}"
+        )
+    return {
+        "suitable": False,
+        "conclusion": "Не пригодно для дальнейшего анализа",
+        "recommendation": recommendation,
+    }
+
+
 def _load_image_data(nifti_path):
     """Load a NIfTI file's voxel data as float32.
 
@@ -385,7 +447,8 @@ class QualityAssessor:
             # Update category counts
             self.category_counts[category] += 1
 
-            # Create report
+            # Create report. The verdict fields (suitable / conclusion /
+            # recommendation) are what the protocol's table 6 reads.
             report = {
                 'file': nifti_path.name,
                 'patient_id': patient_id,
@@ -393,7 +456,8 @@ class QualityAssessor:
                 'quality_score': round(score, 2),
                 'quality_category': category,
                 'metrics': {k: round(v, 3) for k, v in calculated_metrics.items()},
-                'normalized_scores': {k: round(v, 3) for k, v in normalized.items()}
+                'normalized_scores': {k: round(v, 3) for k, v in normalized.items()},
+                **quality_verdict(category, normalized),
             }
 
             report_dir.mkdir(parents=True, exist_ok=True)
@@ -598,8 +662,9 @@ class QualityAssessor:
                 category = "ACCEPTABLE"
             else:
                 category = "POOR"
-            
-            # Create report
+
+            # Create report. Same shape as the sequential path above, verdict
+            # fields included — the UI reads one format, not two.
             report = {
                 'file': nifti_path.name,
                 'patient_id': patient_id,
@@ -607,7 +672,8 @@ class QualityAssessor:
                 'quality_score': round(score, 2),
                 'quality_category': category,
                 'metrics': {k: round(v, 3) for k, v in calculated_metrics.items()},
-                'normalized_scores': {k: round(v, 3) for k, v in normalized.items()}
+                'normalized_scores': {k: round(v, 3) for k, v in normalized.items()},
+                **quality_verdict(category, normalized),
             }
             
             # Save report (report_dir already created above for skip check)
