@@ -39,6 +39,7 @@ DIFF_CACHE_DIR = Path(__file__).parent / "data" / "diff_cache"
 # Well-registered pairs measure ~0.88-0.98; a gross failure (partial coverage /
 # bad registration) measures ~0.4.
 COREG_DICE_THRESHOLD = 0.7
+from roles import require_expert, role_for_login, ROLE_NAMES_RU
 from models import (
     PipelineStartRequest,
     PipelineStartResponse,
@@ -2353,6 +2354,9 @@ async def upload_edited_mask(
     4. Регистрация новой версии в mask_versions
     5. Возврат информации о новой версии
     """
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(session_id)
+
     import shutil
     from kappa_auth import get_session
     from kappa_client import append_entity_file
@@ -2574,6 +2578,8 @@ async def sync_masks_with_kappa(entity_id: str, session_id: str):
     Удаляет записи, для которых нет ни kappa_file_id, ни локального файла.
     Для записей с kappa_file_id проверяет наличие файла в Каппе.
     """
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(session_id)
     from kappa_auth import get_session
     from kappa_client import get_entity_details
     from mask_service import get_mask_history, delete_mask_version
@@ -2723,6 +2729,8 @@ async def open_in_slicer_from_kappa(
     mask_version: Optional[int] = None,
 ):
     """Open Slicer from Kappa files (validation tab / expert host). No local run required."""
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(session_id)
     from kappa_auth import get_session
     from slicer_workspace import MaskMissingError, materialize_from_kappa
     import httpx
@@ -2796,6 +2804,8 @@ async def open_in_slicer(
         Если не передан и в run'е больше одной записи — 400.
     selected_mask_version — если указана, эта версия маски будет default в Slicer.
     """
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(session_id)
     from patient_registry import find_by_run_id
     from database import SessionLocal as DBSessionLocal
     import httpx
@@ -2942,6 +2952,8 @@ class ValidationActionRequest(PydanticBaseModel):
 @app.post("/api/validation/action")
 async def validation_action(request: ValidationActionRequest):
     """Записать действие валидации (confirm/reject/revoke) и обновить статус в Каппе."""
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(request.session_id)
     from kappa_auth import get_session
     from kappa_client import set_entity_status
     from validation_service import record_action, get_current_votes
@@ -3124,7 +3136,10 @@ async def kappa_login_endpoint(request: KappaLoginRequest):
     except Exception as e:  # noqa: BLE001 — login must never fail over this
         logger.error("Не удалось возобновить отложенные выгрузки: %s", e)
 
-    return result
+    # Роль сразу в ответе входа: иначе интерфейс узнал бы её только после
+    # перезагрузки страницы, когда сработает /api/kappa/me.
+    role = role_for_login(result.get("user_name"))
+    return {**result, "role": role, "role_ru": ROLE_NAMES_RU[role]}
 
 
 @app.get("/api/kappa/health")
@@ -3171,11 +3186,16 @@ async def kappa_me(session_id: str):
     session = get_session(session_id)
     if not session:
         raise HTTPException(status_code=401, detail="Сессия не найдена или истекла")
+    # Роль нужна интерфейсу, чтобы не показывать экспертные инструменты
+    # рентгенологу. Решение всё равно принимает сервер — см. require_expert.
+    role = role_for_login(session["user_name"])
     return {
         "user_name": session["user_name"],
         "first_name": session["first_name"],
         "last_name": session["last_name"],
         "token_expiry": session["token_expiry"],
+        "role": role,
+        "role_ru": ROLE_NAMES_RU[role],
     }
 
 

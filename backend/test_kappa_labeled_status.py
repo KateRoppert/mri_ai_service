@@ -208,8 +208,11 @@ async def test_validation_reports_a_refused_status(monkeypatch):
     import kappa_auth
     import validation_service
 
+    # user_name обязателен: эндпоинт валидации теперь проверяет роль
+    # действующего (ПМИ, таблица 18), а роль определяется по логину.
     monkeypatch.setattr(kappa_auth, "get_session", lambda sid, **k: {
         "kappa_token": "t", "user_id": 26, "user_type_id": 3,
+        "user_name": "e.roppert",
         "first_name": "K", "last_name": "R"})
     monkeypatch.setattr(validation_service, "record_action", lambda **k: None)
     monkeypatch.setattr(validation_service, "get_current_votes",
