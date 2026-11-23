@@ -118,6 +118,15 @@ export const getLongitudinalDiff = async (patientId, lesionType = 'multiple_scle
 };
 
 /**
+ * Входные файлы, отклонённые как некорректные (этап 01, ПМИ таблица 19).
+ * 404 означает, что отчёта нет: этап ещё не завершён или прогон старше проверки.
+ */
+export const getValidationErrors = async (runId) => {
+  const response = await apiClient.get(`/validation-errors/${runId}`);
+  return response.data;
+};
+
+/**
  * Количественная оценка динамики объёма поражения между сессиями (ГБМ).
  * У глиобластомы очаг один, поэтому мерой изменения служит объём по
  * клиническим классам, а не сопоставление отдельных очагов, как у МС.

@@ -546,6 +546,21 @@ class LongitudinalResponse(BaseModel):
     lesion_type: str
     points: List[LongitudinalPoint]
 
+class RejectedFile(BaseModel):
+    """Входной файл, отклонённый проверкой корректности (этап 01)"""
+    file: str = Field(..., description="Имя файла")
+    reason: str = Field(..., description="Причина отклонения, текстом для оператора")
+    patient_id: str = Field("", description="Пациент, если файл удалось отнести")
+    session_id: str = Field("", description="Сессия")
+    modality: str = Field("", description="Модальность серии")
+    path: str = Field("", description="Полный путь к исходному файлу")
+
+class ValidationErrorsResponse(BaseModel):
+    """Отчёт о проверке корректности входных данных прогона"""
+    total_rejected: int
+    rejected_files: List[RejectedFile]
+    timestamp: Optional[str] = None
+
 class VolumeDeltaEntry(BaseModel):
     """Изменение объёма одного класса между двумя сессиями"""
     name: str = Field(..., description="tumor_core | ce_positive | ce_negative | edema")

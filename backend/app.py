@@ -67,6 +67,7 @@ from models import (
     VolumeDeltaEntry,
     VolumeDiffPair,
     VolumeDiffResponse,
+    ValidationErrorsResponse,
     IncompletePatientsResponse,
     RelabelSeriesRequest,
     RelabelSeriesResponse,
@@ -1055,6 +1056,31 @@ async def get_history(
         runs=history_items
     )
 
+
+@app.get("/api/validation-errors/{run_id}", response_model=ValidationErrorsResponse)
+async def get_validation_errors_endpoint(
+    run_id: str,
+    db: Session = Depends(get_db)
+):
+    """Входные файлы, отклонённые как некорректные (ПМИ, таблица 19).
+
+    404 — отчёта нет: этап 01 ещё не дошёл до конца либо прогон старше
+    самой проверки. Пустой список при 200 означает, что проверка прошла и
+    отклонять было нечего.
+    """
+    run = get_pipeline_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+
+    report = pipeline_manager.get_validation_errors(run.output_path)
+    if report is None:
+        raise HTTPException(status_code=404, detail="Validation report not found")
+
+    return ValidationErrorsResponse(
+        total_rejected=report.get("total_rejected", 0),
+        rejected_files=report.get("rejected_files", []),
+        timestamp=report.get("timestamp"),
+    )
 
 @app.get("/api/quality-report/{run_id}", response_model=QualityReportListResponse)
 async def get_quality_report_endpoint(
