@@ -8,6 +8,7 @@ import {
 } from '@ant-design/icons';
 import { useState, useEffect } from 'react';
 import { getVolumeReports } from '../services/api';
+import LongitudinalTimeline from './LongitudinalTimeline';
 
 const VolumeReport = ({ runId, visible, onClose }) => {
   const [loading, setLoading] = useState(false);
@@ -56,18 +57,30 @@ const VolumeReport = ({ runId, visible, onClose }) => {
       </Space>
     ),
     children: (
-      <pre style={{
-        background: '#f5f5f5',
-        padding: 16,
-        borderRadius: 4,
-        fontSize: 13,
-        lineHeight: 1.6,
-        whiteSpace: 'pre-wrap',
-        margin: 0,
-        fontFamily: "'JetBrains Mono', 'Fira Code', 'Consolas', monospace",
-      }}>
-        {report.report_text}
-      </pre>
+      <div>
+        <pre style={{
+          background: '#f5f5f5',
+          padding: 16,
+          borderRadius: 4,
+          fontSize: 13,
+          lineHeight: 1.6,
+          whiteSpace: 'pre-wrap',
+          margin: 0,
+          fontFamily: "'JetBrains Mono', 'Fira Code', 'Consolas', monospace",
+        }}>
+          {report.report_text}
+        </pre>
+
+        {/* Динамика между сессиями этого пациента. У кого одна сессия,
+            компонент не отображает ничего — серии ещё нет. */}
+        <div style={{ marginTop: 16 }}>
+          <LongitudinalTimeline
+            patientId={report.patient_id}
+            lesionType="glioblastoma"
+            runId={runId}
+          />
+        </div>
+      </div>
     ),
   }));
 

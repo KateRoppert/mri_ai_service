@@ -1,7 +1,11 @@
 // frontend/src/components/LongitudinalTimeline.jsx
 import { useEffect, useState } from 'react';
 import { Table, Spin, Alert, Tag, Space, Tooltip } from 'antd';
-import { getLongitudinalReport, getLongitudinalDiff } from '../services/api';
+import {
+  getLongitudinalReport,
+  getLongitudinalDiff,
+  getLongitudinalVolumeDiff,
+} from '../services/api';
 
 const STATUS_LABEL = {
   new: 'новый',
@@ -41,12 +45,17 @@ const LongitudinalTimeline = ({ patientId, lesionType, runId = null }) => {
   const [error, setError] = useState(null);
   const [diffPairs, setDiffPairs] = useState([]);
 
+  // У ГБМ очаг один: динамика измеряется объёмом по клиническим классам
+  // (/volume-diff), а не сопоставлением отдельных очагов, как у МС (/diff).
+  const isGbm = lesionType === 'glioblastoma';
+
   useEffect(() => {
     if (!patientId) return;
     setLoading(true);
+    const fetchDiff = isGbm ? getLongitudinalVolumeDiff : getLongitudinalDiff;
     Promise.all([
       getLongitudinalReport(patientId, lesionType, runId),
-      getLongitudinalDiff(patientId, lesionType, runId).catch(() => ({ pairs: [] })),
+      fetchDiff(patientId, lesionType, runId).catch(() => ({ pairs: [] })),
     ])
       .then(([reportResp, diffResp]) => {
         setData(reportResp.points);
@@ -57,22 +66,62 @@ const LongitudinalTimeline = ({ patientId, lesionType, runId = null }) => {
         else setError('Не удалось загрузить динамику');
       })
       .finally(() => setLoading(false));
-  }, [patientId, lesionType, runId]);
+  }, [patientId, lesionType, runId, isGbm]);
 
   if (loading) return <Spin size="small" />;
   if (error) return <Alert message={error} type="warning" showIcon />;
   if (!data || data.length < 2) return null;
 
-  const columns = [
+  const commonColumns = [
     { title: 'Дата', dataIndex: 'scan_date', key: 'date', width: 130 },
     { title: 'Сессия', dataIndex: 'session_id', key: 'session', width: 130 },
     {
-      title: 'Объём (см³)',
+      // У ГБМ это суммарная опухоль (CE+ + CE−), у МС — суммарный объём очагов.
+      title: isGbm ? 'Опухоль (см³)' : 'Объём (см³)',
       dataIndex: 'total_volume_cm3',
       key: 'volume',
       align: 'right',
       render: val => val.toFixed(3),
     },
+  ];
+
+  // ГБМ: отёк отдельной колонкой, динамика — разницей объёма опухоли.
+  // Знак, процент и направление считает сервер, здесь только показ.
+  const gbmColumns = [
+    {
+      title: 'Отёк (см³)',
+      dataIndex: 'edema_cm3',
+      key: 'edema',
+      align: 'right',
+      render: val => (val === null || val === undefined ? '—' : val.toFixed(3)),
+    },
+    {
+      title: 'Δ опухоли',
+      key: 'tumor_delta',
+      align: 'right',
+      render: (_, record, idx) => {
+        if (idx === 0) return '—';
+        const pair = diffPairs.find(
+          p => p.from_session_id === data[idx - 1].session_id && p.to_session_id === record.session_id
+        );
+        const core = (pair?.classes || []).find(c => c.name === 'tumor_core');
+        if (!core) return <span style={{ color: '#bbb' }}>н/д</span>;
+        const color = core.direction === 'growth' ? 'red'
+          : core.direction === 'reduction' ? 'green' : 'default';
+        // Процента нет, если в ранней сессии объём был нулевой.
+        const percent = (core.delta_percent === null || core.delta_percent === undefined)
+          ? ''
+          : ` (${core.delta_percent > 0 ? '+' : ''}${core.delta_percent}%)`;
+        return (
+          <Tag color={color}>
+            {core.delta_cm3 > 0 ? '+' : ''}{core.delta_cm3.toFixed(3)} см³{percent}
+          </Tag>
+        );
+      },
+    },
+  ];
+
+  const msColumns = [
     {
       title: 'Очагов',
       dataIndex: 'lesion_count',
@@ -139,6 +188,8 @@ const LongitudinalTimeline = ({ patientId, lesionType, runId = null }) => {
       },
     },
   ];
+
+  const columns = [...commonColumns, ...(isGbm ? gbmColumns : msColumns)];
 
   return (
     <Table

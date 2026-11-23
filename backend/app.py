@@ -64,6 +64,9 @@ from models import (
     LongitudinalDiffResponse,
     LongitudinalDiffPair,
     LesionDiffEntry,
+    VolumeDeltaEntry,
+    VolumeDiffPair,
+    VolumeDiffResponse,
     IncompletePatientsResponse,
     RelabelSeriesRequest,
     RelabelSeriesResponse,
@@ -1706,6 +1709,114 @@ def _resolve_longitudinal_records(
     return [r for r in all_records if r.get("lesion_type") == lesion_type]
 
 
+# Clinical classes of a glioblastoma volume report (stage 06), in the order
+# an operator reads them. `tumor_core` is CE+ plus CE−; edema is outside it.
+_GBM_VOLUME_CLASSES = (
+    ("tumor_core", "Суммарная опухоль (CE+ + CE−)"),
+    ("ce_positive", "Контраст-позитивная (CE+)"),
+    ("ce_negative", "Контраст-негативная (CE−)"),
+    ("edema", "Перитуморальный отёк"),
+)
+
+
+def _gbm_volumes(report_data: Optional[Dict[str, Any]]) -> Dict[str, float]:
+    """Volumes in cm³ per clinical class from one stage-06 volume report."""
+    clinical = (report_data or {}).get("clinical") or {}
+    volumes: Dict[str, float] = {}
+    for key, _ in _GBM_VOLUME_CLASSES:
+        block = clinical.get(key)
+        if isinstance(block, dict) and block.get("volume_cm3") is not None:
+            volumes[key] = float(block["volume_cm3"])
+    if "tumor_core" not in volumes:
+        # Reports written before the clinical block existed carry only this.
+        total = (report_data or {}).get("total_tumor") or {}
+        if total.get("volume_cm3") is not None:
+            volumes["tumor_core"] = float(total["volume_cm3"])
+    return volumes
+
+
+def _longitudinal_points(
+    patient_id: str, lesion_type: str, run_id: Optional[str], db: Session
+) -> List[LongitudinalPoint]:
+    """Сессии пациента как ряд точек, от ранней к поздней.
+
+    Общий сбор для обоих эндпоинтов динамики. У РС мерой служит число и
+    объём очагов из `*_lesion_stats_report.json`, у ГБМ — объёмы
+    клинических классов из `*_volume_report.json`: очаг один, считать его
+    штуками нечего. Матчинг в обоих случаях один и тот же — по ключу сессии.
+    """
+    records = _resolve_longitudinal_records(patient_id, lesion_type, run_id, db)
+
+    if not records:
+        raise HTTPException(status_code=404, detail="No sessions found for this patient/lesion_type")
+
+    is_gbm = lesion_type == "glioblastoma"
+    reports_of_run = (pipeline_manager.get_volume_reports if is_gbm
+                      else pipeline_manager.get_lesion_stats_reports)
+
+    # Each registry record is one session. A single run can hold several
+    # sessions, so iterate every record (not unique run_ids) and cache each
+    # run's stats to avoid re-reading. Match a stats entry to a record by the
+    # full session key: stats files store patient_id="sub-001" + session_id
+    # ="ses-002", whereas the registry bids_id is the combined "sub-001_ses-002".
+    run_stats_cache: dict = {}
+    all_stats = []
+    for record in records:
+        # Not `run_id`: that is the caller's dataset-scoping argument, and
+        # overwriting it here would clobber it for the rest of the call.
+        record_run_id = record.get("pipeline_run_id")
+        if not record_run_id:
+            continue
+        if record_run_id not in run_stats_cache:
+            run = get_pipeline_run(db, record_run_id)
+            run_stats_cache[record_run_id] = (
+                reports_of_run(run.output_path) or []
+                if run and run.output_path else []
+            )
+        bids_id = record.get("bids_id", "")
+        for s in run_stats_cache[record_run_id]:
+            session_key = f"{s.get('patient_id')}_{s.get('session_id')}"
+            if session_key == bids_id:
+                all_stats.append({**s, "_scan_date": record.get("scan_date")})
+
+    # Deduplicate by session_id, sort by scan_date
+    seen_sessions: set = set()
+    points = []
+    for s in sorted(all_stats, key=lambda x: x.get("_scan_date") or ""):
+        sid = s.get("session_id", "")
+        if sid in seen_sessions:
+            continue
+        seen_sessions.add(sid)
+        scan_date = str(s["_scan_date"]) if s.get("_scan_date") else None
+        if is_gbm:
+            volumes = _gbm_volumes(s.get("report_data"))
+            points.append(LongitudinalPoint(
+                session_id=sid,
+                scan_date=scan_date,
+                # Основная линия графика одна и та же для обоих типов.
+                total_volume_cm3=volumes.get("tumor_core", 0.0),
+                tumor_core_cm3=volumes.get("tumor_core"),
+                ce_positive_cm3=volumes.get("ce_positive"),
+                ce_negative_cm3=volumes.get("ce_negative"),
+                edema_cm3=volumes.get("edema"),
+            ))
+        else:
+            points.append(LongitudinalPoint(
+                session_id=sid,
+                scan_date=scan_date,
+                total_volume_cm3=s.get("total_volume_cm3", 0.0),
+                lesion_count=s.get("lesion_count"),
+            ))
+
+    if len(points) < 2:
+        raise HTTPException(
+            status_code=404,
+            detail="Not enough sessions for longitudinal analysis (need >= 2)"
+        )
+
+    return points
+
+
 @app.get("/api/longitudinal/{patient_id}", response_model=LongitudinalResponse)
 async def get_longitudinal(
     patient_id: str,
@@ -1721,59 +1832,78 @@ async def get_longitudinal(
     run_id (опционально) — даёт датасет запуска, чтобы "sub-001" резолвился
     внутри правильного аккаунта, а не по всей базе.
     """
-    records = _resolve_longitudinal_records(patient_id, lesion_type, run_id, db)
-
-    if not records:
-        raise HTTPException(status_code=404, detail="No sessions found for this patient/lesion_type")
-
-    # Each registry record is one session. A single run can hold several
-    # sessions, so iterate every record (not unique run_ids) and cache each
-    # run's stats to avoid re-reading. Match a stats entry to a record by the
-    # full session key: stats files store patient_id="sub-001" + session_id
-    # ="ses-002", whereas the registry bids_id is the combined "sub-001_ses-002".
-    run_stats_cache: dict = {}
-    all_stats = []
-    for record in records:
-        run_id = record.get("pipeline_run_id")  # registry key for the run
-        if not run_id:
-            continue
-        if run_id not in run_stats_cache:
-            run = get_pipeline_run(db, run_id)
-            run_stats_cache[run_id] = (
-                pipeline_manager.get_lesion_stats_reports(run.output_path) or []
-                if run and run.output_path else []
-            )
-        bids_id = record.get("bids_id", "")
-        for s in run_stats_cache[run_id]:
-            session_key = f"{s.get('patient_id')}_{s.get('session_id')}"
-            if session_key == bids_id:
-                all_stats.append({**s, "_scan_date": record.get("scan_date")})
-
-    # Deduplicate by session_id, sort by scan_date
-    seen_sessions: set = set()
-    points = []
-    for s in sorted(all_stats, key=lambda x: x.get("_scan_date") or ""):
-        sid = s.get("session_id", "")
-        if sid in seen_sessions:
-            continue
-        seen_sessions.add(sid)
-        points.append(LongitudinalPoint(
-            session_id=sid,
-            scan_date=str(s["_scan_date"]) if s.get("_scan_date") else None,
-            total_volume_cm3=s.get("total_volume_cm3", 0.0),
-            lesion_count=s.get("lesion_count"),
-        ))
-
-    if len(points) < 2:
-        raise HTTPException(
-            status_code=404,
-            detail="Not enough sessions for longitudinal analysis (need >= 2)"
-        )
-
     return LongitudinalResponse(
         patient_id=patient_id,
         lesion_type=lesion_type,
-        points=points,
+        points=_longitudinal_points(patient_id, lesion_type, run_id, db),
+    )
+
+
+@app.get("/api/longitudinal/{patient_id}/volume-diff",
+         response_model=VolumeDiffResponse)
+async def get_longitudinal_volume_diff(
+    patient_id: str,
+    lesion_type: str = "glioblastoma",
+    run_id: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """Количественная оценка динамики объёма поражения между сессиями.
+
+    ПМИ, таблица 13. Для ГБМ очаг один, и изменение измеряется объёмом по
+    клиническим классам, а не сопоставлением отдельных очагов, как у РС
+    (тот путь — `/diff`). Направление задаётся знаком разницы: категории
+    ответа на лечение требуют врачебных порогов, которых у нас нет.
+    """
+    points = _longitudinal_points(patient_id, lesion_type, run_id, db)
+
+    pairs = []
+    for earlier, later in zip(points, points[1:]):
+        classes = []
+        for key, name_ru in _GBM_VOLUME_CLASSES:
+            before = getattr(earlier, f"{key}_cm3", None)
+            after = getattr(later, f"{key}_cm3", None)
+            if before is None and after is None:
+                continue
+            classes.append(_volume_delta(key, name_ru, before, after))
+
+        if not classes:
+            # Не ГБМ: классов в точках нет. Отдаём суммарный объём, чтобы
+            # пара несла число, а не пустой список.
+            classes.append(_volume_delta(
+                "total", "Суммарный объём",
+                earlier.total_volume_cm3, later.total_volume_cm3))
+
+        pairs.append(VolumeDiffPair(
+            from_session_id=earlier.session_id,
+            to_session_id=later.session_id,
+            from_scan_date=earlier.scan_date,
+            to_scan_date=later.scan_date,
+            classes=classes,
+        ))
+
+    return VolumeDiffResponse(
+        patient_id=patient_id,
+        lesion_type=lesion_type,
+        pairs=pairs,
+    )
+
+
+def _volume_delta(key: str, name_ru: str,
+                  before: Optional[float], after: Optional[float]) -> VolumeDeltaEntry:
+    """One class's change between two sessions. A missing side counts as 0."""
+    before = float(before or 0.0)
+    after = float(after or 0.0)
+    delta = round(after - before, 3)
+    return VolumeDeltaEntry(
+        name=key,
+        name_ru=name_ru,
+        from_cm3=before,
+        to_cm3=after,
+        delta_cm3=delta,
+        # Нулевой исходный объём: процент не определён, но абсолютная
+        # разница осмысленна и остаётся.
+        delta_percent=round(delta / before * 100, 1) if before else None,
+        direction=("growth" if delta > 0 else "reduction" if delta < 0 else "stable"),
     )
 
 
