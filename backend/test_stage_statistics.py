@@ -140,7 +140,9 @@ def test_the_endpoint_returns_stages_in_order(tmp_path):
 
     client = TestClient(app)
     _write_reports(tmp_path)
-    run = SimpleNamespace(run_id="run-1", output_path=str(tmp_path))
+    # Как настоящий PipelineRun: эти колонки есть у него всегда.
+    run = SimpleNamespace(run_id="run-1", output_path=str(tmp_path),
+                          lesion_type="glioblastoma", current_stage=5)
 
     with patch("app.get_pipeline_run", return_value=run):
         response = client.get("/api/stage-statistics/run-1")
@@ -163,3 +165,57 @@ def test_the_endpoint_is_404_for_an_unknown_run():
         response = TestClient(app).get("/api/stage-statistics/nope")
 
     assert response.status_code == 404
+
+
+def test_a_running_stage_without_a_report_is_counted_live(tmp_path):
+    """Отчёт появляется в конце этапа, а счётчик должен расти по ходу."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from app import app
+
+    # Этап 01 отчитался, этап 03 ещё идёт — на диске два тома из четырёх
+    # у одной сессии и все четыре у другой.
+    _write_reports(tmp_path, only=[
+        "bids_organized/incomplete_data/01_reorganize_folders_incomplete_data.json"])
+    for modality in ("t1", "t1c", "t2", "t2fl"):
+        path = tmp_path / "nifti/sub-001/ses-001/anat" / f"sub-001_ses-001_{modality}.nii.gz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    for modality in ("t1", "t2"):
+        path = tmp_path / "nifti/sub-002/ses-001/anat" / f"sub-002_ses-001_{modality}.nii.gz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+
+    run = SimpleNamespace(run_id="run-1", output_path=str(tmp_path),
+                          lesion_type="glioblastoma", current_stage=2)
+    with patch("app.get_pipeline_run", return_value=run):
+        response = TestClient(app).get("/api/stage-statistics/run-1")
+
+    stages = {s["stage_number"]: s for s in response.json()["stages"]}
+    assert stages[1]["live"] is False
+    assert stages[2]["live"] is True
+    assert stages[2]["complete_sessions"] == 1      # только sub-001 собран
+    # Для идущего этапа потерь не бывает: ещё не сделанное не потеряно.
+    assert stages[2]["lost_sessions"] == 0
+
+
+def test_stages_that_never_started_are_not_listed(tmp_path):
+    """Иначе пустые этапы выглядели бы как «ноль из всех»."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from app import app
+
+    _write_reports(tmp_path, only=[
+        "bids_organized/incomplete_data/01_reorganize_folders_incomplete_data.json"])
+    run = SimpleNamespace(run_id="run-1", output_path=str(tmp_path),
+                          lesion_type="glioblastoma", current_stage=1)
+    with patch("app.get_pipeline_run", return_value=run):
+        response = TestClient(app).get("/api/stage-statistics/run-1")
+
+    assert [s["stage_number"] for s in response.json()["stages"]] == [1]

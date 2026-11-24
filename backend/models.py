@@ -605,6 +605,12 @@ class StageStatistics(BaseModel):
     complete_sessions: int = Field(..., description="Вышло полными")
     total_sessions: int = Field(..., description="Вошло в этап")
     lost_sessions: int = Field(..., description="Разница; 0 — ничего не потеряно")
+    live: bool = Field(
+        False,
+        description="Число посчитано по файлам на диске, пока этап идёт. "
+                    "Растёт, и «потеряно» для него смысла не имеет: ещё не "
+                    "сделанное не потеряно",
+    )
     complete_patients: Optional[int] = None
     total_patients: Optional[int] = None
     success_rate_percent: Optional[float] = None

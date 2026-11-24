@@ -90,14 +90,23 @@ const StageProgress = ({ stageNumber, stageName, status, progress, stats,
               приучить врача не смотреть на красное. */}
           {stats && (
             <Tooltip
-              title={stats.lost_sessions > 0
-                ? `Вошло сессий: ${stats.total_sessions}, вышло полными: ${stats.complete_sessions}. `
-                  + `Потеряно: ${stats.lost_sessions} — причины в «Потерях пайплайна».`
-                : `Вошло сессий: ${stats.total_sessions}, вышло полными: ${stats.complete_sessions}. `
-                  + 'Ни одна сессия не потеряна.'}
+              title={stats.live
+                ? `Этап идёт: готово сессий ${stats.complete_sessions}`
+                  + (stats.total_sessions ? ` из ${stats.total_sessions}.` : '.')
+                  + ' Число растёт, итог посчитает валидатор этапа.'
+                : stats.lost_sessions > 0
+                  ? `Вошло сессий: ${stats.total_sessions}, вышло полными: ${stats.complete_sessions}. `
+                    + `Потеряно: ${stats.lost_sessions} — причины в «Потерях пайплайна».`
+                  : `Вошло сессий: ${stats.total_sessions}, вышло полными: ${stats.complete_sessions}. `
+                    + 'Ни одна сессия не потеряна.'}
             >
-              <Tag color={stats.lost_sessions > 0 ? 'warning' : 'success'}>
-                {stats.complete_sessions} / {stats.total_sessions}
+              {/* Пока этап идёт, число — это прогресс, а не приговор:
+                  красить его в «потеряно» нельзя, ещё не сделанное не
+                  потеряно. Цвет появляется, когда этап закончился. */}
+              <Tag color={stats.live
+                ? 'default'
+                : (stats.lost_sessions > 0 ? 'warning' : 'success')}>
+                {stats.complete_sessions} / {stats.total_sessions || '—'}
               </Tag>
             </Tooltip>
           )}
