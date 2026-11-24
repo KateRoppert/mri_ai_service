@@ -82,7 +82,8 @@ data/dropbox_33/
 data/templates/ms_zones_raw/
 data/templates/ms_zones_work/
 data/MS60
-# NSK34 — клинический набор ФЦН, нужен локально для прогона проверок ПМИ
+# NSK — клинический набор ФЦН (35 пациентов), нужен локально для проверок ПМИ
+data/NSK/
 data/NSK34/
 .superpowers/
 
