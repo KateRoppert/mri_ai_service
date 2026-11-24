@@ -598,6 +598,23 @@ class DeidentificationResponse(BaseModel):
     tags: List[DeidentificationTag]
 
 
+class StageStatistics(BaseModel):
+    """Сколько сессий вошло в этап и сколько вышло полными"""
+    stage_number: int = Field(..., description="Номер этапа, как его показывает интерфейс")
+    stage: str = Field(..., description="Внутреннее имя этапа, например 03_convert")
+    complete_sessions: int = Field(..., description="Вышло полными")
+    total_sessions: int = Field(..., description="Вошло в этап")
+    lost_sessions: int = Field(..., description="Разница; 0 — ничего не потеряно")
+    complete_patients: Optional[int] = None
+    total_patients: Optional[int] = None
+    success_rate_percent: Optional[float] = None
+
+
+class StageStatisticsResponse(BaseModel):
+    """Итоги этапов прогона. Этап без отчёта в список не попадает."""
+    stages: List[StageStatistics] = Field(default_factory=list)
+
+
 class RejectedFile(BaseModel):
     """Входной файл, отклонённый проверкой корректности (этап 01)"""
     file: str = Field(..., description="Имя файла")

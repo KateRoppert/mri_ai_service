@@ -118,6 +118,15 @@ export const getLongitudinalDiff = async (patientId, lesionType = 'multiple_scle
 };
 
 /**
+ * Сколько сессий вошло в каждый этап и сколько вышло полными (ПМИ, таблица 5).
+ * Числа берутся из отчётов, которые этапы уже пишут, а не считаются заново.
+ */
+export const getStageStatistics = async (runId) => {
+  const response = await apiClient.get(`/stage-statistics/${runId}`);
+  return response.data;
+};
+
+/**
  * Проверка деперсонализации сформированного исследования (ПМИ, таблица 3).
  * Сканирует дерево заново по запросу; список атрибутов у сканера свой,
  * по DICOM PS3.15, а не из конфига анонимизации.

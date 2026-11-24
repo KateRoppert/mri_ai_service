@@ -65,6 +65,19 @@ _LOSS_REPORT_FILES = [
 ]
 
 
+# Номер этапа в интерфейсе для каждого отчёта о потерях. Маппинг тот же, что
+# в parse_log_for_progress: оркестратор пишет stage_01/03/04/05/06 (02
+# отключён), интерфейс показывает 1-5. Этапы 07 и 08 своих отчётов не пишут —
+# известный пробел, и отсутствие строки честнее нуля.
+_STAGE_REPORT_TO_DISPLAY = {
+    "01_reorganize": 1,
+    "03_convert": 2,
+    "04_quality": 3,
+    "05_preprocessing": 4,
+    "06_segmentation": 5,
+}
+
+
 # ---------------------------------------------------------------------------
 # Stall timeout (KI-052)
 #
@@ -1012,6 +1025,53 @@ class PipelineManager:
                 json.dump(mapping_data, f, indent=2, ensure_ascii=False)
 
         return results
+
+    def get_stage_statistics(self, output_path: str) -> Dict[int, Dict[str, Any]]:
+        """Сколько сессий вошло в этап и сколько вышло полными.
+
+        Ничего не считает заново: каждый этап уже прогоняет
+        InputOutputValidator и кладёт итог в свой *_incomplete_data.json —
+        те же файлы, что читает get_pipeline_losses. Здесь они только
+        раскладываются по номерам этапов, как их показывает интерфейс.
+
+        Этап, у которого отчёта нет (07, 08 или ещё не дошла очередь), в
+        ответе отсутствует. Ноль прочитался бы как «всё потеряно».
+        """
+        stats: Dict[int, Dict[str, Any]] = {}
+        base = Path(output_path)
+
+        for stage_label, relative_path in _LOSS_REPORT_FILES:
+            display = _STAGE_REPORT_TO_DISPLAY.get(stage_label)
+            if display is None:
+                continue
+            report_file = base / relative_path
+            if not report_file.exists():
+                continue
+            try:
+                with open(report_file, 'r', encoding='utf-8') as f:
+                    report = json.load(f)
+            except (OSError, json.JSONDecodeError) as exc:
+                # Один нечитаемый отчёт не должен прятать остальные.
+                logger.warning(f"Отчёт этапа не читается ({report_file}): {exc}")
+                continue
+
+            block = report.get('statistics')
+            if not isinstance(block, dict) or 'total_sessions' not in block:
+                logger.warning(f"В отчёте {report_file} нет статистики")
+                continue
+
+            complete = int(block.get('complete_sessions') or 0)
+            total = int(block.get('total_sessions') or 0)
+            stats[display] = {
+                "stage": stage_label,
+                "complete_sessions": complete,
+                "total_sessions": total,
+                "lost_sessions": max(total - complete, 0),
+                "complete_patients": block.get('complete_patients'),
+                "total_patients": block.get('total_patients'),
+                "success_rate_percent": block.get('success_rate_percent'),
+            }
+        return stats
 
     def get_pipeline_losses(self, output_path: str) -> List[Dict[str, Any]]:
         """
