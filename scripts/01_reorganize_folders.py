@@ -1372,6 +1372,37 @@ def save_validation_errors_report(rejected_files: List[Dict], output_dir: Path) 
     return report_path
 
 
+def save_deidentification_report(output_dir: Path, logger=None) -> Path:
+    """Independent check that the formed study carries no personal data.
+
+    Acceptance protocol, table 3, step 3. Sampled (one file per directory):
+    every file of a series goes through the same de-identification call, and
+    re-reading all ~440k files of a 500-patient run would cost minutes for
+    no extra certainty. The on-demand check behind
+    GET /api/deidentification/{run_id} scans everything.
+
+    The watch list is the scanner's own (DICOM PS3.15), not the anonymiser's
+    config — otherwise a tag forgotten in the config would be invisible to
+    both, and the check would confirm itself.
+    """
+    from utils.deidentification import scan_tree, summarize
+
+    report = scan_tree(output_dir, limit_per_dir=1)
+    report = {
+        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'stage': '01_reorganize_folders',
+        **report,
+    }
+    report_path = output_dir / '01_deidentification_report.json'
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(report_path, 'w', encoding='utf-8') as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+    if logger:
+        line = summarize(report)
+        (logger.error if report['violations_total'] else logger.info)(line)
+    return report_path
+
+
 def save_completeness_report(completeness_data: Dict, output_dir: Path) -> Path:
     """Save completeness report as JSON in incomplete_data/ subfolder."""
     incomplete_dir = output_dir / 'incomplete_data'
@@ -2542,6 +2573,9 @@ def main():
         logger.info("Saving input validation report...")
         save_validation_errors_report(
             list(getattr(file_organizer, 'rejected_files', [])), args.output_dir)
+
+        logger.info("Checking de-identification of the formed study...")
+        save_deidentification_report(args.output_dir, logger)
 
     # Save benchmark metrics
     if args.benchmark and performance_metrics:

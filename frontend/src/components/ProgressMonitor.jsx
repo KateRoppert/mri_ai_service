@@ -13,6 +13,7 @@ import {
 import StageProgress from './StageProgress';
 import QualityReport from './QualityReport';
 import ValidationErrorsAlert from './ValidationErrorsAlert';
+import DeidentificationCheck from './DeidentificationCheck';
 import NIfTIViewer from './NIfTIViewer';
 import ClinicalReport from './ClinicalReport';
 import IncompletePatients from './IncompletePatients';
@@ -366,6 +367,11 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
     >
       {/* Отклонённые входные файлы: плашки нет, если отклонять было нечего. */}
       <ValidationErrorsAlert runId={runId} />
+
+      {/* Проверка деперсонализации — по нажатию, см. DeidentificationCheck. */}
+      <div style={{ marginBottom: 16 }}>
+        <DeidentificationCheck runId={runId} />
+      </div>
 
       {parentRunId && (
         <Alert

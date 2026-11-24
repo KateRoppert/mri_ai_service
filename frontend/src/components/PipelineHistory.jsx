@@ -29,6 +29,8 @@ import { confirmAndResume } from '../utils/resumeRun';
  */
 const summaryKey = (s) => `${s?.needs_attention ?? 0}:${s?.pending ?? 0}`;
 
+import DeidentificationCheck from './DeidentificationCheck';
+
 const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClinicalReport, onShowIncompletePatients, onShowPipelineLosses, onRunResumed }) => {
   const [loading, setLoading] = useState(false);
   const [history, setHistory] = useState([]);
@@ -406,6 +408,11 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
             <Button size="small" onClick={() => handleResume(record.run_id)}>
               Возобновить
             </Button>
+          )}
+          {record.current_stage >= 1 && (
+            /* Деперсонализация проверяема сразу после этапа приёма данных —
+               ждать конца всего прогона не нужно (ПМИ, таблица 3). */
+            <DeidentificationCheck runId={record.run_id} />
           )}
           {record.status === 'completed' && record.current_stage >= 3 && (
             <Button

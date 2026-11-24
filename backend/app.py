@@ -69,6 +69,7 @@ from models import (
     VolumeDiffPair,
     VolumeDiffResponse,
     ValidationErrorsResponse,
+    DeidentificationResponse,
     IncompletePatientsResponse,
     RelabelSeriesRequest,
     RelabelSeriesResponse,
@@ -1057,6 +1058,51 @@ async def get_history(
         runs=history_items
     )
 
+
+@app.get("/api/deidentification/{run_id}", response_model=DeidentificationResponse)
+async def get_deidentification_endpoint(
+    run_id: str,
+    sample: bool = False,
+    with_source: bool = True,
+    db: Session = Depends(get_db)
+):
+    """Проверка деперсонализации сформированного исследования (ПМИ, таблица 3).
+
+    Сканирует дерево заново, а не читает отчёт этапа: отчёт, написанный тем
+    же кодом, который снимал теги, — это утверждение, а проверка должна быть
+    измерением. Список тегов у сканера свой, по DICOM PS3.15, а не из
+    configs/dicom_tags.yaml — иначе забытый в конфиге тег был бы невидим и
+    для анонимизатора, и для проверки.
+
+    with_source=true добавляет колонку «в исходных данных» для сравнения:
+    исходник просматривается выборочно, по одному файлу на серию.
+    """
+    from utils.deidentification import sample_per_directory, scan_files, scan_tree
+    from utils.dicom_file_ops import find_dicom_files
+
+    run = get_pipeline_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+
+    bids_dir = Path(run.output_path) / "bids_organized"
+    report = scan_tree(bids_dir, limit_per_dir=1 if sample else None)
+
+    source_files_checked = None
+    if with_source and run.input_path:
+        source_root = Path(run.input_path)
+        if source_root.is_dir():
+            source_report = scan_files(
+                sample_per_directory(find_dicom_files(source_root)),
+                root=source_root,
+            )
+            source_files_checked = source_report["files_checked"]
+            source_by_name = {t["name"]: t["with_value"]
+                              for t in source_report["tags"]}
+            for tag in report["tags"]:
+                tag["source_with_value"] = source_by_name.get(tag["name"])
+
+    return DeidentificationResponse(
+        source_files_checked=source_files_checked, **report)
 
 @app.get("/api/validation-errors/{run_id}", response_model=ValidationErrorsResponse)
 async def get_validation_errors_endpoint(

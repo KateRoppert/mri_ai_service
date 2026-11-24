@@ -546,6 +546,37 @@ class LongitudinalResponse(BaseModel):
     lesion_type: str
     points: List[LongitudinalPoint]
 
+class DeidentificationTag(BaseModel):
+    """Один идентифицирующий тег в проверке деперсонализации"""
+    tag: str = Field(..., description="Адрес тега, например (0010,0030)")
+    name: str = Field(..., description="Имя тега")
+    pseudonym_target: bool = Field(
+        False, description="В этот тег пишется sub-XXX; значение-псевдоним "
+                           "нарушением не считается")
+    present: int = Field(..., description="В скольких файлах тег присутствует")
+    with_value: int = Field(..., description="В скольких из них он непустой")
+    violations: int = Field(
+        ..., description="В скольких файлах найдено персональное значение")
+    example_file: Optional[str] = Field(
+        None, description="Где смотреть; само значение не сохраняется")
+    source_with_value: Optional[int] = Field(
+        None, description="Для сравнения: в скольких исходных файлах заполнен")
+
+
+class DeidentificationResponse(BaseModel):
+    """Проверка деперсонализации сформированного исследования (ПМИ, таблица 3)"""
+    checked: bool = Field(
+        ..., description="False — проверять было нечего; это не «проверка прошла»")
+    sampled: bool = Field(False, description="Проверена выборка, а не все файлы")
+    files_per_directory: Optional[int] = None
+    files_checked: int
+    files_unreadable: int = 0
+    violations_total: int
+    source_files_checked: Optional[int] = Field(
+        None, description="Сколько исходных файлов просмотрено для сравнения")
+    tags: List[DeidentificationTag]
+
+
 class RejectedFile(BaseModel):
     """Входной файл, отклонённый проверкой корректности (этап 01)"""
     file: str = Field(..., description="Имя файла")
