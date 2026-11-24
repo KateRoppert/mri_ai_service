@@ -1,39 +1,122 @@
-# DICOM tags configuration for metadata extraction
-# Format: tag_name: [group, element, required, anonymize]
+# DICOM tags configuration for metadata extraction and de-identification
+#
+# Format: tag_name: [group, element, required, action]
+#
+# ACTION (четвёртый элемент) — что делать с тегом при копировании в BIDS:
+#
+#   keep      — остаётся в копии, попадает в ключ
+#   remove    — удаляется из копии, попадает в ключ
+#   pseudonym — в копии заменяется на sub-XXX, попадает в ключ
+#   strip     — удаляется из копии и в ключ НЕ попадает
+#
+# Прежняя запись true/false продолжает работать: true == remove,
+# false == keep. Опечатка в действии трактуется как remove — неизвестное
+# значение не должно молча оставлять идентификатор в снимке.
+#
+# `strip` нужен потому, что ключ деперсонализации (metadata/*.json) и без
+# того хранит ФИО и больничный номер; расширять его остальными найденными
+# идентификаторами значит делать ключ чувствительнее без всякой пользы.
+#
+# СОСТАВ СПИСКА (23.11.2026) собран замером: по 549 реальным клиническим
+# пациентам прогона test500 проверено, какие атрибуты из DICOM PS3.15 E.1
+# (Basic Application Level Confidentiality Profile) реально заполнены.
+# Заполнены оказались, помимо снимавшихся пяти: дата рождения (257
+# пациентов), AccessionNumber (222), IssuerOfPatientID (192),
+# InstitutionName (337), InstitutionAddress (197),
+# RequestedProcedureDescription (399), фамилии врачей и операторов (37-72),
+# CurrentPatientLocation, PatientComments, OtherPatientIDs,
+# PhysiciansOfRecord. Все они теперь снимаются.
+#
+# ОСТАВЛЕНЫ СОЗНАТЕЛЬНО, вопреки PS3.15, с причиной:
+#
+#   StudyInstanceUID, SeriesInstanceUID — идентичность исследования.
+#       study_hash = sha256(PatientID:StudyInstanceUID) служит ключом
+#       дедупликации каждой выгрузки в Kappa и ключом patient_registry
+#       (backend/session_identity.py). Подмена UID сломала бы и то, и то.
+#   StudyDate, StudyTime — по дате группируются сессии (этап 01) и
+#       упорядочивается динамика поражения между исследованиями.
+#   SeriesDescription — по нему определяются модальности
+#       (configs/series_scoring.yaml). Без него классификация серий не
+#       работает вовсе.
+#   PatientWeight — клинический параметр, не идентификатор; PS3.15 его
+#       снимать и не требует.
+#
+# Это пседвонимизация, а не необратимая анонимизация: личность заменена на
+# sub-XXX, а ключ сопоставления существует отдельно и под отдельным
+# доступом. Так и должно быть — клиническая прослеживаемость требует
+# возможности сопоставления.
 
 identification:
-  PatientID: ["0010", "0020", true, true]
-  PatientName: ["0010", "0010", false, true]
-  PatientAge: ["0010", "1010", false, true]
-  PatientSex: ["0010", "0040", false, true]
-  StudyInstanceUID: ["0020", "000D", true, false]
-  SeriesInstanceUID: ["0020", "000E", true, false]
-  StudyDate: ["0008", "0020", false, false]
-  StudyTime: ["0008", "0030", false, false]
-  SeriesNumber: ["0020", "0011", false, false]
-  SeriesDescription: ["0008", "103E", true, false]
+  # Прямые идентификаторы пациента: заменяются на sub-XXX, чтобы в файле
+  # был виден деперсонализированный идентификатор, а не пустое поле.
+  PatientID: ["0010", "0020", true, "pseudonym"]
+  PatientName: ["0010", "0010", false, "pseudonym"]
+
+  # В ключе нужны для сопоставления, из снимков убираются.
+  PatientAge: ["0010", "1010", false, "remove"]
+  PatientSex: ["0010", "0040", false, "remove"]
+
+  # Нужны пайплайну, остаются (см. раздел «оставлены сознательно»).
+  StudyInstanceUID: ["0020", "000D", true, "keep"]
+  SeriesInstanceUID: ["0020", "000E", true, "keep"]
+  StudyDate: ["0008", "0020", false, "keep"]
+  StudyTime: ["0008", "0030", false, "keep"]
+  SeriesNumber: ["0020", "0011", false, "keep"]
+  SeriesDescription: ["0008", "103E", true, "keep"]
+
+# Идентификаторы пациента и эпизода лечения: из снимков убираются, в ключ
+# не попадают. Раздел целиком strip, поэтому в ключе его не будет.
+patient_identifiers:
+  PatientBirthDate: ["0010", "0030", false, "strip"]
+  PatientBirthTime: ["0010", "0032", false, "strip"]
+  IssuerOfPatientID: ["0010", "0021", false, "strip"]
+  OtherPatientIDs: ["0010", "1000", false, "strip"]
+  OtherPatientNames: ["0010", "1001", false, "strip"]
+  PatientAddress: ["0010", "1040", false, "strip"]
+  PatientTelephoneNumbers: ["0010", "2154", false, "strip"]
+  PatientComments: ["0010", "4000", false, "strip"]
+  AdditionalPatientHistory: ["0010", "21B0", false, "strip"]
+  AccessionNumber: ["0008", "0050", false, "strip"]
+  AdmissionID: ["0038", "0010", false, "strip"]
+  CurrentPatientLocation: ["0038", "0300", false, "strip"]
+  PatientState: ["0038", "0500", false, "strip"]
+
+# Медицинская организация и персонал. Название организации для СИГМЫ
+# берётся из учётной записи Kappa (backend/sigma_period_stats.py), а не из
+# снимка, поэтому удаление ничего не ломает.
+staff_and_institution:
+  InstitutionName: ["0008", "0080", false, "strip"]
+  InstitutionAddress: ["0008", "0081", false, "strip"]
+  ReferringPhysicianName: ["0008", "0090", false, "strip"]
+  PhysiciansOfRecord: ["0008", "1048", false, "strip"]
+  PerformingPhysicianName: ["0008", "1050", false, "strip"]
+  OperatorsName: ["0008", "1070", false, "strip"]
+  RequestingPhysician: ["0032", "1032", false, "strip"]
+  # Свободный текст направления: может содержать что угодно, включая ФИО.
+  RequestedProcedureDescription: ["0032", "1060", false, "strip"]
 
 equipment:
-  Manufacturer: ["0008", "0070", false, false]
-  ManufacturerModelName: ["0008", "1090", false, false]
-  MagneticFieldStrength: ["0018", "0087", false, false]
-  DeviceSerialNumber: ["0018", "1000", false, true]
-  SoftwareVersions: ["0018", "1020", false, false]
+  Manufacturer: ["0008", "0070", false, "keep"]
+  ManufacturerModelName: ["0008", "1090", false, "keep"]
+  MagneticFieldStrength: ["0018", "0087", false, "keep"]
+  DeviceSerialNumber: ["0018", "1000", false, "remove"]
+  SoftwareVersions: ["0018", "1020", false, "keep"]
 
 protocol:
-  Modality: ["0008", "0060", true, false]
-  ScanningSequence: ["0018", "0020", false, false]
-  SequenceVariant: ["0018", "0021", false, false]
-  SequenceName: ["0018", "0024", false, false]
-  EchoTime: ["0018", "0081", false, false]
-  RepetitionTime: ["0018", "0080", false, false]
-  FlipAngle: ["0018", "1314", false, false]
-  InversionTime: ["0018", "0082", false, false]
+  Modality: ["0008", "0060", true, "keep"]
+  ScanningSequence: ["0018", "0020", false, "keep"]
+  SequenceVariant: ["0018", "0021", false, "keep"]
+  SequenceName: ["0018", "0024", false, "keep"]
+  EchoTime: ["0018", "0081", false, "keep"]
+  RepetitionTime: ["0018", "0080", false, "keep"]
+  FlipAngle: ["0018", "1314", false, "keep"]
+  InversionTime: ["0018", "0082", false, "keep"]
 
 geometry:
-  SliceThickness: ["0018", "0050", false, false]
-  PixelSpacing: ["0028", "0030", false, false]
-  ImageOrientationPatient: ["0020", "0037", false, false]
-  Rows: ["0028", "0010", false, false]
-  Columns: ["0028", "0011", false, false]
-  SpacingBetweenSlices: ["0018", "0088", false, false]
+  SliceThickness: ["0018", "0050", false, "keep"]
+  PixelSpacing: ["0028", "0030", false, "keep"]
+  ImageOrientationPatient: ["0020", "0037", false, "keep"]
+  Rows: ["0028", "0010", false, "keep"]
+  Columns: ["0028", "0011", false, "keep"]
+  SpacingBetweenSlices: ["0018", "0088", false, "keep"]
+  PatientWeight: ["0010", "1030", false, "keep"]
