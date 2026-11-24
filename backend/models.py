@@ -149,6 +149,16 @@ class SelectedModality(BaseModel):
     slice_count: int = Field(0, description="Число DICOM-файлов в серии")
 
 
+class SeriesAssignment(BaseModel):
+    """Серия и присвоенная ей модальность — строка таблицы сопоставления"""
+    modality: str = Field(..., description="Присвоенная модальность (t1, t1c, t2, t2fl)")
+    series_description: str = Field("", description="Имя серии из протокола DICOM")
+    original_path: str = Field("", description="Путь к исходной серии")
+    slice_count: int = Field(0, description="Число срезов")
+    required: bool = Field(
+        True, description="Обязательна ли эта модальность для типа поражения")
+
+
 class IncompletePatientSession(BaseModel):
     """Одна неполная сессия, требующая внимания врача"""
     patient_id: str = Field(..., description="BIDS ID пациента (sub-XXX)")
@@ -169,6 +179,17 @@ class IncompletePatientSession(BaseModel):
         description="Обязательные модальности ДЛЯ ЭТОГО типа поражения",
     )
     merged_into_session_id: Optional[str] = Field(None, description="Если статус 'merged' — ID сессии, в которую объединили")
+    review_reason: Optional[str] = Field(
+        None,
+        description="Почему сессия требует внимания: incomplete | alternatives | "
+                    "discarded | merged | reviewed. None — решать нечего. "
+                    "По этому полю интерфейс раскладывает сессии на группы",
+    )
+    all_series: List[SeriesAssignment] = Field(
+        default_factory=list,
+        description="Все серии сессии с присвоенными модальностями, включая "
+                    "необязательные для данного типа поражения",
+    )
 
 
 class IncompletePatientsResponse(BaseModel):

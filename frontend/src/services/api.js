@@ -314,10 +314,13 @@ export const getEntityRunInfo = async (entityId) => {
 
 /**
  * Список сессий текущего запуска, требующих внимания врача
- * (неполные + полные с непустым excluded_series)
+ * scope='all' — все сессии прогона с присвоенными модальностями по
+ * каждой серии (ПМИ, таблица 4); без scope — только требующие внимания.
  */
-export const getIncompletePatients = async (runId) => {
-  const response = await apiClient.get(`/incomplete-patients/${runId}`);
+export const getIncompletePatients = async (runId, { scope } = {}) => {
+  const response = await apiClient.get(`/incomplete-patients/${runId}`, {
+    params: scope ? { scope } : undefined,
+  });
   return response.data;
 };
 

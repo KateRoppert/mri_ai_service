@@ -450,7 +450,7 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               size="small"
               onClick={() => onShowIncompletePatients(record.run_id, record.status)}
             >
-              Неполные пациенты
+              Серии и модальности
             </Button>
           )}
           {record.current_stage >= 1 && record.status !== 'pending' && (

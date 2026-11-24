@@ -12,7 +12,7 @@ import QualityReport from './components/QualityReport';
 import ClinicalReport from './components/ClinicalReport';
 import NIfTIViewer from './components/NIfTIViewer';
 import ValidationPanel from './components/ValidationPanel';
-import IncompletePatients from './components/IncompletePatients';
+import SeriesModalities from './components/SeriesModalities';
 import PipelineLosses from './components/PipelineLosses';
 import './App.css';
 import { getEntitiesForRun, getKappaMe, getKappaHealth } from './services/api';
@@ -245,7 +245,7 @@ function App() {
   };
 
   /**
-   * Показать неполных пациентов из истории
+   * Показать серии и модальности прогона из истории
    */
   const handleShowHistoryIncompletePatients = (runId, status) => {
     setHistoryIncompletePatientsRunId(runId);
@@ -599,7 +599,7 @@ function App() {
               />
             )}
             {showHistoryIncompletePatients && (
-              <IncompletePatients
+              <SeriesModalities
                 runId={historyIncompletePatientsRunId}
                 visible={showHistoryIncompletePatients}
                 onClose={() => setShowHistoryIncompletePatients(false)}
