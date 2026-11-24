@@ -118,6 +118,18 @@ export const getLongitudinalDiff = async (patientId, lesionType = 'multiple_scle
 };
 
 /**
+ * Проверка деперсонализации сформированного исследования (ПМИ, таблица 3).
+ * Сканирует дерево заново по запросу; список атрибутов у сканера свой,
+ * по DICOM PS3.15, а не из конфига анонимизации.
+ */
+export const getDeidentificationCheck = async (runId, { sample = false } = {}) => {
+  const response = await apiClient.get(`/deidentification/${runId}`, {
+    params: { sample, with_source: true },
+  });
+  return response.data;
+};
+
+/**
  * Входные файлы, отклонённые как некорректные (этап 01, ПМИ таблица 19).
  * 404 означает, что отчёта нет: этап ещё не завершён или прогон старше проверки.
  */
