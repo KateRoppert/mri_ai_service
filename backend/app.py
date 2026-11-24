@@ -1110,8 +1110,11 @@ async def get_stage_statistics_endpoint(
             "live": True,
             "complete_sessions": live["complete_sessions"],
             "total_sessions": previous_complete or live["seen_sessions"],
-            # Для идущего этапа потерь не бывает: ещё не сделанное не потеряно.
-            "lost_sessions": 0,
+            # Просто разница. Потерей она становится только у завершённого
+            # этапа, и решает это тот, кто знает его статус, — интерфейс.
+            "lost_sessions": max(
+                0, (previous_complete or live["seen_sessions"])
+                - live["complete_sessions"]),
         })
 
     return StageStatisticsResponse(stages=stages)
