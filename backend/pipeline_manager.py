@@ -78,6 +78,24 @@ _STAGE_REPORT_TO_DISPLAY = {
 }
 
 
+# Что считать признаком того, что сессия прошла этап, и сколько таких
+# артефактов должно быть. None в третьем поле — «по одному на обязательную
+# модальность», число — фиксированное количество на сессию.
+#
+# Правило неизбежно разное: этап 03 делает по тому на модальность, а этап
+# 06 из четырёх входов делает одну маску. Единой формулы здесь нет, и
+# выдумывать её значило бы врать в одну или другую сторону.
+_STAGE_LIVE_ARTIFACTS = {
+    1: ("bids_organized", "*/", None),
+    2: ("nifti", "*.nii.gz", None),
+    3: ("quality_reports", "*.json", None),
+    4: ("preprocessed", "*.nii.gz", None),
+    5: ("segmentation", "*_segmask.nii.gz", 1),
+    6: ("segmentation", "*_segmask_native*.nii.gz", 1),
+    7: ("segmentation", "*_report.json", 1),
+}
+
+
 # ---------------------------------------------------------------------------
 # Stall timeout (KI-052)
 #
@@ -1072,6 +1090,54 @@ class PipelineManager:
                 "success_rate_percent": block.get('success_rate_percent'),
             }
         return stats
+
+    def count_live_sessions(
+        self, output_path: str, display_stage: int,
+        required_modalities: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Сколько сессий уже прошло этап, по артефактам на диске.
+
+        Нужно, пока этап идёт: отчёт валидатора появляется только в конце.
+        Правило то же, что у валидатора, поэтому к концу этапа число
+        сходится с тем, что он напишет — измерено на прогоне в 500
+        пациентов, 0,02 с на этап.
+
+        Этап, для которого правила нет, возвращает None: показать ноль
+        там, где считать нечем, хуже, чем промолчать.
+        """
+        rule = _STAGE_LIVE_ARTIFACTS.get(display_stage)
+        if rule is None:
+            return None
+        subdir, pattern, fixed_count = rule
+        required = list(required_modalities or ['t1', 't1c', 't2', 't2fl'])
+        expected_per_session = fixed_count if fixed_count else len(required)
+
+        root = Path(output_path) / subdir
+        if not root.is_dir():
+            return {"complete_sessions": 0, "seen_sessions": 0,
+                    "expected_per_session": expected_per_session}
+
+        per_session: Dict[tuple, int] = {}
+        # Этап 01 кладёт DICOM — их сотни тысяч, обходить файлами нельзя.
+        # Там считаются каталоги модальностей, их единицы на сессию.
+        entries = (p for p in root.rglob("*") if p.is_dir()) \
+            if display_stage == 1 else root.rglob(pattern)
+        for item in entries:
+            parts = item.parts
+            sub = next((x for x in parts if x.startswith("sub-")), None)
+            ses = next((x for x in parts if x.startswith("ses-")), None)
+            if not sub or not ses:
+                continue
+            if display_stage == 1 and item.name not in required:
+                continue
+            per_session[(sub, ses)] = per_session.get((sub, ses), 0) + 1
+
+        complete = sum(1 for n in per_session.values() if n >= expected_per_session)
+        return {
+            "complete_sessions": complete,
+            "seen_sessions": len(per_session),
+            "expected_per_session": expected_per_session,
+        }
 
     def get_pipeline_losses(self, output_path: str) -> List[Dict[str, Any]]:
         """

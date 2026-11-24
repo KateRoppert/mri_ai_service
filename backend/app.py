@@ -1081,10 +1081,40 @@ async def get_stage_statistics_endpoint(
         raise HTTPException(status_code=404, detail="Pipeline run not found")
 
     stats = pipeline_manager.get_stage_statistics(run.output_path)
-    return StageStatisticsResponse(stages=[
-        {"stage_number": number, **payload}
-        for number, payload in sorted(stats.items())
-    ])
+
+    try:
+        from utils.config_loader import load_lesion_type_config
+        required = load_lesion_type_config(
+            run.lesion_type or 'glioblastoma')['required_modalities']
+    except Exception:  # noqa: BLE001 — без канона считаем по умолчанию ГБМ
+        required = ['t1', 't1c', 't2', 't2fl']
+
+    stages = []
+    previous_complete = None
+    for number in range(1, 8):
+        payload = stats.get(number)
+        if payload:
+            stages.append({"stage_number": number, "live": False, **payload})
+            previous_complete = payload["complete_sessions"]
+            continue
+
+        # Отчёта нет: этап ещё идёт, либо это 07/08, которые его не пишут.
+        live = pipeline_manager.count_live_sessions(
+            run.output_path, number, required_modalities=required)
+        if not live or (live["seen_sessions"] == 0
+                        and number != (run.current_stage or 0)):
+            continue
+        stages.append({
+            "stage_number": number,
+            "stage": f"этап {number}",
+            "live": True,
+            "complete_sessions": live["complete_sessions"],
+            "total_sessions": previous_complete or live["seen_sessions"],
+            # Для идущего этапа потерь не бывает: ещё не сделанное не потеряно.
+            "lost_sessions": 0,
+        })
+
+    return StageStatisticsResponse(stages=stages)
 
 @app.get("/api/deidentification/{run_id}", response_model=DeidentificationResponse)
 async def get_deidentification_endpoint(
