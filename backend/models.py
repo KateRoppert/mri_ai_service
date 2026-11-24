@@ -604,12 +604,18 @@ class StageStatistics(BaseModel):
     stage: str = Field(..., description="Внутреннее имя этапа, например 03_convert")
     complete_sessions: int = Field(..., description="Вышло полными")
     total_sessions: int = Field(..., description="Вошло в этап")
-    lost_sessions: int = Field(..., description="Разница; 0 — ничего не потеряно")
+    lost_sessions: int = Field(
+        ...,
+        description="Разница total - complete. Потерей это становится только "
+                    "у завершённого этапа: у идущего несделанное ещё не "
+                    "потеряно. Вердикт выносит тот, кто знает статус этапа",
+    )
     live: bool = Field(
         False,
-        description="Число посчитано по файлам на диске, пока этап идёт. "
-                    "Растёт, и «потеряно» для него смысла не имеет: ещё не "
-                    "сделанное не потеряно",
+        description="Число посчитано по файлам на диске, а не взято из отчёта "
+                    "валидатора. Это про ИСТОЧНИК числа, а не про состояние "
+                    "этапа: у 07 и 08 отчётов нет вовсе, и их завершённый "
+                    "итог тоже приходит живым счётом",
     )
     complete_patients: Optional[int] = None
     total_patients: Optional[int] = None

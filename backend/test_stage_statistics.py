@@ -198,8 +198,11 @@ def test_a_running_stage_without_a_report_is_counted_live(tmp_path):
     assert stages[1]["live"] is False
     assert stages[2]["live"] is True
     assert stages[2]["complete_sessions"] == 1      # только sub-001 собран
-    # Для идущего этапа потерь не бывает: ещё не сделанное не потеряно.
-    assert stages[2]["lost_sessions"] == 0
+    # lost_sessions — это разница, а не вердикт. Потерей она становится
+    # только у завершённого этапа, и решает это интерфейс, который знает
+    # статус. Здесь этап идёт, и 512 «недостающих» просто ещё не сделаны.
+    assert stages[2]["lost_sessions"] == 512
+    assert stages[2]["total_sessions"] == 513
 
 
 def test_stages_that_never_started_are_not_listed(tmp_path):
@@ -219,3 +222,30 @@ def test_stages_that_never_started_are_not_listed(tmp_path):
         response = TestClient(app).get("/api/stage-statistics/run-1")
 
     assert [s["stage_number"] for s in response.json()["stages"]] == [1]
+
+
+def test_a_finished_stage_without_a_report_still_gets_its_numbers(tmp_path):
+    """Этапы 07 и 08 отчёта не пишут — их завершённый итог приходит живым
+    счётом. Признак live говорит об ИСТОЧНИКЕ числа, а не о том, что этап
+    ещё идёт: иначе завершённый этап выглядел бы незаконченным."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from app import app
+
+    _write_reports(tmp_path, only=[
+        "bids_organized/incomplete_data/01_reorganize_folders_incomplete_data.json"])
+    base = tmp_path / "segmentation/sub-001/ses-001/anat/glioblastoma"
+    base.mkdir(parents=True)
+    (base / "sub-001_ses-001_t1_segmask_native_t1.nii.gz").write_bytes(b"x")
+
+    run = SimpleNamespace(run_id="run-1", output_path=str(tmp_path),
+                          lesion_type="glioblastoma", current_stage=7)
+    with patch("app.get_pipeline_run", return_value=run):
+        response = TestClient(app).get("/api/stage-statistics/run-1")
+
+    stages = {s["stage_number"]: s for s in response.json()["stages"]}
+    assert stages[6]["live"] is True
+    assert stages[6]["complete_sessions"] == 1
