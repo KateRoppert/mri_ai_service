@@ -21,6 +21,15 @@ import { saveAssignment, discardSession, mergeSessions } from '../services/api';
 
 const { Text } = Typography;
 
+/** Этап 01 пишет имя как «ProtocolName | SeriesDescription». Когда обе
+ *  половины совпадают, вторая только отнимает ширину у строки. */
+const seriesName = (description) => {
+  if (!description) return '';
+  const parts = description.split('|').map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 2 && parts[0] === parts[1]) return parts[0];
+  return description;
+};
+
 const REASON_LABELS = {
   unrecognized: 'алгоритм не распознал',
   lost_deduplication: 'алгоритм распознал, но выбрал другую копию',
@@ -215,9 +224,11 @@ const SeriesModalitiesPane = ({ runId, session, sessions = [], onActionComplete 
       title: 'Серия (имя из протокола DICOM)',
       dataIndex: 'series_description',
       key: 'series',
+      // Имена серий длинные и переносятся по символам, если не дать ширину.
+      width: 320,
       render: (val, row) => (
-        <Space size={4}>
-          <Text>{val || <Text type="secondary">без описания</Text>}</Text>
+        <Space size={4} wrap={false}>
+          <Text>{seriesName(val) || <Text type="secondary">без описания</Text>}</Text>
           {row.kind === 'unrecognized' && <Tag color="warning">не распознана</Tag>}
         </Space>
       ),
@@ -232,7 +243,7 @@ const SeriesModalitiesPane = ({ runId, session, sessions = [], onActionComplete 
     {
       title: 'Присвоенная модальность',
       key: 'assigned',
-      width: 220,
+      width: 170,
       render: (_, row) => {
         if (row.assigned) {
           return (
@@ -255,7 +266,7 @@ const SeriesModalitiesPane = ({ runId, session, sessions = [], onActionComplete 
     {
       title: 'Состояние',
       key: 'state',
-      width: 230,
+      width: 200,
       render: (_, row) => {
         if (row.assigned) return <Text type="secondary">в наборе</Text>;
         return (
