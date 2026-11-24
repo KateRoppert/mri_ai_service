@@ -82,6 +82,8 @@ data/dropbox_33/
 data/templates/ms_zones_raw/
 data/templates/ms_zones_work/
 data/MS60
+# NSK34 — клинический набор ФЦН, нужен локально для прогона проверок ПМИ
+data/NSK34/
 .superpowers/
 
 # Generated longitudinal diff cache
