@@ -14,6 +14,7 @@ import StageProgress from './StageProgress';
 import QualityReport from './QualityReport';
 import ValidationErrorsAlert from './ValidationErrorsAlert';
 import DeidentificationCheck from './DeidentificationCheck';
+import { getStageStatistics } from '../services/api';
 import NIfTIViewer from './NIfTIViewer';
 import ClinicalReport from './ClinicalReport';
 import SeriesModalities from './SeriesModalities';
@@ -37,6 +38,10 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
   const [validationRef, setValidationRef] = useState(null);
   const [parentRunId, setParentRunId] = useState(null);
   const [kappaDeferred, setKappaDeferred] = useState(null);
+  // Итоги этапов: сколько сессий вошло и сколько вышло полными. Числа
+  // пишет валидатор внутри каждого этапа, в его *_incomplete_data.json,
+  // поэтому обновляются они по мере завершения этапов.
+  const [stageStats, setStageStats] = useState({});
   // WS callbacks close over a stale render; refs keep terminal-state guards correct.
   const statusRef = useRef('running');
   const terminalNotifiedRef = useRef(false);
@@ -53,6 +58,7 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
     // button, and stale stages show the old run's progress bars.
     setStatus('running');
     setStages({});
+    setStageStats({});
     setOverallProgress(0);
     setCurrentStage(0);
     setError(null);
@@ -107,9 +113,24 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
   /**
    * Обработчик сообщений от WebSocket
    */
+  const refreshStageStats = async () => {
+    if (!runId) return;
+    try {
+      const data = await getStageStatistics(runId);
+      const byNumber = {};
+      (data.stages || []).forEach((s) => { byNumber[s.stage_number] = s; });
+      setStageStats(byNumber);
+    } catch {
+      // Счётчик — дополнение к прогрессу, а не его условие: отчёта может
+      // ещё не быть, и молчать здесь правильнее, чем мешать мониторингу.
+    }
+  };
+
   const handleWebSocketMessage = (data) => {
     if (data.type === 'progress_update' || data.type === 'status') {
       updateStatus(data);
+      // Этап мог только что закончиться — тогда появился и его отчёт.
+      refreshStageStats();
     } else if (data.type === 'kappa_upload_deferred') {
       const reason = data.detail?.reason;
       if (
@@ -509,6 +530,7 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
             onShowVisualization={stageData.stage_number === 6 ? handleShowVisualization : null}
             onShowClinicalReport={(stageData.stage_number === 6 || stageData.stage_number === 7) ? handleShowClinicalReport : null}
             onShowIncompletePatients={stageData.stage_number === 1 ? handleShowIncompletePatients : null}
+            stats={stageStats[stageData.stage_number]}
             />
         ))
         ) : (

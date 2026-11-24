@@ -69,6 +69,7 @@ from models import (
     VolumeDiffPair,
     VolumeDiffResponse,
     ValidationErrorsResponse,
+    StageStatisticsResponse,
     DeidentificationResponse,
     IncompletePatientsResponse,
     SeriesAssignment,
@@ -1059,6 +1060,31 @@ async def get_history(
         runs=history_items
     )
 
+
+@app.get("/api/stage-statistics/{run_id}", response_model=StageStatisticsResponse)
+async def get_stage_statistics_endpoint(
+    run_id: str,
+    db: Session = Depends(get_db)
+):
+    """Сколько сессий вошло в каждый этап и сколько вышло полными.
+
+    ПМИ, таблица 5: сверка состава и количества на выходе этапа с тем, что
+    было на входе. Числа не считаются заново — их уже посчитал
+    InputOutputValidator внутри каждого этапа.
+
+    Этап, у которого отчёта нет (07 и 08 его не пишут, либо очередь до
+    этапа не дошла), в ответе отсутствует: ноль прочитался бы как «всё
+    потеряно».
+    """
+    run = get_pipeline_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+
+    stats = pipeline_manager.get_stage_statistics(run.output_path)
+    return StageStatisticsResponse(stages=[
+        {"stage_number": number, **payload}
+        for number, payload in sorted(stats.items())
+    ])
 
 @app.get("/api/deidentification/{run_id}", response_model=DeidentificationResponse)
 async def get_deidentification_endpoint(

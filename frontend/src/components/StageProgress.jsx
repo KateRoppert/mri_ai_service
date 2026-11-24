@@ -1,7 +1,7 @@
 /**
  * Компонент для отображения прогресса одного этапа
  */
-import { Progress, Space, Tag, Button } from 'antd';
+import { Progress, Space, Tag, Button, Tooltip } from 'antd';
 import {
   CheckCircleOutlined,
   CloseCircleOutlined,
@@ -14,7 +14,8 @@ import {
   TeamOutlined
 } from '@ant-design/icons';
 
-const StageProgress = ({ stageNumber, stageName, status, progress, onShowQualityReport, onShowVisualization, onShowClinicalReport, onShowIncompletePatients }) => {
+const StageProgress = ({ stageNumber, stageName, status, progress, stats,
+  onShowQualityReport, onShowVisualization, onShowClinicalReport, onShowIncompletePatients }) => {
   /**
    * Определяем цвет и иконку в зависимости от статуса
    */
@@ -82,6 +83,24 @@ const StageProgress = ({ stageNumber, stageName, status, progress, onShowQuality
           </Tag>
           <strong>Этап {stageNumber}:</strong>
           <span>{stageName}</span>
+          {/* Сколько сессий вошло в этап и сколько вышло полными. Цифры
+              пишет валидатор внутри самого этапа, здесь только показ.
+              Жёлтый — потеря, а не авария: неполный пациент законно не
+              доходит до сегментации, и красить это как сбой значило бы
+              приучить врача не смотреть на красное. */}
+          {stats && (
+            <Tooltip
+              title={stats.lost_sessions > 0
+                ? `Вошло сессий: ${stats.total_sessions}, вышло полными: ${stats.complete_sessions}. `
+                  + `Потеряно: ${stats.lost_sessions} — причины в «Потерях пайплайна».`
+                : `Вошло сессий: ${stats.total_sessions}, вышло полными: ${stats.complete_sessions}. `
+                  + 'Ни одна сессия не потеряна.'}
+            >
+              <Tag color={stats.lost_sessions > 0 ? 'warning' : 'success'}>
+                {stats.complete_sessions} / {stats.total_sessions}
+              </Tag>
+            </Tooltip>
+          )}
         </Space>
         
         <Space>
