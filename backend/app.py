@@ -71,6 +71,7 @@ from models import (
     ValidationErrorsResponse,
     DeidentificationResponse,
     IncompletePatientsResponse,
+    SeriesAssignment,
     RelabelSeriesRequest,
     RelabelSeriesResponse,
     AssignmentRequest,
@@ -1495,11 +1496,15 @@ async def get_mcdonald_reports(
 @app.get("/api/incomplete-patients/{run_id}", response_model=IncompletePatientsResponse)
 async def get_incomplete_patients(
     run_id: str,
+    scope: str = "review",
     db: Session = Depends(get_db)
 ):
-    """
-    Получить список неполных сессий (не хватает требуемых модальностей)
-    для данного запуска — очередь ручного review для врача
+    """Сессии прогона с присвоенными модальностями по каждой серии.
+
+    scope="review" — только требующие внимания врача (как было).
+    scope="all" — все сессии прогона: ПМИ, таблица 4, шаг 3 требует видеть
+    присвоенный тип последовательности по КАЖДОЙ серии, а не только у
+    проблемных пациентов. Просмотр побочных эффектов не имеет.
     """
     logger.info(f"Запрос неполных пациентов для run_id: {run_id}")
 
@@ -1508,7 +1513,8 @@ async def get_incomplete_patients(
         raise HTTPException(status_code=404, detail="Pipeline run not found")
 
     sessions = pipeline_manager.get_incomplete_patients(
-        run.output_path, lesion_type=run.lesion_type or 'glioblastoma', current_run_id=run_id,
+        run.output_path, lesion_type=run.lesion_type or 'glioblastoma',
+        current_run_id=run_id, scope=scope,
     )
 
     # Флаг лежит на прогоне, занимающем путь, — там же его и спрашиваем.

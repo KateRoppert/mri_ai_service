@@ -70,7 +70,7 @@ const StageProgress = ({ stageNumber, stageName, status, progress, onShowQuality
   const showVisualizationButton = stageNumber === 6 && status === 'completed' && onShowVisualization;
   const showClinicalButton = (stageNumber === 6 || stageNumber === 7) && status === 'completed' && onShowClinicalReport;
 
-  // Показываем кнопку неполных пациентов только для 1-го этапа после завершения
+  // Кнопка «Серии и модальности» — только для 1-го этапа после завершения
   const showIncompletePatientsButton = stageNumber === 1 && status === 'completed' && onShowIncompletePatients;
 
   return (
@@ -85,7 +85,7 @@ const StageProgress = ({ stageNumber, stageName, status, progress, onShowQuality
         </Space>
         
         <Space>
-          {/* Кнопка неполных пациентов */}
+          {/* Кнопка «Серии и модальности» */}
           {showIncompletePatientsButton && (
             <Button
               type="link"
@@ -93,7 +93,7 @@ const StageProgress = ({ stageNumber, stageName, status, progress, onShowQuality
               icon={<TeamOutlined />}
               onClick={onShowIncompletePatients}
             >
-              Неполные пациенты
+              Серии и модальности
             </Button>
           )}
 

@@ -869,6 +869,7 @@ class PipelineManager:
     def get_incomplete_patients(
         self, output_path: str, lesion_type: str = 'glioblastoma',
         current_run_id: Optional[str] = None,
+        scope: str = 'review',
     ) -> List[Dict[str, Any]]:
         """
         Read dataset_mapping.json and return the doctor-review queue for a
@@ -915,14 +916,28 @@ class PipelineManager:
                     current_run_id is None
                     or session_data.get('merged_at_run_id') == current_run_id
                 )
-                needs_review = (
-                    status == 'incomplete'
-                    or (status == 'complete' and has_alternatives)
-                    or status == 'discarded'
-                    or is_visible_merge
-                    or manually_reviewed
-                )
-                if not needs_review:
+                # Одна причина на сессию, в порядке убывания срочности: по ней
+                # интерфейс раскладывает сессии на группы, и правило должно
+                # жить здесь, а не повторяться на фронте. Терминальные статусы
+                # старше неполноты: решение по ним уже принято, внимания они
+                # не требуют.
+                if status == 'discarded':
+                    review_reason = 'discarded'
+                elif is_visible_merge:
+                    review_reason = 'merged'
+                elif status == 'incomplete':
+                    review_reason = 'incomplete'
+                elif status == 'complete' and has_alternatives:
+                    review_reason = 'alternatives'
+                elif manually_reviewed:
+                    review_reason = 'reviewed'
+                else:
+                    review_reason = None
+
+                # scope='all' отдаёт все сессии прогона: ПМИ требует видеть
+                # присвоенную модальность по каждой серии, а не только у
+                # проблемных пациентов (таблица 4, шаг 3).
+                if scope != 'all' and review_reason is None:
                     continue
 
                 # manually_reviewed is the ONLY reason this session is
@@ -930,7 +945,10 @@ class PipelineManager:
                 # to reconsider) — a one-shot confirmation, not a permanent
                 # audit-trail entry like "discarded". Clear it now so the
                 # NEXT fetch (doctor reopens the queue later) excludes it.
-                if manually_reviewed and status == 'complete' and not has_alternatives:
+                if (scope == 'review' and manually_reviewed
+                        and status == 'complete' and not has_alternatives):
+                    # Просмотр всех сессий не должен тратить подтверждение:
+                    # врач, пролиставший список, потерял бы «стала полной».
                     session_data['manually_reviewed'] = False
                     mapping_changed = True
 
@@ -953,7 +971,27 @@ class PipelineManager:
                     for modality in sorted(required)
                     if modality in series
                 ]
+                # Таблица сопоставления строится по этому полю: selected
+                # перечисляет только обязательные модальности, и серия,
+                # присвоенная необязательной (t1c в исследовании РС), была бы
+                # не видна вовсе.
+                all_series = sorted(
+                    (
+                        {
+                            "modality": modality,
+                            "series_description": (info or {}).get(
+                                'series_description', ''),
+                            "original_path": (info or {}).get('original_path', ''),
+                            "slice_count": (info or {}).get('slice_count', 0),
+                            "required": modality in required,
+                        }
+                        for modality, info in series.items()
+                    ),
+                    key=lambda item: (not item["required"], item["modality"]),
+                )
                 results.append({
+                    "review_reason": review_reason,
+                    "all_series": all_series,
                     "patient_id": patient_id,
                     "original_id": patient_data.get('original_id', ''),
                     "session_id": session_id,

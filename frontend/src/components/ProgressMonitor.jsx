@@ -16,7 +16,7 @@ import ValidationErrorsAlert from './ValidationErrorsAlert';
 import DeidentificationCheck from './DeidentificationCheck';
 import NIfTIViewer from './NIfTIViewer';
 import ClinicalReport from './ClinicalReport';
-import IncompletePatients from './IncompletePatients';
+import SeriesModalities from './SeriesModalities';
 import wsService from '../services/websocket';
 import { confirmAndResume } from '../utils/resumeRun';
 import { getPipelineStatus, getEntitiesForRun, stopPipelineRun } from '../services/api';
@@ -558,7 +558,7 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
           lesionType={lesionType}
         />
       )}
-      <IncompletePatients
+      <SeriesModalities
         runId={runId}
         visible={showIncompletePatients}
         onClose={() => setShowIncompletePatients(false)}
