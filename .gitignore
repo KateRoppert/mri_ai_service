@@ -87,6 +87,11 @@ data/NSK/
 data/NSK34/
 # Подготовленные наборы под проверки ПМИ — производные от клинических
 data/pmi_checks/
+# Эксперименты с классификацией туберкулёза: веса и окружение тяжёлые,
+# а данные производны от клинических
+services/tb-clf/venv/
+services/tb-clf/weights/
+services/tb-clf/data/
 .superpowers/
 
 # Generated longitudinal diff cache
