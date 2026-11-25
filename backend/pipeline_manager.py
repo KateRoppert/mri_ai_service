@@ -31,6 +31,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from utils.dicom_file_ops import find_dicom_files, copy_and_anonymize_series, MODALITY_BIDS_SUFFIX
 from utils.config_loader import load_lesion_type_config
+from utils.stage_reports import STAGE_REPORT_FILES
 from scripts.metadata_extractor import MetadataExtractor
 
 logger = logging.getLogger(__name__)
@@ -56,13 +57,10 @@ _BIDS_SESSION_ID_PATTERN = re.compile(r'^ses-\d+$')
 # 01/03/04/05/06 into their own output directories, but never read by
 # anything (KI-054 in KNOWN_ISSUES.md). Stages 07/08 don't write this
 # report yet — not covered here.
-_LOSS_REPORT_FILES = [
-    ("01_reorganize", "bids_organized/incomplete_data/01_reorganize_folders_incomplete_data.json"),
-    ("03_convert", "nifti/incomplete_data/03_convert_to_nifti_incomplete_data.json"),
-    ("04_quality", "quality_reports/incomplete_data/04_assess_quality_incomplete_data.json"),
-    ("05_preprocessing", "preprocessed/incomplete_data/preprocessing_incomplete_data.json"),
-    ("06_segmentation", "segmentation/incomplete_data/segmentation_incomplete_data.json"),
-]
+# Пути к отчётам этапов живут в utils/stage_reports.py: их читает не только
+# бэкенд, но и оркестратор — он по ним решает, есть ли смысл идти дальше.
+# Две копии разъехались бы в день, когда этап сменит каталог вывода.
+_LOSS_REPORT_FILES = STAGE_REPORT_FILES
 
 
 # Номер этапа в интерфейсе для каждого отчёта о потерях. Маппинг тот же, что
