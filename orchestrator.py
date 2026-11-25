@@ -12,6 +12,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 
 # Импорт из utils
+from utils.stage_reports import nothing_left_to_process
 from utils.config_loader import (
     load_config,
     resolve_paths,
@@ -465,7 +466,24 @@ def run_pipeline(
             logger.error(f"PIPELINE STOPPED due to critical error in {stage_name}")
             logger.error("="*70)
             break
-        
+
+        # Дальше может быть нечего обрабатывать. Этап при пустом входе
+        # возвращается с кодом 0 — и правильно делает, он не ломался, — но
+        # прогон, не обработавший ни одного пациента, проходил все семь
+        # этапов и выглядел полностью успешным. ПМИ (таблица 7) ждёт, что
+        # обработка завершится на первом этапе.
+        #
+        # Это не ошибка: этап отработал и честно сообщил, что годных данных
+        # нет. Поэтому INFO, а не ERROR, и статус этапа остаётся SUCCESS.
+        stop_reason = nothing_left_to_process(
+            config['general']['root_output_dir'], stage_name)
+        if stop_reason:
+            logger.info("")
+            logger.info("="*70)
+            logger.info(f"PIPELINE STOPPED: {stop_reason}")
+            logger.info("="*70)
+            break
+
         logger.info("")
     
     # Итоги

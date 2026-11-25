@@ -85,6 +85,8 @@ data/MS60
 # NSK — клинический набор ФЦН (35 пациентов), нужен локально для проверок ПМИ
 data/NSK/
 data/NSK34/
+# Подготовленные наборы под проверки ПМИ — производные от клинических
+data/pmi_checks/
 .superpowers/
 
 # Generated longitudinal diff cache
