@@ -14,6 +14,7 @@ import StageProgress from './StageProgress';
 import QualityReport from './QualityReport';
 import ValidationErrorsAlert from './ValidationErrorsAlert';
 import DeidentificationCheck from './DeidentificationCheck';
+import IncompleteSetsAlert from './IncompleteSetsAlert';
 import { getStageStatistics } from '../services/api';
 import NIfTIViewer from './NIfTIViewer';
 import ClinicalReport from './ClinicalReport';
@@ -388,6 +389,14 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
     >
       {/* Отклонённые входные файлы: плашки нет, если отклонять было нечего. */}
       <ValidationErrorsAlert runId={runId} />
+
+      {/* Недостаточность модальностей (ПМИ, таблица 7). Плашки нет, если
+          неполных наборов не было. */}
+      <IncompleteSetsAlert
+        runId={runId}
+        stageOneStats={stageStats[1]}
+        onOpenDetails={handleShowIncompletePatients}
+      />
 
       {/* Проверка деперсонализации — по нажатию, см. DeidentificationCheck. */}
       <div style={{ marginBottom: 16 }}>

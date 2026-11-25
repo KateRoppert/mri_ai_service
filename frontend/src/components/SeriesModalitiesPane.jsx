@@ -18,6 +18,7 @@ import {
 } from 'antd';
 import { DeleteOutlined } from '@ant-design/icons';
 import { saveAssignment, discardSession, mergeSessions } from '../services/api';
+import { PROTOCOL_NAMES } from '../constants/modalities';
 
 const { Text } = Typography;
 
@@ -37,15 +38,6 @@ const REASON_LABELS = {
   from_other_session: 'перенесена из другой сессии пациента',
   cleared_by_doctor: 'снята врачом',
   currently_selected: 'сейчас выбрана для другой модальности',
-};
-
-// Как эти последовательности названы в ПМИ. Комиссия сверяет с протоколом
-// дословно, а не переводит t2fl в T2-FLAIR в голове.
-const PROTOCOL_NAMES = {
-  t1: 'T1w',
-  t1c: 'T1c',
-  t2: 'T2w',
-  t2fl: 'T2-FLAIR',
 };
 
 /** Черновик набора по тому, что пришло с сервера. */
