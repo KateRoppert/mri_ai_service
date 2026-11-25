@@ -373,6 +373,11 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
 
   const overallStatus = getOverallStatus();
 
+  // Сигнал к перезапросу плашек: отчёты этапа 01 появляются в момент его
+  // завершения. Привязка к статусу, а не к каждому обновлению прогресса,
+  // чтобы не слать по два запроса на каждый тик.
+  const stageOneSignal = `${stages[1]?.status || ''}:${stageStats[1]?.complete_sessions ?? ''}`;
+
   return (
     <Card
       title={
@@ -388,12 +393,13 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
       }
     >
       {/* Отклонённые входные файлы: плашки нет, если отклонять было нечего. */}
-      <ValidationErrorsAlert runId={runId} />
+      <ValidationErrorsAlert runId={runId} reloadKey={stageOneSignal} />
 
       {/* Недостаточность модальностей (ПМИ, таблица 7). Плашки нет, если
           неполных наборов не было. */}
       <IncompleteSetsAlert
         runId={runId}
+        reloadKey={stageOneSignal}
         stageOneStats={stageStats[1]}
         onOpenDetails={handleShowIncompletePatients}
       />

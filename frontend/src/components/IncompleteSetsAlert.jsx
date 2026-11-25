@@ -15,7 +15,7 @@ import { useEffect, useState } from 'react';
 import { getIncompletePatients } from '../services/api';
 import { protocolName } from '../constants/modalities';
 
-const IncompleteSetsAlert = ({ runId, stageOneStats, onOpenDetails }) => {
+const IncompleteSetsAlert = ({ runId, reloadKey, stageOneStats, onOpenDetails }) => {
   const [sessions, setSessions] = useState([]);
 
   useEffect(() => {
@@ -29,7 +29,11 @@ const IncompleteSetsAlert = ({ runId, stageOneStats, onOpenDetails }) => {
         if (!cancelled) setSessions([]);
       });
     return () => { cancelled = true; };
-  }, [runId]);
+    // reloadKey меняется, когда этап 01 завершился: отчёт пишется в его
+    // конце, а плашка монтируется раньше и при первом запросе получает
+    // 404. Без перезапроса она не появилась бы именно в том сценарии,
+    // ради которого нужна, — когда за прогоном смотрят с начала.
+  }, [runId, reloadKey]);
 
   const incomplete = sessions.filter((s) => s.review_reason === 'incomplete');
   if (incomplete.length === 0) return null;

@@ -21,7 +21,7 @@ const COLUMNS = [
   { title: 'Причина', dataIndex: 'reason', key: 'reason' },
 ];
 
-const ValidationErrorsAlert = ({ runId }) => {
+const ValidationErrorsAlert = ({ runId, reloadKey }) => {
   const [rejected, setRejected] = useState([]);
 
   useEffect(() => {
@@ -35,7 +35,11 @@ const ValidationErrorsAlert = ({ runId }) => {
         if (!cancelled) setRejected([]);
       });
     return () => { cancelled = true; };
-  }, [runId]);
+    // reloadKey меняется, когда этап 01 завершился: отчёт пишется в его
+    // конце, а плашка монтируется раньше и при первом запросе получает
+    // 404. Без перезапроса она не появилась бы именно в том сценарии,
+    // ради которого нужна, — когда за прогоном смотрят с начала.
+  }, [runId, reloadKey]);
 
   if (rejected.length === 0) return null;
 
