@@ -888,6 +888,30 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
           </div>
         );
       })}
+
+      {/* Динамика между сессиями (ПМИ, таблица 13). Таймлайн один на
+          ПАЦИЕНТА, а не на сессию, поэтому стоит после перебора отчётов, а не
+          внутри него. У пациента с одной сессией компонент не рисует ничего —
+          сравнивать не с чем.
+
+          Тип поражения передаём настоящий, а не зашитый: у глио динамика
+          считается по объёмам целиком (`/volume-diff`), у РС —
+          сопоставлением отдельных очагов (`/diff`), и выбор эндпоинта внутри
+          компонента зависит от этого значения. В ветке РС выше тип указан
+          строкой, здесь берём проп — иначе блока для глио не появилось бы
+          вовсе, что и было до правки. */}
+      {[...new Set(scopedVolumeReports.map((r) => r.patient_id))].map((patientId) => (
+        <div key={`dynamics-${patientId}`} style={{ marginTop: 16 }}>
+          <Divider orientation="left" style={{ fontSize: 14 }}>
+            <Space>📈 Динамика между сессиями</Space>
+          </Divider>
+          <LongitudinalTimeline
+            patientId={patientId}
+            lesionType={lesionType}
+            runId={runId}
+          />
+        </div>
+      ))}
     </>
   );
 };
