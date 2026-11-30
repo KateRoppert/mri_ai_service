@@ -325,6 +325,33 @@ class PipelineStartRequest(BaseModel):
     )
 
 
+class DeleteRunsRequest(BaseModel):
+    """Какие записи истории удалить.
+
+    Список, а не один идентификатор, даже для удаления одной строки: тогда
+    «удалить выбранные» и «очистить историю» идут одной веткой кода с
+    одинаковыми правилами отказа, а очистка истории не превращается в
+    несколько сотен запросов.
+    """
+    run_ids: List[str] = Field(
+        ..., min_length=1,
+        description="Идентификаторы запусков, которые нужно удалить",
+    )
+
+
+class DeleteRunsResponse(BaseModel):
+    """Что удалено и что отклонено — по каждому запуску отдельно.
+
+    Отказ не делает весь вызов неуспешным: при очистке истории нормально,
+    что один прогон идёт прямо сейчас, а остальные удаляются.
+    """
+    deleted: List[str] = Field(default_factory=list)
+    refused: List[dict] = Field(
+        default_factory=list,
+        description="[{run_id, reason}], reason: not_found | pending | running",
+    )
+
+
 class RequeueRequest(BaseModel):
     """Опции повторного запуска."""
     use_snapshot: bool = Field(

@@ -245,6 +245,68 @@ def update_pipeline_run(
     return run
 
 
+#: Прогон в этих состояниях удалять нельзя: процесс ещё пишет в его строку.
+#: Это техническая невозможность, а не суждение о замысле оператора — всё
+#: остальное, включая недоставленное в Kappa, он решает сам (решение
+#: владельца 30.11.2026: статус виден в строке истории).
+_IN_FLIGHT_STATUSES = ("pending", "running")
+
+
+def delete_pipeline_runs(db: Session, run_ids: List[str]) -> dict:
+    """Удалить записи истории. Возвращает, что удалено и что отклонено.
+
+    Файлы результатов на диске НЕ трогаются (решение владельца 30.11.2026):
+    чистка диска остаётся ручной, здесь уходит только запись.
+
+    Что происходит с чужими ссылками на прогон. В схеме нет ни одной
+    декларации FOREIGN KEY, только индексы, поэтому SQLite не каскадирует и
+    не запретит — висящие ссылки надо убирать руками, иначе они останутся
+    молча:
+
+    * `stage_executions` принадлежат прогону и уходят вместе с ним;
+    * `patient_registry.pipeline_run_id` ОБНУЛЯЕТСЯ, а строка остаётся. В ней
+      лежит `kappa_entity_id` — единственное, что не даёт залить то же
+      исследование в Kappa повторно (KI-084). Удалить её значило бы получить
+      дубль пациента при следующей выгрузке;
+    * `parent_run_id` у детей обнуляется: цепочка возобновлений не должна
+      указывать в пустоту.
+
+    Всё одной транзакцией: `registry_models` работает на том же `engine`.
+    """
+    # Внутри функции, а не на уровне модуля: registry_models импортирует
+    # Base и engine отсюда, то есть импорт наверху замкнул бы цикл.
+    from registry_models import PatientRegistry
+
+    deleted: List[str] = []
+    refused: List[dict] = []
+
+    for run_id in run_ids:
+        run = get_pipeline_run(db, run_id)
+        if run is None:
+            refused.append({"run_id": run_id, "reason": "not_found"})
+            continue
+        if run.status in _IN_FLIGHT_STATUSES:
+            refused.append({"run_id": run_id, "reason": run.status})
+            continue
+
+        db.query(StageExecution).filter(
+            StageExecution.run_id == run_id).delete(synchronize_session=False)
+        db.query(PatientRegistry).filter(
+            PatientRegistry.pipeline_run_id == run_id
+        ).update({"pipeline_run_id": None}, synchronize_session=False)
+        db.query(PipelineRun).filter(
+            PipelineRun.parent_run_id == run_id
+        ).update({"parent_run_id": None}, synchronize_session=False)
+        db.delete(run)
+        deleted.append(run_id)
+
+    db.commit()
+    if deleted:
+        logger.info("Удалено записей истории: %s (%s)", len(deleted),
+                    ", ".join(r[:8] for r in deleted))
+    return {"deleted": deleted, "refused": refused}
+
+
 def update_pipeline_run_if_active(
     db: Session,
     run_id: str,

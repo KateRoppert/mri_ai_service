@@ -50,13 +50,23 @@ def test_not_processed_sessions_are_listed_with_reasons():
     assert out["detail"]["blocked"] == []
 
 
-def test_nothing_ready_needs_attention_as_missing_files():
+def test_nothing_ready_leaves_the_delivery_queue_for_good():
+    """Все сессии потеряны при обработке — выгружать нечего.
+
+    Раньше здесь был `needs_attention`, и это оказалось ошибкой: плашка в
+    истории считает `pending` и `needs_attention`, то есть то, что оператор
+    может разрешить. Прогон без данных он разрешить не может ничем, и число в
+    плашке только росло — на 30.11.2026 так накопилось четыре прогона с
+    нулём файлов. Причина остаётся в `detail.reason`, так что видимость не
+    теряется.
+    """
     result = {"dataset_id": 353, "uploaded": 0, "total": 1,
               "sessions": [_not_processed("sub-001_ses-001", "нет данных после предобработки")]}
 
     out = classify(result, None, {}, NOW)
 
-    assert out["status"] == "needs_attention"
+    assert out["status"] == "not_applicable"
+    assert out["next_attempt"] is None
     assert out["detail"]["reason"] == "missing_files"
     assert out["detail"]["total"] == 1
     assert len(out["detail"]["not_processed"]) == 1

@@ -14,12 +14,14 @@ import {
   PauseCircleOutlined,
   CloudUploadOutlined,
   WarningOutlined,
+  DeleteOutlined,
 } from '@ant-design/icons';
 import {
   getPipelineHistory,
   retryKappaUpload,
   replaceKappaEntity,
   getKappaDeliverySummary,
+  deleteRuns,
 } from '../services/api';
 import { confirmAndResume } from '../utils/resumeRun';
 import TbVerdict from './TbVerdict';
@@ -29,6 +31,18 @@ import TbVerdict from './TbVerdict';
  * появился ещё один непоехавший прогон, она возвращается.
  */
 const summaryKey = (s) => `${s?.needs_attention ?? 0}:${s?.pending ?? 0}`;
+
+/**
+ * Идёт прямо сейчас — такую запись удалить нельзя: процесс ещё пишет в неё.
+ * Это единственный отказ, и он технический. Всё остальное, включая
+ * недоставленное в Kappa, решает оператор: статус он видит в строке.
+ */
+const isInFlight = (run) => run?.status === 'running' || run?.status === 'pending';
+
+/** Числится недоставленным в Kappa — не запрет, но об этом предупреждаем. */
+const isUndelivered = (run) =>
+  run?.kappa_upload?.status === 'pending' ||
+  run?.kappa_upload?.status === 'needs_attention';
 
 import DeidentificationCheck from './DeidentificationCheck';
 
@@ -42,6 +56,8 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
   const [deliverySummary, setDeliverySummary] = useState(null);
   const [deliveryDetail, setDeliveryDetail] = useState(null);
   const [retrying, setRetrying] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState([]);
+  const [deleting, setDeleting] = useState(false);
   const [replacing, setReplacing] = useState(null);
   // Закрытие сводной плашки. Ключ — сами числа, а не флаг: иначе плашка,
   // закрытая один раз, не вернулась бы при новой проблеме, и оператор
@@ -300,6 +316,108 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
   /**
    * Колонки таблицы
    */
+  /**
+   * Удалить переданные записи и разобрать ответ.
+   *
+   * Отказ по отдельной строке не делает вызов неуспешным, поэтому читаем
+   * `refused`, а не только код ответа: при очистке истории нормально, что
+   * один прогон идёт прямо сейчас, а остальные удалились.
+   */
+  const runDelete = async (runIds) => {
+    if (runIds.length === 0) return;
+    setDeleting(true);
+    try {
+      const result = await deleteRuns(runIds);
+      const removed = (result.deleted || []).length;
+      const refused = result.refused || [];
+      if (removed > 0) {
+        message.success(`Удалено записей: ${removed}`);
+      }
+      if (refused.length > 0) {
+        message.warning(
+          `Пропущено: ${refused.length} — выполняются прямо сейчас`,
+        );
+      }
+      setSelectedKeys([]);
+      await fetchHistory();
+    } catch (error) {
+      message.error(
+        `Не удалось удалить: ${error.response?.data?.detail || error.message}`,
+      );
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  /**
+   * «Очистить историю» — обо всех записях, а не только о текущей странице и
+   * не только о выбранном фильтре. Поэтому сначала запрашиваем полный
+   * список, а подтверждение называет точные числа: сколько уйдёт, сколько
+   * пропустится и сколько из уходящих числятся недоставленными в Kappa.
+   * Иначе оператор нажимает «очистить» в одном смысле, а получает другой.
+   */
+  const handleClearAll = async () => {
+    setDeleting(true);
+    let all = [];
+    try {
+      const data = await getPipelineHistory(10000, 0);
+      all = data.runs || [];
+    } catch (error) {
+      message.error(`Не удалось получить список: ${error.message}`);
+      setDeleting(false);
+      return;
+    }
+    setDeleting(false);
+
+    const deletable = all.filter((run) => !isInFlight(run));
+    const busy = all.length - deletable.length;
+    const undelivered = deletable.filter(isUndelivered).length;
+
+    if (deletable.length === 0) {
+      message.info('Удалять нечего: все записи выполняются прямо сейчас');
+      return;
+    }
+
+    Modal.confirm({
+      title: 'Очистить историю запусков?',
+      okText: `Удалить ${deletable.length}`,
+      okButtonProps: { danger: true },
+      cancelText: 'Отмена',
+      width: 520,
+      content: (
+        <Space direction="vertical" size={8}>
+          <span>Будет удалено записей: <b>{deletable.length}</b>.</span>
+          {busy > 0 && (
+            <span>Пропущено как выполняющиеся: <b>{busy}</b>.</span>
+          )}
+          {undelivered > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message={`Из них ещё не выгружены в Kappa: ${undelivered}`}
+              description="Записи уйдут вместе с невыполненной выгрузкой."
+            />
+          )}
+          <span style={{ color: '#888' }}>
+            Результаты на диске остаются — удаляются только записи истории.
+          </span>
+        </Space>
+      ),
+      onOk: () => runDelete(deletable.map((run) => run.run_id)),
+    });
+  };
+
+  const rowSelection = {
+    selectedRowKeys: selectedKeys,
+    onChange: setSelectedKeys,
+    // Галочка неактивна там, где удаление невозможно: правило видно ДО
+    // действия, а не прилетает ошибкой после.
+    getCheckboxProps: (record) => ({ disabled: isInFlight(record) }),
+  };
+
+  const selectedRuns = history.filter((run) => selectedKeys.includes(run.run_id));
+  const selectedUndelivered = selectedRuns.filter(isUndelivered).length;
+
   const columns = [
     {
       title: 'ID',
@@ -535,6 +653,41 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               { label: 'С ошибками', value: 'failed' },
             ]}
           />
+          <Popconfirm
+            title={`Удалить записей: ${selectedKeys.length}?`}
+            description={
+              <div style={{ maxWidth: 320 }}>
+                {selectedUndelivered > 0 && (
+                  <div style={{ marginBottom: 4 }}>
+                    Из них не выгружены в Kappa: <b>{selectedUndelivered}</b>.
+                  </div>
+                )}
+                Результаты на диске остаются — уйдут только записи истории.
+              </div>
+            }
+            okText="Удалить"
+            okButtonProps={{ danger: true }}
+            cancelText="Отмена"
+            disabled={selectedKeys.length === 0}
+            onConfirm={() => runDelete(selectedKeys)}
+          >
+            <Button
+              danger
+              icon={<DeleteOutlined />}
+              disabled={selectedKeys.length === 0}
+              loading={deleting}
+            >
+              Удалить выбранные{selectedKeys.length > 0 ? ` (${selectedKeys.length})` : ''}
+            </Button>
+          </Popconfirm>
+          <Button
+            danger
+            icon={<DeleteOutlined />}
+            onClick={handleClearAll}
+            loading={deleting}
+          >
+            Очистить историю
+          </Button>
           <Button
             icon={<ReloadOutlined />}
             onClick={fetchHistory}
@@ -549,6 +702,7 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
         columns={columns}
         dataSource={history}
         rowKey="run_id"
+        rowSelection={rowSelection}
         loading={loading}
         pagination={{
           current: currentPage,

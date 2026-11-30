@@ -79,9 +79,17 @@ def test_no_files_needs_attention():
     assert out["detail"]["reason"] == "missing_files"
 
 
-def test_nothing_on_disk_needs_attention():
+def test_nothing_on_disk_leaves_the_delivery_queue_for_good():
+    """Пустой каталог — не повод держать прогон в очереди доставки.
+
+    Было `needs_attention`; изменено 30.11.2026, когда выяснилось, что такие
+    прогоны копятся в плашке истории, а убрать их оператор не может ничем.
+    Блокировки с данными (`name_clash`, `supersedes_kappa`) по-прежнему
+    `needs_attention` — там решение действительно за человеком.
+    """
     out = classify({"uploaded": 0, "sessions": []}, None, {}, NOW)
-    assert out["status"] == "needs_attention"
+    assert out["status"] == "not_applicable"
+    assert out["next_attempt"] is None
     assert out["detail"]["reason"] == "missing_files"
 
 
