@@ -484,6 +484,26 @@ export const stopPipelineRun = async (runId) => {
 };
 
 /**
+ * Удалить записи истории запусков.
+ *
+ * Список, а не один идентификатор, даже когда удаляется одна строка: так
+ * «удалить выбранные» и «очистить историю» идут одной веткой, а очистка не
+ * превращается в сотни запросов.
+ *
+ * Удаляется только запись — файлы результатов на диске остаются.
+ *
+ * Возвращает {deleted: [...], refused: [{run_id, reason}]}. Отказ по одной
+ * строке не делает неуспешным весь вызов, поэтому разбирать надо ответ, а не
+ * только код HTTP.
+ */
+export const deleteRuns = async (runIds) => {
+  const response = await apiClient.post('/pipeline-runs/delete', {
+    run_ids: runIds,
+  });
+  return response.data;
+};
+
+/**
  * Скачать zip-пакет для 3D Slicer
  */
 export const getSlicerPackageUrl = (runId) => {

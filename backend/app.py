@@ -43,6 +43,8 @@ from roles import require_expert, role_for_login, ROLE_NAMES_RU
 from models import (
     PipelineStartRequest,
     PipelineStartResponse,
+    DeleteRunsRequest,
+    DeleteRunsResponse,
     RequeueRequest,
     PipelineStatusResponse,
     PipelineStatus,
@@ -96,6 +98,7 @@ from database import (
     queue_requeue,
     clear_queued_requeue,
     clear_all_queued_requeues,
+    delete_pipeline_runs,
     update_pipeline_run,
     update_pipeline_run_if_active,
     get_stage_executions,
@@ -676,6 +679,16 @@ async def stop_pipeline_run(
         stopped_at_stage=run.current_stage,
         config_path=str(pipeline_manager.runtime_config_path(run_id)),
         completed_at=datetime.utcnow(),
+        # Снимаем прогон с очереди доставки здесь же, а не отдельным вызовом:
+        # возобновление создаёт НОВЫЙ прогон из снимка, а этот остаётся
+        # остановленным навсегда, и воркер доставки смотрит только на
+        # завершённые. Оставленный `pending` не разрешится ничем и будет
+        # вечно надувать плашку в истории числом, которое оператор не может
+        # убрать никаким действием (так накопилось 12 прогонов к 30.11.2026).
+        # Та же причина и то же значение, что у упавших прогонов в
+        # pipeline_monitor._abandon_delivery.
+        kappa_upload_status=None,
+        kappa_upload_next_attempt=None,
     )
 
     # Retain preprocessing settings as they were at stop — resume compares
@@ -869,6 +882,25 @@ async def requeue_pipeline_run(
         created_at=run.created_at,
         lesion_type=run.lesion_type,
     )
+
+
+@app.post("/api/pipeline-runs/delete", response_model=DeleteRunsResponse)
+async def delete_runs(request: DeleteRunsRequest,
+                      db: Session = Depends(get_db)):
+    """Удалить записи истории запусков.
+
+    Один эндпоинт и для «удалить выбранные», и для «очистить историю»: правила
+    отказа одинаковые, а очистка не превращается в сотни запросов.
+
+    Удаляется только запись. Файлы результатов на диске остаются (решение
+    владельца 30.11.2026) — чистка диска ручная.
+
+    Отказ по одному прогону не делает неуспешным весь вызов: при очистке
+    истории нормально, что один прогон идёт прямо сейчас, а остальные
+    удаляются. Поэтому 200 и разбор по строкам, а не 409 на всю партию.
+    """
+    result = delete_pipeline_runs(db, request.run_ids)
+    return DeleteRunsResponse(**result)
 
 
 @app.delete("/api/pipeline-runs/{run_id}/requeue")

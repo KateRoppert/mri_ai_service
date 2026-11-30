@@ -247,3 +247,30 @@ def test_failed_start_does_not_overwrite_stopped(tmp_path):
         assert get_pipeline_run(db, "run-1").status == "stopped"
     finally:
         db.close()
+
+
+def test_stopping_takes_the_run_out_of_the_delivery_queue():
+    """Остановленный прогон не доставится никогда — снимаем его с очереди.
+
+    Возобновление создаёт НОВЫЙ прогон из снимка, а этот остаётся
+    остановленным навсегда. Воркер доставки смотрит только на завершённые,
+    поэтому `kappa_upload_status='pending'` у остановленного не разрешится
+    ничем и будет вечно надувать плашку в истории: на 30.11.2026 так
+    накопилось 12 прогонов.
+
+    Гасим тем же вызовом, которым помечаем остановку, а не отдельным: сбой
+    между двумя записями снова оставил бы `pending`.
+    """
+    with patch("app.get_pipeline_run", return_value=_run()), \
+         patch("app.pipeline_manager.get_process", return_value=MagicMock()), \
+         patch("app.pipeline_manager.runtime_config_path",
+               return_value=Path("/runtime_configs/config_run-1.yaml")), \
+         patch("app._kill_process_tree"), \
+         patch("app.update_pipeline_run") as update:
+        response = client.post("/api/pipeline-runs/run-1/stop")
+
+    assert response.status_code == 200
+    kwargs = update.call_args.kwargs
+    assert kwargs["status"] == "stopped"
+    assert kwargs["kappa_upload_status"] is None
+    assert kwargs["kappa_upload_next_attempt"] is None
