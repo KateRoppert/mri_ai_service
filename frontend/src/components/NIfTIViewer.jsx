@@ -12,9 +12,10 @@ import {
   EnvironmentOutlined 
 } from '@ant-design/icons';
 import { Niivue } from '@niivue/niivue';
-import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getEntityRunInfo, getMaskFileUrl, getActiveSegmentationModel } from '../services/api';
+import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getEntityRunInfo, getActiveSegmentationModel, getPipelineStatus } from '../services/api';
 import ValidationActions from './ValidationActions';
 import ClinicalReportContent from './ClinicalReportContent';
+import TbVerdict from './TbVerdict';
 
 /**
  * Создаём кастомную цветовую карту для multi-class сегментации
@@ -68,7 +69,17 @@ const sortNiftiFiles = (arr) =>
 const fileLabel = (f) =>
   [f.patient_id, f.session_id, f.modality].filter(Boolean).join(' / ');
 
+function verdictsForFile(classification, file) {
+  if (!classification) return null;
+  const items = Array.isArray(classification) ? classification : [classification];
+  if (!file?.filename) return items;
+  const matched = items.filter((item) =>
+    String(item.source_file || '').endsWith(file.filename));
+  return matched.length ? matched : items;
+}
+
 const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRef = null, lesionType = 'glioblastoma', kappaReport = null, onValidationRefChange = null }) => {
+  const isClassification = lesionType === 'tuberculosis';
   const canvasRef = useRef(null);
   const nvRef = useRef(null);
   // Ref to the currently selected file — niivue callbacks close over the init
@@ -94,6 +105,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   // Labels are canonical, but what a label *contains* is model-specific — the
   // region model merges necrosis with non-enhancing tumour into label 1.
   const [modelClasses, setModelClasses] = useState(null);
+  const [classification, setClassification] = useState(null);
 
   // Keep the ref in sync so niivue's onLocationChange reads the latest file.
   useEffect(() => { selectedFileRef.current = selectedFile; }, [selectedFile]);
@@ -101,11 +113,18 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   // Ask the service what its active model's classes mean, so the legend
   // describes the model that actually produced the mask on screen.
   useEffect(() => {
-    if (!visible || lesionType === 'multiple_sclerosis') return;
+    if (!visible || lesionType === 'multiple_sclerosis' || isClassification) return;
     getActiveSegmentationModel(lesionType)
       .then((info) => setModelClasses(info?.active_model || null))
       .catch(() => setModelClasses(null)); // legend falls back to defaults
-  }, [visible, lesionType]);
+  }, [visible, lesionType, isClassification]);
+
+  useEffect(() => {
+    if (!visible || !isClassification || !runId) return;
+    getPipelineStatus(runId)
+      .then((data) => setClassification(data.classification || null))
+      .catch(() => setClassification(null));
+  }, [visible, isClassification, runId]);
 
   /**
    * Резолвим runId: если передан напрямую — используем,
@@ -268,11 +287,30 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     
     try {
       const nv = nvRef.current;
-      
+
       // Если URL уже абсолютный (http/https), используем как есть
       const imageUrl = imageUrlPath.startsWith('http')
         ? imageUrlPath
         : getNIfTIFileUrl(imageUrlPath);
+
+      // Классификация не производит маску. Грузить её неоткуда, и падать
+      // из-за пустого mask_url нельзя: на экране остаётся сам снимок.
+      if (isClassification) {
+        const imageResponse = await fetch(imageUrl);
+        if (!imageResponse.ok) {
+          throw new Error(`Не удалось загрузить изображение: ${imageResponse.status}`);
+        }
+        await nv.loadVolumes([{
+          url: imageUrl,
+          name: file.filename,
+          colormap: 'gray',
+          opacity: 1.0,
+        }]);
+        nv.setSliceType(nv.sliceTypeAxial);
+        nv.setScale(DEFAULT_VIEW_SCALE);
+        nv.drawScene();
+        return;
+      }
       const maskUrl = maskUrlPath.startsWith('http')
         ? maskUrlPath
         : getNIfTIFileUrl(maskUrlPath);
@@ -596,6 +634,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 </Space>
               </Col>
 
+              {!isClassification && (<>
               {/* Переключатель пространства */}
               <Col span={4}>
                 <Space direction="vertical" style={{ width: '100%' }} size="small">
@@ -662,8 +701,13 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   </Button>
                 </Space>
               </Col>
+              </>)}
             </Row>
           </div>
+
+          {isClassification && (
+            <TbVerdict classification={verdictsForFile(classification, selectedFile)} />
+          )}
 
           {/* Canvas для niivue */}
           <div style={{
@@ -698,7 +742,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
           </div>
 
           {/* Панель валидации */}
-          {validationRef && (
+          {validationRef && !isClassification && (
             <div style={{
               display: 'flex',
               justifyContent: 'flex-end',
@@ -764,7 +808,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 глио ещё и от активной модели: region-модель не разделяет некроз
                 и неусиливающуюся часть, они попадают в один (зелёный) класс,
                 поэтому жёлтый у неё — только отёк. */}
-            <Space size="large" style={{ fontSize: 13 }}>
+            {!isClassification && <Space size="large" style={{ fontSize: 13 }}>
               {(lesionType === 'multiple_sclerosis'
                 ? [
                     { color: 'rgb(255, 0, 0)', label: 'Очаги РС' },
@@ -792,13 +836,13 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   <span>{item.label}</span>
                 </Space>
               ))}
-            </Space>
+            </Space>}
           </div>
 
           {/* Клинический отчёт — встроен под визуализацией. Один компонент,
               один стиль. В валидации источник — Каппа (kappaReport →
               kappaEntityInfo), в запуске/истории — локальные файлы по runId. */}
-          {(kappaReport || resolvedRunId) && (
+          {!isClassification && (kappaReport || resolvedRunId) && (
             <div style={{
               marginTop: 24,
               padding: '16px 0',

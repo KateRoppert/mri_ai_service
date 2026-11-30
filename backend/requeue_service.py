@@ -109,6 +109,11 @@ async def start_requeue(
     lesion_type = original_run.lesion_type or "glioblastoma"
     reprocessed = _purge_and_record(original_run.output_path)
     upload_status, upload_user_id, upload_user_name = _upload_intent(kappa_session_id)
+    # Same rule as the start endpoint: a disease with nothing to upload must
+    # not re-enter the delivery queue when the operator resumes it.
+    from utils.lesion_type_registry import uploads_to_kappa
+    if not uploads_to_kappa(lesion_type):
+        upload_status = "not_applicable"
 
     # NOT inherited from the original run, unlike kappa_dataset_id: a requeue
     # reprocesses with the config in force now, so it earns its own id.

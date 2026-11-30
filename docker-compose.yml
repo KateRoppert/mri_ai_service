@@ -144,3 +144,32 @@ services:
     memswap_limit: 16g
     shm_size: 4g
     profiles: ["full", "gpu"]
+
+  # Tuberculosis classification (RAD-DINO + logistic head). CPU only:
+  # one radiograph is a second of inference, and the image must not
+  # reserve a GPU the segmentation services need.
+  service-tb-clf:
+    build:
+      context: ./services
+      dockerfile: tb-clf/Dockerfile
+      network: host
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        http_proxy: ${HTTP_PROXY:-}
+        https_proxy: ${HTTPS_PROXY:-}
+    image: brain-lesion-tb-clf:demo
+    ports:
+      - "5002:5002"
+    environment:
+      - HF_HUB_OFFLINE=1
+      - TRANSFORMERS_OFFLINE=1
+      - HF_HOME=/app/weights
+      - SERVICE_PORT=5002
+    volumes:
+      - ./demo_workspace:/workspace:rw
+      - /home:/home:rw
+      - ./services/tb-clf/weights:/app/weights:ro
+    mem_limit: 4g
+    memswap_limit: 4g
+    profiles: ["full"]

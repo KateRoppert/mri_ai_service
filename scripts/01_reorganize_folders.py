@@ -35,6 +35,7 @@ import yaml
 from scripts.metadata_extractor import MetadataExtractor
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.config_loader import load_lesion_type_config, load_series_scoring_config
+from utils.lesion_type_registry import dicom_modality_map, known_lesion_types
 from utils.dicom_file_ops import is_dicom_file, find_dicom_files, MODALITY_BIDS_SUFFIX, copy_and_anonymize_series
 from utils.dicom_validation import validate_dicom_file
 
@@ -217,8 +218,10 @@ class ModalityDetector:
         }
     }
 
-    def __init__(self, logger: logging.Logger, scoring_config: Optional[Dict] = None):
+    def __init__(self, logger: logging.Logger, scoring_config: Optional[Dict] = None,
+                 lesion_type: Optional[str] = None):
         self.logger = logger
+        self._lesion_type = lesion_type
         self._cache: Dict[Path, Tuple[Optional[str], str, Dict]] = {}  # series_path -> (modality, description, tech_meta)
         self._anatomy_exclude_keywords: List[str] = (
             (scoring_config or {}).get('anatomy_exclude', {}).get('keywords', [])
@@ -229,6 +232,48 @@ class ModalityDetector:
         self._sequence_exclude_keywords: List[str] = (
             (scoring_config or {}).get('sequence_exclude', {}).get('keywords', [])
         )
+
+    def _mapped_dicom_modalities(self) -> Dict[str, str]:
+        """Uppercased DICOM `Modality` tag -> our name. Empty keeps the MRI path."""
+        if not self._lesion_type:
+            return {}
+        raw = dicom_modality_map(self._lesion_type)
+        return {str(key).strip().upper(): value for key, value in raw.items()}
+
+    def _detect_from_modality_tag(
+        self, series_path: Path, mapping: Dict[str, str],
+    ) -> Tuple[Optional[str], str, Dict]:
+        """Name the modality from the DICOM tag alone.
+
+        A tag the map does not contain stays unrecognized. Guessing `cxr`
+        for it would hide a CT series inside a tuberculosis run.
+        """
+        dicom_files = find_dicom_files(series_path)
+        if not dicom_files:
+            self.logger.warning(f"No DICOM files found in {series_path}")
+            return None, "", {}
+        try:
+            dcm = pydicom.dcmread(
+                str(dicom_files[0]), stop_before_pixels=True, force=True)
+        except Exception as e:
+            self.logger.warning(f"Failed to read {dicom_files[0]}: {e}")
+            return None, "", {}
+
+        tag = str(dcm.get("Modality", "")).strip().upper()
+        modality = mapping.get(tag)
+        protocol = str(dcm.get("ProtocolName", "") or "").strip()
+        series_desc = str(dcm.get("SeriesDescription", "") or "").strip()
+        readable_desc = f"{protocol or 'N/A'} | {series_desc or 'N/A'}"
+        if modality:
+            self.logger.info(
+                f"    {series_path.name}: {modality} "
+                f"[dicom_modality_map: {tag}] ({readable_desc})")
+        else:
+            self.logger.info(
+                f"    {series_path.name}: NO MATCH "
+                f"[Modality={tag or 'absent'} is not in dicom_modality_map] "
+                f"({readable_desc})")
+        return modality, readable_desc, {}
 
     def detect_modality(self, series_path: Path) -> Tuple[Optional[str], str, Dict]:
         """
@@ -254,6 +299,15 @@ class ModalityDetector:
         # Check cache
         if series_path in self._cache:
             return self._cache[series_path]
+
+        # A disease that names its DICOM Modality tags (chest radiographs)
+        # must not fall through to the MRI description / TR-TE cascade:
+        # those descriptions are empty, and the heuristics mis-label them.
+        mapped = self._mapped_dicom_modalities()
+        if mapped:
+            result = self._detect_from_modality_tag(series_path, mapped)
+            self._cache[series_path] = result
+            return result
 
         # ------------------------------------------------------------------
         # Level 0: Detect modality from folder name
@@ -1135,15 +1189,32 @@ class CompletenessChecker:
         }
 
 
+def _acceptable_dicom_modalities(lesion_type: str) -> Optional[Set[str]]:
+    """DICOM tags this disease accepts, or None to keep the MR-only check.
+
+    Driven by `dicom_modality_map`: MRI types have none, so they stay on MR.
+    Tuberculosis names CR and DX; without this every radiograph is refused
+    as the wrong modality and the run copies nothing.
+    """
+    mapping = dicom_modality_map(lesion_type)
+    if not mapping:
+        return None
+    return {str(key).strip().upper() for key in mapping}
+
+
 class FileOrganizer:
     """Create BIDS structure and copy files."""
 
     def __init__(self, output_dir: Path, logger: logging.Logger, dry_run: bool = False,
              metadata_extractor: Optional['MetadataExtractor'] = None,
-             metadata_dir: Optional[Path] = None):
+             metadata_dir: Optional[Path] = None,
+             allowed_dicom_modalities: Optional[Set[str]] = None):
         self.output_dir = output_dir
         self.logger = logger
         self.dry_run = dry_run
+        # None keeps the historical check (MR only). A disease with a DICOM
+        # modality map passes that map's tags, or every radiograph is refused.
+        self.allowed_dicom_modalities = allowed_dicom_modalities
         self.files_copied = 0
         self.files_would_copy = 0
         self.validation_failed = []
@@ -1278,7 +1349,8 @@ class FileOrganizer:
         """Keep the usable files; record each refusal with its reason."""
         accepted: List[Path] = []
         for source_file in source_files:
-            reason = validate_dicom_file(source_file)
+            reason = validate_dicom_file(
+                source_file, allowed_modalities=self.allowed_dicom_modalities)
             if reason is None:
                 accepted.append(source_file)
                 continue
@@ -1789,7 +1861,8 @@ def process_single_patient(
 
         # Initialize fresh components for this process
         scoring_config = load_series_scoring_config()
-        modality_detector = ModalityDetector(logger, scoring_config=scoring_config)
+        modality_detector = ModalityDetector(
+            logger, scoring_config=scoring_config, lesion_type=lesion_type)
         scanner = DatasetScanner(logger)
         grouper = SessionGrouper(logger)
         deduplicator = SeriesDeduplicator(logger, scoring_config=scoring_config)
@@ -1801,6 +1874,7 @@ def process_single_patient(
         file_organizer = FileOrganizer(
             output_dir, logger, dry_run=dry_run,
             metadata_extractor=_metadata_extractor, metadata_dir=metadata_dir,
+            allowed_dicom_modalities=_acceptable_dicom_modalities(lesion_type),
         )
 
         logger.info(f"Processing {original_patient_id} -> {new_patient_id}")
@@ -1998,7 +2072,8 @@ def run_sequential(
     """
     # Initialize components
     scoring_config = load_series_scoring_config()
-    modality_detector = ModalityDetector(logger, scoring_config=scoring_config)
+    modality_detector = ModalityDetector(
+        logger, scoring_config=scoring_config, lesion_type=lesion_type)
     # Use provided id_mapper or create new one
     if id_mapper is None:
         id_mapper = IDMapper()
@@ -2013,7 +2088,8 @@ def run_sequential(
     
     file_organizer = FileOrganizer(
         output_dir, logger, dry_run=dry_run,
-        metadata_extractor=_metadata_extractor, metadata_dir=metadata_dir
+        metadata_extractor=_metadata_extractor, metadata_dir=metadata_dir,
+        allowed_dicom_modalities=_acceptable_dicom_modalities(lesion_type),
     )
 
     # Initialize mapping data - load existing or create new
@@ -2390,9 +2466,9 @@ def main():
         '--lesion-type',
         type=str,
         default='glioblastoma',
-        choices=['glioblastoma', 'multiple_sclerosis'],
-        help='Lesion type — affects which modalities are considered required '
-             '(glio: T1+T1c+T2+FLAIR; MS: T1+T2+FLAIR).'
+        choices=known_lesion_types(),
+        help='Lesion type from configs/lesion_types.yaml. It decides which '
+             'modalities are required and which stages run.'
     )
     parser.add_argument(
         '--numbering-scope',

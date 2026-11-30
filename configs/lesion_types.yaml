@@ -19,6 +19,15 @@
 #                          Stage 01 uses this for completeness checking.
 #   reference_modality   — Modality registered directly to the atlas in stage 05.
 #                          Other modalities are co-registered to this one first.
+#   pipeline_stages      — Script numbers that actually run for this disease.
+#                          backend/pipeline_manager forces `enabled` from this,
+#                          so pipeline_config.yaml cannot be the deciding file:
+#                          it is per-machine and uncommitted on purpose.
+#   dicom_modality_map   — DICOM `Modality` tag -> our modality name. Set it
+#                          only where SeriesDescription cannot carry the
+#                          answer: chest radiographs have it empty, and the
+#                          MRI text heuristics mis-fire on them. Absent for
+#                          MRI types, which keep the description-based path.
 #   reports              — Analysis outputs produced by stages 07–08.
 #   kappa_labels         — Mask classes written to dsEntityInfo.labels on
 #                          upload. Kappa refuses statuses 3 and 5 without them
@@ -30,11 +39,33 @@
 glioblastoma:
   required_modalities: [t1, t1c, t2, t2fl]
   reference_modality: t1c
+  pipeline_stages: [1, 3, 4, 5, 6, 7, 8]
   reports: [volume, lobar]
   kappa_labels: [ed, net, et, ncr]
 
 multiple_sclerosis:
   required_modalities: [t1, t2, t2fl]
   reference_modality: t1
+  pipeline_stages: [1, 3, 4, 5, 6, 7, 8]
   reports: [lesion_count, volume_per_lobe]
   kappa_labels: [lesion]
+
+# Классификация туберкулёза по рентгенограмме грудной клетки. Временная мера
+# под приёмку: в проде планируются свои модели (services/tb-clf/README.md).
+#
+# Отличается от МРТ-типов тем, что это КЛАССИФИКАЦИЯ, а не сегментация:
+# маски нет, поэтому `kappa_labels` пуст — и это пустое значение несёт смысл.
+# Выгрузка в Kappa требует файла маски и меток в dsEntityInfo.labels (KI-075),
+# так что выгружать нечего; пустой список и означает «этот тип в Kappa не
+# едет», откуда следует и локальная нумерация без обращения к Kappa.
+#
+# Этапы 04 (качество), 05 (предобработка), 07 (обратное преобразование) и
+# 08 (долевая локализация) для рентгенограммы не существуют: нет атласа, нет
+# регистрации, нет долей. Этап 01 нужен — он деперсонализует и нумерует.
+tuberculosis:
+  required_modalities: [cxr]
+  reference_modality: cxr
+  pipeline_stages: [1, 3, 6]
+  dicom_modality_map: {CR: cxr, DX: cxr}
+  reports: [classification]
+  kappa_labels: []

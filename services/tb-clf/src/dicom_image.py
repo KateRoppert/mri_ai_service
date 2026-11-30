@@ -48,6 +48,36 @@ def dicom_to_pil(path: Union[str, Path]) -> Image.Image:
     return image.convert("RGB")
 
 
+def nifti_to_pil(path: Union[str, Path]) -> Image.Image:
+    """Срез NIfTI как RGB в 8 битах, с той же нормировкой, что у DICOM.
+
+    Рентгенограмма двумерная. Если в файле всё же объём, берётся средний
+    срез: сервис классифицирует один кадр, а не стопку.
+    """
+    import nibabel as nib
+
+    data = np.squeeze(np.asanyarray(nib.load(str(path)).dataobj)).astype(np.float32)
+    # dcm2niix writes a 2D radiograph with columns on the first axis, a
+    # quarter turn clockwise from DICOM pixel_array (rows first). The head
+    # was trained on pixel_array. One counter-clockwise turn puts the rows
+    # back; on the Samsung demo pair this is pixel-identical to the DICOM.
+    flat = data.ndim == 2
+    if data.ndim == 3:
+        data = data[:, :, data.shape[2] // 2]
+    if data.ndim != 2:
+        raise ValueError(f"radiograph must be 2D after squeeze, got shape {data.shape}")
+    if flat:
+        data = np.rot90(data, 1)
+
+    low, high = float(np.min(data)), float(np.max(data))
+    if high > low:
+        data = (data - low) / (high - low)
+    else:
+        data = np.zeros_like(data)
+    image = Image.fromarray((data * 255).astype(np.uint8))
+    return image.convert("RGB")
+
+
 def describe(path: Union[str, Path]) -> dict:
     """Паспорт снимка: по нему видно, с какого аппарата он пришёл."""
     dataset = pydicom.dcmread(str(path), stop_before_pixels=True, force=True)

@@ -126,6 +126,14 @@ def test_a_non_mr_modality_is_a_mismatch_not_a_corruption(tmp_path):
     assert "Повреждён" not in reason
 
 
+def test_cr_passes_when_the_caller_names_it_acceptable(tmp_path):
+    """Туберкулёз принимает CR/DX. По умолчанию по-прежнему ждётся MR."""
+    path = _write_dicom(tmp_path / "cr.dcm", modality="CR")
+
+    assert validate_dicom_file(path, allowed_modalities={"CR", "DX"}) is None
+    assert validate_dicom_file(path) is not None
+
+
 # --- обрезанные пиксельные данные -------------------------------------------
 
 def test_pixel_data_shorter_than_the_header_promises(tmp_path):

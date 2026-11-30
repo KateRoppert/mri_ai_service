@@ -31,10 +31,42 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from utils.dicom_file_ops import find_dicom_files, copy_and_anonymize_series, MODALITY_BIDS_SUFFIX
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import pipeline_stages
 from utils.stage_reports import STAGE_REPORT_FILES
 from scripts.metadata_extractor import MetadataExtractor
 
 logger = logging.getLogger(__name__)
+
+# Script number in configs/lesion_types.yaml `pipeline_stages` -> the key
+# under `stages` in pipeline_config.yaml. Stage 02 is absent from every
+# disease's list on purpose (it re-reads tags stage 01 has already stripped).
+_STAGE_KEY_BY_SCRIPT = {
+    1: "stage_01_reorganize",
+    2: "stage_02_metadata",
+    3: "stage_03_convert",
+    4: "stage_04_quality",
+    5: "stage_05_preprocessing",
+    6: "stage_06_segmentation",
+    7: "stage_07_inverse_transform",
+    8: "stage_08_anatomical_analysis",
+}
+
+
+def _apply_lesion_stage_set(config: dict, lesion_type: str) -> None:
+    """Force `stages.*.enabled` from the disease's pipeline_stages list.
+
+    pipeline_config.yaml is per-machine and uncommitted, so it cannot be the
+    switch that turns preprocessing off for a chest radiograph. The same list
+    is applied on resume: a stopped run's snapshot must not bring back a
+    stage this disease does not have.
+    """
+    enabled = {
+        _STAGE_KEY_BY_SCRIPT[int(number)]
+        for number in pipeline_stages(lesion_type)
+    }
+    for name, stage in (config.get("stages") or {}).items():
+        if isinstance(stage, dict):
+            stage["enabled"] = name in enabled
 
 # run_id -> Popen of the orchestrator driving that run.
 #
@@ -254,6 +286,7 @@ class PipelineManager:
         # Пробрасываем lesion_type — для stages 06/07/08 (диспетчеризация сервиса +
         # подпапка выхода). Дефолт — glioblastoma для обратной совместимости.
         config['general']['lesion_type'] = lesion_type
+        _apply_lesion_stage_set(config, lesion_type)
 
         # Numbering space for Stage 01 (utils.bids_allocator) — the Kappa
         # dataset this run uploads to, fixed once here so numbering and
@@ -307,8 +340,10 @@ class PipelineManager:
         """
         Build a new run's runtime YAML from a stopped run's retained config.
 
-        Paths and lesion_type are overwritten for the requeue; stage enablement
-        and other settings stay as they were when the original run was stopped.
+        Paths and lesion_type are overwritten for the requeue. Stage
+        enablement is taken from the disease's pipeline_stages list, not
+        from the snapshot: a stopped run must not resurrect a stage this
+        disease does not run. Other settings stay as they were.
         When a preprocessing snapshot exists, stage args that still name
         configs/preprocessing_config.yaml are rewritten to that absolute path
         so stages 05/07/08 use the saved steps — the live file is left alone.
@@ -328,6 +363,7 @@ class PipelineManager:
         config["general"]["root_input_dir"] = input_path
         config["general"]["root_output_dir"] = output_path
         config["general"]["lesion_type"] = lesion_type
+        _apply_lesion_stage_set(config, lesion_type)
         # Overwritten even if the snapshot already had one — resume inherits
         # the PARENT run's dataset (backend/numbering.scope_from_dataset_id),
         # not whatever this stopped run itself last numbered into.
