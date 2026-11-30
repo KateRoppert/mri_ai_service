@@ -534,16 +534,31 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
 
       {/* Список этапов */}
       {Object.keys(stages).length > 0 ? (
-        Object.entries(stages).map(([stageNum, stageData]) => (
+        Object.values(stages).map((stageData, index) => (
             <StageProgress
-            key={stageNum}
+            key={stageData.stage_number}
+            displayNumber={index + 1}
             stageNumber={stageData.stage_number}
-            stageName={stageData.stage_name}
+            stageName={
+              lesionType === 'tuberculosis' && stageData.stage_number === 5
+                ? 'Классификация'
+                : stageData.stage_name
+            }
             status={stageData.status}
             progress={Math.round(stageData.progress)}
             onShowQualityReport={stageData.stage_number === 3 ? handleShowQualityReport : null}
-            onShowVisualization={stageData.stage_number === 6 ? handleShowVisualization : null}
-            onShowClinicalReport={(stageData.stage_number === 6 || stageData.stage_number === 7) ? handleShowClinicalReport : null}
+            onShowVisualization={
+              stageData.stage_number === 6
+              || (lesionType === 'tuberculosis' && stageData.stage_number === 5)
+                ? handleShowVisualization
+                : null
+            }
+            onShowClinicalReport={
+              lesionType !== 'tuberculosis'
+              && (stageData.stage_number === 6 || stageData.stage_number === 7)
+                ? handleShowClinicalReport
+                : null
+            }
             onShowIncompletePatients={stageData.stage_number === 1 ? handleShowIncompletePatients : null}
             stats={stageStats[stageData.stage_number]}
             />

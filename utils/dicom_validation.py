@@ -20,7 +20,7 @@ header alone: no pixel data is read, so validating every file of a series
 costs one lightweight read each.
 """
 from pathlib import Path
-from typing import Optional, Union
+from typing import Iterable, Optional, Union
 
 import pydicom
 from pydicom.errors import InvalidDicomError
@@ -40,11 +40,19 @@ NOT_DICOM = ("Файл не является DICOM: отсутствует пр�
 TRUNCATED = "Файл обрезан: пиксельные данные короче заявленного в заголовке"
 
 
-def validate_dicom_file(path: Union[str, Path]) -> Optional[str]:
+def validate_dicom_file(
+    path: Union[str, Path],
+    allowed_modalities: Optional[Iterable[str]] = None,
+) -> Optional[str]:
     """Reason the file is unusable, or None when it is fine.
 
     The reason is operator-facing Russian text: it goes into the run's
     validation report and into the interface as is.
+
+    `allowed_modalities` defaults to MR, which is every brain-MRI disease.
+    A disease whose DICOM tags are not MR (chest radiographs: CR and DX)
+    passes its own set; leaving the default would refuse every one of its
+    files as the wrong modality and the run would copy nothing.
     """
     path = Path(path)
     try:
@@ -62,9 +70,14 @@ def validate_dicom_file(path: Union[str, Path]) -> Optional[str]:
     if missing:
         return _corrupt_header(missing)
 
+    allowed = {
+        str(item).strip().upper()
+        for item in (allowed_modalities or (_EXPECTED_MODALITY,))
+    }
     modality = str(dataset.Modality).strip().upper()
-    if modality != _EXPECTED_MODALITY:
-        return (f"Неподходящая модальность: ожидается {_EXPECTED_MODALITY}, "
+    if modality not in allowed:
+        expected = ", ".join(sorted(allowed))
+        return (f"Неподходящая модальность: ожидается {expected}, "
                 f"получено {modality}")
 
     missing_geometry = [tag for tag in _GEOMETRY_TAGS

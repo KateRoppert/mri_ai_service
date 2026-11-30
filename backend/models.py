@@ -3,7 +3,7 @@ Pydantic модели для API
 """
 
 from pydantic import BaseModel, Field, ConfigDict
-from typing import Optional, List, Dict, Union
+from typing import Any, Optional, List, Dict, Union
 from datetime import datetime
 from enum import Enum
 
@@ -356,6 +356,10 @@ class PipelineStartResponse(BaseModel):
     message: str = Field(..., description="Информационное сообщение")
     created_at: datetime = Field(..., description="Время создания задачи")
     lesion_type: Optional[str] = Field(None, description="Тип поражения")
+    numbering_scope: Optional[str] = Field(
+        None,
+        description="Пространство нумерации BIDS, зафиксированное на старте",
+    )
     queued: bool = Field(
         False,
         description=(
@@ -392,6 +396,13 @@ class PipelineStatusResponse(BaseModel):
     error: Optional[str] = Field(None, description="Сообщение об ошибке")
     lesion_type: Optional[str] = Field(None, description="Тип поражения (glioblastoma / multiple_sclerosis)")
     parent_run_id: Optional[str] = Field(None, description="ID исходного запуска, если это requeue")
+    classification: Optional[Any] = Field(
+        None,
+        description=(
+            "Вердикт классификации из файла прогона. Один файл — объект, "
+            "несколько сессий — список, файла нет — null. Столбца в БД нет."
+        ),
+    )
 
 
 # ============================================
@@ -510,6 +521,10 @@ class PipelineRunHistoryItem(BaseModel):
     lesion_type: Optional[str] = Field(None, description="Тип поражения")
     kappa_upload: Optional[KappaDeliveryStatus] = Field(
         None, description="Состояние выгрузки в Kappa; None — выгрузка не предполагалась"
+    )
+    classification: Optional[Any] = Field(
+        None,
+        description="Вердикт классификации из файла прогона; null, если файла нет",
     )
 
 

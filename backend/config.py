@@ -64,6 +64,18 @@ class Settings(BaseSettings):
     # Отладка
     keep_runtime_configs: bool = False  # Если True, runtime конфиги не удаляются
     
+    # UI stage_number -> script number. Script 02 (metadata) is not a UI
+    # row, so the seven StageExecution rows stay 1..7: 01→1, 03→2, 06→5.
+    ui_stage_script: dict[int, int] = {
+        1: 1,
+        2: 3,
+        3: 4,
+        4: 5,
+        5: 6,
+        6: 7,
+        7: 8,
+    }
+
     # Названия этапов на русском
     stage_names_ru: dict[int, str] = {
         1: "Анонимизация и стандартизация",
@@ -101,6 +113,26 @@ class Settings(BaseSettings):
 
 # Создаём глобальный экземпляр настроек
 settings = Settings()
+
+
+def applicable_stage_numbers(lesion_type: str | None) -> list[int]:
+    """UI stage numbers whose script is in this disease's pipeline_stages.
+
+    The database always stores seven rows. Callers that draw or return the
+    run drop the rows the disease does not run. An unknown type keeps all
+    seven: hiding a stage we cannot identify would look like the run skipped it.
+    """
+    if not lesion_type:
+        return list(range(1, 8))
+    try:
+        from utils.lesion_type_registry import pipeline_stages
+        scripts = set(pipeline_stages(lesion_type))
+    except KeyError:
+        return list(range(1, 8))
+    return [
+        number for number, script in settings.ui_stage_script.items()
+        if script in scripts
+    ]
 
 
 # Создаём директорию для результатов по умолчанию

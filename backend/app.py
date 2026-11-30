@@ -27,7 +27,7 @@ from typing import Optional, List, Dict, Any
 from lesion_diff import cached_compare_labeled_masks, coregistration_dice
 from patient_registry import find_by_patient_id, find_by_bids_id, find_by_bids_subject
 
-from config import settings
+from config import applicable_stage_numbers, settings
 
 # Persistent cache for longitudinal lesion diffs (see cached_compare_labeled_masks).
 # Lives under the mounted data dir so it survives container restarts.
@@ -555,8 +555,14 @@ async def start_pipeline(
     # start even when Kappa is unreachable — see numbering.scope_for_run.
     lesion_type = request.lesion_type or "glioblastoma"
     run_id = str(uuid.uuid4())
+    # A disease with empty kappa_labels has no mask to deliver. Asking Kappa
+    # for a dataset here would create one (resolve_or_create) and then leave
+    # the run pending forever, because the worker can never finish it.
+    from utils.lesion_type_registry import uploads_to_kappa
+    intends_upload = uploads_to_kappa(lesion_type)
     numbering_scope, kappa_dataset_id, scope_warning = await numbering.scope_for_run(
-        run_id, lesion_type, request.kappa_session_id, intends_upload=True
+        run_id, lesion_type, request.kappa_session_id,
+        intends_upload=intends_upload,
     )
 
     # Pinned here, next to the dataset and for the same reason: by upload time
@@ -566,13 +572,15 @@ async def start_pipeline(
     # between that check and the row write.
     run_preprocessing_id = numbering.pin_preprocessing_id()
 
-    # Upload intent, recorded at birth. Every run started from the web UI is
-    # meant for Kappa — including one started while Kappa is unreachable, which
-    # is the whole point of deferred delivery. The owning account may be
-    # unknown for now; logging in adopts such runs
-    # (kappa_delivery_worker.adopt_orphan_runs). CLI and orchestrator runs do
-    # not pass through here and so stay out of the queue by construction.
-    upload_status = "pending"
+    # Upload intent, recorded at birth. A run that will go to Kappa is
+    # pending even when Kappa is unreachable — that is the point of deferred
+    # delivery. A disease with nothing to upload is terminal instead:
+    # `not_applicable` is outside the worker's and the summary's
+    # pending/needs_attention filter, so the badge does not grow.
+    # The owning account may be unknown for now; logging in adopts pending
+    # runs (kappa_delivery_worker.adopt_orphan_runs). CLI and orchestrator
+    # runs do not pass through here and so stay out of the queue by construction.
+    upload_status = "pending" if intends_upload else "not_applicable"
     upload_user_id = None
     upload_user_name = None
     if request.kappa_session_id:
@@ -631,6 +639,7 @@ async def start_pipeline(
         message=(scope_warning or "Pipeline запущен и будет выполнен в фоновом режиме"),
         created_at=run.created_at,
         lesion_type=run.lesion_type,
+        numbering_scope=numbering_scope,
     )
 
 
@@ -925,7 +934,9 @@ async def get_pipeline_status(
                 run.current_stage = progress_info['current_stage']
                 run.overall_progress = progress_info['overall_progress']
     
-    # Формируем ответ
+    # Семь строк в базе остаются. В ответе — только этапы, которые этот
+    # тип поражения действительно запускает. Номера глобальные: 06 это 5.
+    applicable = set(applicable_stage_numbers(getattr(run, "lesion_type", None)))
     stages = [
         StageProgress(
             stage_number=stage.stage_number,
@@ -937,6 +948,7 @@ async def get_pipeline_status(
             error=stage.error_message
         )
         for stage in stage_executions
+        if stage.stage_number in applicable
     ]
     
     return PipelineStatusResponse(
@@ -950,14 +962,39 @@ async def get_pipeline_status(
         error=run.error_message,
         lesion_type=getattr(run, "lesion_type", None),
         parent_run_id=getattr(run, "parent_run_id", None),
+        classification=_read_classification(run.output_path),
     )
+
+
+def _read_classification(output_path: Optional[str]):
+    """Вердикт из файла прогона. Столбца нет: файл пишется этапом 06.
+
+    Один файл — сам объект (так устроен ответ для одной сессии). Несколько
+    сессий — список в порядке пути, чтобы история не теряла второй снимок.
+    """
+    if not output_path:
+        return None
+    root = Path(output_path)
+    if not root.is_dir():
+        return None
+    verdicts = []
+    for path in sorted(root.rglob("*_classification.json")):
+        try:
+            verdicts.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            continue
+    if not verdicts:
+        return None
+    if len(verdicts) == 1:
+        return verdicts[0]
+    return verdicts
 
 
 def _delivery_status(run) -> Optional[KappaDeliveryStatus]:
     """Delivery state for the history list. None means this run never
     intended to upload (CLI, no Kappa session), which the UI shows as a dash
     rather than as a problem."""
-    if not getattr(run, "kappa_upload_status", None):
+    if getattr(run, "kappa_upload_status", None) in (None, "", "not_applicable"):
         return None
     detail = get_kappa_delivery(run)
 
@@ -1051,6 +1088,7 @@ async def get_history(
             ),
             lesion_type=getattr(run, 'lesion_type', None) or 'glioblastoma',
             kappa_upload=_delivery_status(run),
+            classification=_read_classification(run.output_path),
         )
         for run in runs
     ]
@@ -1351,6 +1389,26 @@ async def get_nifti_files_list(
     segmentation_dir = output_base / "segmentation"
     nifti_dir = output_base / "nifti"
     
+    # A radiograph has no preprocessed volume and no mask. The viewer lists
+    # the NIfTI from stage 03 and leaves the mask fields empty.
+    if getattr(run, "lesion_type", None) == "tuberculosis":
+        if not nifti_dir.is_dir():
+            raise HTTPException(status_code=404, detail="NIfTI directory not found")
+        radiographs = []
+        for image_path in sorted(nifti_dir.rglob("*_cxr.nii.gz")):
+            stem = image_path.name.replace(".nii.gz", "")
+            parts = stem.split("_")
+            radiographs.append(NIfTIFile(
+                filename=image_path.name,
+                mask_filename="",
+                patient_id=parts[0],
+                session_id=parts[1] if len(parts) > 1 else "ses-001",
+                modality="CXR",
+                image_url=f"/api/nifti/{run_id}/nifti/{image_path.name}",
+                mask_url="",
+            ))
+        return NIfTIFilesResponse(total=len(radiographs), files=radiographs)
+
     if not preprocessed_dir.exists():
         raise HTTPException(status_code=404, detail="Preprocessed directory not found")
     

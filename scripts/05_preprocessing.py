@@ -22,6 +22,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 # Allow imports from the project root (utils/)
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import known_lesion_types
 from utils.nifti_integrity import is_complete_nifti
 from performance_monitor import PerformanceMonitor, BenchmarkLogger, ExperimentMetrics
 from pipeline_validator import InputOutputValidator
@@ -889,7 +890,7 @@ def main():
         '--lesion-type',
         type=str,
         default='glioblastoma',
-        choices=['glioblastoma', 'multiple_sclerosis'],
+        choices=known_lesion_types(),
         help='Type of brain lesion — determines which modalities to process'
     )
 

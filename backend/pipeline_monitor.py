@@ -12,7 +12,7 @@ from database import SessionLocal, get_pipeline_run, update_pipeline_run, update
 from kappa_delivery import NO_SESSION
 from pipeline_manager import PipelineManager
 from websocket_manager import ws_manager
-from config import settings
+from config import applicable_stage_numbers, settings
 
 logger = logging.getLogger(__name__)
 
@@ -429,12 +429,29 @@ class PipelineMonitor:
         
         progress_info = self.pipeline_manager.parse_log_for_progress(log_path)
         
+        run = get_pipeline_run(db, run_id)
+        if not run:
+            return None
+        # The parser always describes seven stages. A disease that runs
+        # three of them must not show the other four as pending bars, and
+        # its progress is out of the stages it actually runs.
+        applicable = set(applicable_stage_numbers(getattr(run, "lesion_type", None)))
+        visible = {
+            stage_num: stage_data
+            for stage_num, stage_data in progress_info['stages'].items()
+            if int(stage_num) in applicable
+        }
+        overall = (
+            round(sum(item['progress'] for item in visible.values()) / len(visible), 2)
+            if visible else progress_info['overall_progress']
+        )
+
         if progress_info['current_stage'] > 0:
             update_pipeline_run(
                 db,
                 run_id,
                 current_stage=progress_info['current_stage'],
-                overall_progress=progress_info['overall_progress']
+                overall_progress=overall
             )
             
             for stage_num, stage_data in progress_info['stages'].items():
@@ -448,14 +465,12 @@ class PipelineMonitor:
                     completed_at=datetime.utcnow() if stage_data['status'] == 'completed' else None
                 )
         
-        run = get_pipeline_run(db, run_id)
-        
         message = {
             "type": "progress_update",
             "run_id": run_id,
             "status": run.status,
             "current_stage": progress_info['current_stage'],
-            "overall_progress": progress_info['overall_progress'],
+            "overall_progress": overall,
             "stages": {
                 stage_num: {
                     "stage_number": stage_num,
@@ -463,7 +478,7 @@ class PipelineMonitor:
                     "status": stage_data['status'],
                     "progress": stage_data['progress']
                 }
-                for stage_num, stage_data in progress_info['stages'].items()
+                for stage_num, stage_data in visible.items()
             },
             "timestamp": datetime.utcnow().isoformat()
         }

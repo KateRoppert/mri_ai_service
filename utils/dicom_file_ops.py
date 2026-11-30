@@ -14,6 +14,9 @@ MODALITY_BIDS_SUFFIX: Dict[str, str] = {
     't1c':  'T1wCE',
     't2':   'T2w',
     't2fl': 'FLAIR',
+    # Chest radiograph. Without this entry stage 01 drops a series it has
+    # already named `cxr`: the copy filter is the keys of this map.
+    'cxr':  'CXR',
 }
 
 

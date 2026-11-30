@@ -22,6 +22,7 @@ import {
   getKappaDeliverySummary,
 } from '../services/api';
 import { confirmAndResume } from '../utils/resumeRun';
+import TbVerdict from './TbVerdict';
 
 /**
  * Отпечаток сводки. Пока числа те же — плашку закрыли осознанно; как только
@@ -366,6 +367,16 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
       sorter: (a, b) => (a.quality_score || 0) - (b.quality_score || 0),
     },
     {
+      title: 'Вердикт',
+      key: 'classification',
+      width: 220,
+      render: (_, record) => (
+        record.lesion_type === 'tuberculosis'
+          ? <TbVerdict classification={record.classification} compact />
+          : <span style={{ color: '#bbb' }}>—</span>
+      ),
+    },
+    {
       title: 'Kappa',
       key: 'kappa_upload',
       width: 280,
@@ -414,7 +425,8 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
                ждать конца всего прогона не нужно (ПМИ, таблица 3). */
             <DeidentificationCheck runId={record.run_id} />
           )}
-          {record.status === 'completed' && record.current_stage >= 3 && (
+          {record.status === 'completed' && record.current_stage >= 3
+            && record.lesion_type !== 'tuberculosis' && (
             <Button
               type="link"
               size="small"
@@ -424,7 +436,8 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               Отчёт качества
             </Button>
           )}
-          {record.status === 'completed' && record.current_stage >= 7 && (
+          {record.status === 'completed' && record.current_stage >= 7
+            && record.lesion_type !== 'tuberculosis' && (
             <Button
               type="link"
               size="small"
@@ -434,14 +447,15 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               Клинический отчёт
             </Button>
           )}
-          {record.status === 'completed' && record.current_stage >= 6 && (
+          {record.status === 'completed'
+            && (record.current_stage >= 6 || record.lesion_type === 'tuberculosis') && (
             <Button
               type="primary"
               size="small"
               icon={<EyeOutlined />}
               onClick={() => onShowVisualization(record.run_id, record.lesion_type || 'glioblastoma')}
             >
-              3D
+              {record.lesion_type === 'tuberculosis' ? 'Снимок' : '3D'}
             </Button>
           )}
           {record.current_stage >= 1 && record.status !== 'pending' && (

@@ -15,6 +15,7 @@ import {
 } from '@ant-design/icons';
 
 const StageProgress = ({ stageNumber, stageName, status, progress, stats,
+  displayNumber,
   onShowQualityReport, onShowVisualization, onShowClinicalReport, onShowIncompletePatients }) => {
   /**
    * Определяем цвет и иконку в зависимости от статуса
@@ -67,8 +68,11 @@ const StageProgress = ({ stageNumber, stageName, status, progress, stats,
   // Показываем кнопку отчёта только для 3-го этапа после завершения
   const showQualityButton = stageNumber === 3 && status === 'completed' && onShowQualityReport;
   
-  // Показываем кнопку визуализации только для 5-го этапа после завершения
-  const showVisualizationButton = stageNumber === 6 && status === 'completed' && onShowVisualization;
+  // Кнопка снимка: у МРТ она на этапе обратной трансформации (номер 6),
+  // у классификации — на этапе 5, который и есть результат. Номер для
+  // подписи — позиция в списке, его передают отдельно.
+  const showVisualizationButton = status === 'completed' && onShowVisualization
+    && (stageNumber === 6 || stageNumber === 5);
   const showClinicalButton = (stageNumber === 6 || stageNumber === 7) && status === 'completed' && onShowClinicalReport;
 
   // Кнопка «Серии и модальности» — только для 1-го этапа после завершения
@@ -100,7 +104,7 @@ const StageProgress = ({ stageNumber, stageName, status, progress, stats,
           <Tag color={statusConfig.color} icon={statusConfig.icon}>
             {statusConfig.text}
           </Tag>
-          <strong>Этап {stageNumber}:</strong>
+          <strong>Этап {displayNumber ?? stageNumber}:</strong>
           <span>{stageName}</span>
           {/* Сколько сессий вошло в этап и сколько вышло полными. Цифры
               пишет валидатор внутри самого этапа, здесь только показ.
