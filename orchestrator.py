@@ -345,7 +345,6 @@ def create_output_directories(config: Dict[str, Any]) -> None:
         root_output / output_struct['stage_08'],
         root_output / output_struct['logs'],
         root_output / output_struct['logs'] / 'stages',
-        root_output / output_struct['reports']
     ]
     
     for directory in directories:

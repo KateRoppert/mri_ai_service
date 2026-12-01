@@ -22,7 +22,6 @@ output_structure:
   stage_07: segmentation    # native masks saved alongside atlas masks
   stage_08: segmentation    # lobar reports saved alongside masks
   logs: logs
-  reports: reports
 
 # Параллельное выполнение этапов (по умолчанию выключено)
 parallel_stages:

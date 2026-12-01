@@ -106,7 +106,7 @@ def _validate_output_structure(output_structure: Dict[str, str]) -> None:
     """Валидация секции output_structure."""
     required_keys = ['stage_01', 'stage_02', 'stage_03', 'stage_04', 
                      'stage_05_data', 'stage_06', 'stage_07', 'stage_08',
-                     'logs', 'reports']
+                     'logs']
     
     for key in required_keys:
         if key not in output_structure:
