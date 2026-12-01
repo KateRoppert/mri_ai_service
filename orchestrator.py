@@ -411,6 +411,15 @@ def run_pipeline(
     logger.info("="*70)
     logger.info("PIPELINE STARTED")
     logger.info("="*70)
+    # Пояс пишем явно, и это не украшение. Журналы до 01.12.2026 писались в
+    # UTC (в образе не было tzdata, и переменная TZ молча не работала), а с
+    # этой даты — в местном времени. Файл, который сам говорит свой пояс,
+    # нельзя прочитать неправильно, сравнивая старый прогон с новым.
+    #
+    # Смещение берём у системы на момент запуска, а не из константы: если
+    # пояс машины изменится, строка не соврёт.
+    _offset = datetime.now().astimezone().strftime('%z')
+    logger.info(f"Время в журнале: местное, UTC{_offset[:3]}:{_offset[3:]}")
     logger.info(f"Config: {config.get('_config_path', 'N/A')}")
     logger.info(f"Root input: {config['general']['root_input_dir']}")
     logger.info(f"Root output: {config['general']['root_output_dir']}")
