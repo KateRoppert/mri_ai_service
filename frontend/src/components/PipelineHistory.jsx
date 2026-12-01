@@ -24,6 +24,7 @@ import {
   deleteRuns,
 } from '../services/api';
 import { confirmAndResume } from '../utils/resumeRun';
+import { formatDateTime, serverDateValue } from '../utils/datetime';
 import TbVerdict from './TbVerdict';
 
 /**
@@ -226,19 +227,10 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
   };
 
   /**
-   * Форматирование даты
+   * Форматирование даты. Бэкенд отдаёт UTC без смещения, поэтому разбор и
+   * показ — через общий помощник: см. `utils/datetime.js`.
    */
-  const formatDate = (dateString) => {
-    if (!dateString) return '-';
-    const date = new Date(dateString);
-    return date.toLocaleString('ru-RU', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  };
+  const formatDate = (dateString) => formatDateTime(dateString);
 
   /**
     * Форматировать длительность из секунд
@@ -436,7 +428,7 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
       key: 'created_at',
       width: 150,
       render: (date) => formatDate(date),
-      sorter: (a, b) => new Date(a.created_at) - new Date(b.created_at),
+      sorter: (a, b) => serverDateValue(a.created_at) - serverDateValue(b.created_at),
     },
     {
       title: 'Статус',
@@ -759,9 +751,7 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               {deliveryDetail.kappa_upload.next_attempt_at
                 && deliveryDetail.kappa_upload.reason === 'network' && (
                 <> Повтор:{' '}
-                  {new Date(
-                    deliveryDetail.kappa_upload.next_attempt_at,
-                  ).toLocaleString('ru-RU')}.
+                  {formatDateTime(deliveryDetail.kappa_upload.next_attempt_at)}.
                 </>
               )}
             </p>

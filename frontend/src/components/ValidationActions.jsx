@@ -4,6 +4,7 @@
  * Кнопка «Редактировать» открывает модалку:
  *   - Скачать Slicer-пакет → редактировать в 3D Slicer → загрузить маску обратно.
  */
+import { formatDateTime } from '../utils/datetime';
 import { useState, useEffect, useRef } from 'react';
 import {
   Button, Space, Tag, Tooltip, message, Popconfirm,
@@ -419,9 +420,7 @@ const ValidationActions = ({ entityId, datasetId, runId, onStatusChange, onMaskU
                       <Text type="secondary">
                         {v.uploaded_by_name || 'AI Pipeline'}
                         {' — '}
-                        {v.created_at
-                          ? new Date(v.created_at).toLocaleString('ru-RU')
-                          : '—'}
+                        {formatDateTime(v.created_at)}
                       </Text>
                       <br />
                       <Text type="secondary" style={{ fontSize: 12 }}>

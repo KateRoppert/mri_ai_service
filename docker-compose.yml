@@ -9,6 +9,12 @@ services:
     ports:
       - "8000:8000"
     environment:
+      # Часовой пояс контейнера. Без него контейнер живёт в UTC, и все журналы
+      # — мастер-лог, журналы этапов, kappa.log — пишутся на 7 часов назад от
+      # времени оператора. Значения в БД это НЕ меняет: туда пишет
+      # `datetime.utcnow()`, то есть они остаются в UTC осознанно, а на
+      # отображение их переводит фронтенд.
+      - TZ=Asia/Novosibirsk
       - SEGMENTATION_URL=http://service-gbm-seg:5000
       - FSLDIR=${FSLDIR:-/usr/local/fsl}
       # Same absolute path inside the container (/home bind-mount) and on the host
@@ -81,6 +87,7 @@ services:
     ports:
       - "5000:5000"
     environment:
+      - TZ=Asia/Novosibirsk
       - WEIGHTS_PATH=/app/weights
       - DEVICE=cuda
     volumes:
@@ -126,6 +133,7 @@ services:
     ports:
       - "5001:5001"
     environment:
+      - TZ=Asia/Novosibirsk
       - DEVICE=cuda
     volumes:
       - ./demo_workspace:/workspace:rw
@@ -162,6 +170,7 @@ services:
     ports:
       - "5002:5002"
     environment:
+      - TZ=Asia/Novosibirsk
       - HF_HUB_OFFLINE=1
       - TRANSFORMERS_OFFLINE=1
       - HF_HOME=/app/weights
