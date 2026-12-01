@@ -37,7 +37,7 @@ def _config(max_subjects=3):
             'stage_04': 'quality', 'stage_05_data': 'preprocessed',
             'stage_05_transforms': 'transforms', 'stage_06': 'segmentation',
             'stage_07': 'segmentation', 'stage_08': 'segmentation',
-            'logs': 'logs', 'reports': 'reports',
+            'logs': 'logs',
         },
         'stages': {
             # build_command reads stage_config['args'] directly, so a real

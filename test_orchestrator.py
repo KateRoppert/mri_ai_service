@@ -49,7 +49,6 @@ def create_test_config() -> dict:
             'stage_07': 'segmentation',
             'stage_08': 'segmentation',
             'logs': 'logs',
-            'reports': 'reports'
         },
         'stages': {
             'stage_01_reorganize': {
@@ -176,7 +175,7 @@ def test_create_output_directories(tmp_path):
     assert (tmp_path / 'nifti').exists()
     assert (tmp_path / 'logs').exists()
     assert (tmp_path / 'logs' / 'stages').exists()
-    assert (tmp_path / 'reports').exists()
+    assert not (tmp_path / 'reports').exists()
 
 
 def test_setup_logger(tmp_path):
@@ -420,7 +419,7 @@ def _pipeline_config(output_dir: Path):
             "stage_03": "nifti", "stage_04": "quality_reports",
             "stage_05_data": "preprocessed", "stage_06": "segmentation",
             "stage_07": "segmentation", "stage_08": "segmentation",
-            "logs": "logs", "reports": "reports",
+            "logs": "logs",
             "transformations": "transformations", "temp": "temp",
         },
         # get_enabled_stages ждёт все восемь ключей; включены три.

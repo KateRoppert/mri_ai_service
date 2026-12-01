@@ -12,8 +12,6 @@ import {
   SyncOutlined,
   MedicineBoxOutlined,
   PauseCircleOutlined,
-  CloudUploadOutlined,
-  WarningOutlined,
   DeleteOutlined,
 } from '@ant-design/icons';
 import {
@@ -25,7 +23,6 @@ import {
 } from '../services/api';
 import { confirmAndResume } from '../utils/resumeRun';
 import { formatDateTime, serverDateValue } from '../utils/datetime';
-import TbVerdict from './TbVerdict';
 
 /**
  * Отпечаток сводки. Пока числа те же — плашку закрыли осознанно; как только
@@ -405,6 +402,7 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
     // Галочка неактивна там, где удаление невозможно: правило видно ДО
     // действия, а не прилетает ошибкой после.
     getCheckboxProps: (record) => ({ disabled: isInFlight(record) }),
+    columnWidth: 36,
   };
 
   const selectedRuns = history.filter((run) => selectedKeys.includes(run.run_id));
@@ -412,29 +410,30 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
 
   const columns = [
     {
-      title: 'ID',
-      dataIndex: 'run_id',
-      key: 'run_id',
-      width: 100,
-      render: (id) => (
-        <span style={{ fontFamily: 'monospace', fontSize: 11 }}>
-          {id.substring(0, 8)}...
-        </span>
-      ),
-    },
-    {
       title: 'Дата запуска',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 150,
-      render: (date) => formatDate(date),
+      // Идентификатор под датой: отдельная колонка ID забирала ширину,
+      // на которой не помещалась колонка действий.
+      width: 124,
+      render: (date, record) => (
+        <div>
+          <div style={{ whiteSpace: 'nowrap' }}>{formatDate(date)}</div>
+          <div
+            style={{ fontFamily: 'monospace', fontSize: 11, color: '#8c8c8c', lineHeight: 1.2 }}
+            title={record.run_id}
+          >
+            {record.run_id.substring(0, 8)}...
+          </div>
+        </div>
+      ),
       sorter: (a, b) => serverDateValue(a.created_at) - serverDateValue(b.created_at),
     },
     {
       title: 'Статус',
       dataIndex: 'status',
       key: 'status',
-      width: 130,
+      width: 92,
       render: (status) => {
         const config = getStatusConfig(status);
         return (
@@ -445,20 +444,33 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
       },
     },
     {
-      title: 'Входные данные',
+      title: (
+        <span style={{ display: 'inline-block', lineHeight: 1.2, whiteSpace: 'normal' }}>
+          Входные<br />данные
+        </span>
+      ),
       dataIndex: 'input_path',
       key: 'input_path',
-      ellipsis: true,
       render: (path) => (
-        <span style={{ fontSize: 12 }} title={path}>
+        <span
+          style={{
+            fontSize: 12,
+            display: 'block',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+          title={path}
+        >
           {path}
         </span>
       ),
+      width: 88,
     },
     {
       title: 'Качество',
       key: 'quality',
-      width: 100,
+      width: 96,
       render: (_, record) => {
         if (!record.quality_score) return '-';
         
@@ -477,34 +489,22 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
       sorter: (a, b) => (a.quality_score || 0) - (b.quality_score || 0),
     },
     {
-      title: 'Вердикт',
-      key: 'classification',
-      width: 220,
-      render: (_, record) => (
-        record.lesion_type === 'tuberculosis'
-          ? <TbVerdict classification={record.classification} compact />
-          : <span style={{ color: '#bbb' }}>—</span>
-      ),
-    },
-    {
       title: 'Kappa',
       key: 'kappa_upload',
-      width: 280,
+      // Было 280px — на узком окне тег «Kappa 1/1» не нуждается в такой
+      // ширине, а действия из-за неё уезжали за край.
+      width: 108,
       render: (_, record) => {
         const d = record.kappa_upload;
         if (!d) return <span style={{ color: '#bbb' }}>—</span>;
         const color = d.status === 'done'
           ? (notProcessed(d).length > 0 ? 'warning' : 'success')
           : d.status === 'needs_attention' ? 'error' : 'processing';
-        const icon = d.status === 'needs_attention'
-          ? <WarningOutlined />
-          : <CloudUploadOutlined />;
         return (
           <Tooltip title={deliveryHint(d)}>
             <Tag
               color={color}
-              icon={icon}
-              style={{ cursor: 'pointer', whiteSpace: 'normal', height: 'auto' }}
+              style={{ cursor: 'pointer', marginInlineEnd: 0 }}
               onClick={() => setDeliveryDetail(record)}
             >
               {deliveryLabel(d)}
@@ -516,15 +516,16 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
     {
       title: 'Длительность',
       key: 'duration',
-      width: 100,
+      width: 116,
       render: (_, record) => formatDuration(record.duration_seconds),
     },
     {
       title: 'Действия',
       key: 'actions',
-      width: 200,
+      // Самая широкая колонка: подписи кнопок должны читаться целиком.
+      width: 250,
       render: (_, record) => (
-        <Space direction="vertical" size={2}>
+        <Space direction="vertical" size={2} style={{ display: 'flex' }}>
           {record.status === 'stopped' && (
             <Button size="small" onClick={() => handleResume(record.run_id)}>
               Возобновить
@@ -694,6 +695,8 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
         columns={columns}
         dataSource={history}
         rowKey="run_id"
+        tableLayout="fixed"
+        size="small"
         rowSelection={rowSelection}
         loading={loading}
         pagination={{
