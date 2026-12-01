@@ -32,12 +32,27 @@ import numpy as np
 from nibabel.orientations import (aff2axcodes, apply_orientation, axcodes2ornt,
                                   ornt_transform)
 
-# Our labels follow BraTS with one addition (3 = non-enhancing tumour, which
-# the reference convention does not have); the reference uses 1/2/3. Only the
-# enhancing core needs the mapping — whole-tumour Dice is computed on "any
-# positive voxel" and is therefore independent of it.
+# Наша усиливающаяся часть — метка 4 (соглашение BraTS). У эталонов она
+# бывает разной, и угадывать нельзя:
+#
+#   частный набор 363 маски  — метки 1/2/3, усиливающаяся это 3;
+#   UPENN, экспертная        — метки 1/2/4, усиливающаяся это 4, как у нас.
+#
+# Зашитая тройка давала на UPENN ровно ноль: сравнивалась наша метка 4 с
+# эталонной меткой, которой в файле нет. Поэтому соответствие выводится из
+# самих данных. На Dice по ВСЕЙ опухоли это не влияет: там считается «любой
+# ненулевой воксель», и нумерация неважна.
 OURS_ENHANCING = 4
-REF_ENHANCING = 3
+_REF_ENHANCING_BY_CONVENTION = (4, 3)
+
+
+def reference_enhancing_label(ref_labels) -> int:
+    """Какая метка в этом эталоне означает усиливающуюся часть."""
+    present = set(np.unique(ref_labels).tolist())
+    for candidate in _REF_ENHANCING_BY_CONVENTION:
+        if candidate in present:
+            return candidate
+    return _REF_ENHANCING_BY_CONVENTION[-1]
 
 
 def normalize_id(value) -> str:
@@ -89,16 +104,31 @@ def match_orientation(reference, reference_affine, target_affine):
 def collect_references(refs_dir: Path) -> dict:
     """original_id -> reference mask path.
 
-    Reference sets arrive as one directory per patient, named `sub-<id>` or
-    plain `<id>`, holding a single NIfTI.
+    Two layouts are in use and both are supported, because the sets arrive
+    from different sources:
+
+    * one directory per patient holding a single NIfTI — the private set
+      (`sub-NSK48/sub-NSK48_MNI152_tumor-mask.nii.gz`);
+    * a flat list of files whose name starts with the patient id — the UPENN
+      release (`UPENN-GBM-00091_11_segm.nii.gz`), where `_11_segm` is the
+      timepoint and suffix, not part of the identifier.
+
+    Guessing the layout from the directory contents, rather than asking for
+    it, keeps the caller from having to know which set is which.
     """
     found = {}
     for entry in sorted(refs_dir.iterdir()):
-        if not entry.is_dir():
-            continue
-        masks = sorted(entry.glob("*.nii.gz")) or sorted(entry.glob("*.nii"))
-        if masks:
-            found[normalize_id(entry.name.replace("sub-", ""))] = masks[0]
+        if entry.is_dir():
+            masks = sorted(entry.glob("*.nii.gz")) or sorted(entry.glob("*.nii"))
+            if masks:
+                found[normalize_id(entry.name.replace("sub-", ""))] = masks[0]
+        elif entry.name.endswith((".nii", ".nii.gz")):
+            # Отрезаем хвост вида `_11_segm`: идентификатор пациента это всё
+            # до первого подчёркивания, за которым идут только цифры.
+            stem = entry.name.split(".nii")[0]
+            parts = stem.split("_")
+            head = parts[0] if len(parts) > 1 and parts[1].isdigit() else stem
+            found.setdefault(normalize_id(head), entry)
     return found
 
 
@@ -154,6 +184,7 @@ def compare(run: Path, refs_dir: Path, only: set | None = None):
                             + (" (ours)" if not ours.any() else " (reference)")))
             continue
 
+        ref_enhancing = reference_enhancing_label(ref_labels)
         co, cr = centre_of_mass(ours), centre_of_mass(ref)
         delta = np.rint(cr - co).astype(int)
         shifted = np.roll(ours, tuple(delta), axis=(0, 1, 2))
@@ -163,7 +194,8 @@ def compare(run: Path, refs_dir: Path, only: set | None = None):
             "dice": dice(ours, ref),
             "dice_shifted": dice(shifted, ref),
             "dice_enhancing": dice(our_labels == OURS_ENHANCING,
-                                   ref_labels == REF_ENHANCING),
+                                   ref_labels == ref_enhancing),
+            "ref_enhancing_label": ref_enhancing,
             "com_shift_mm": float(np.linalg.norm(cr - co)),
             "voxels_ours": int(ours.sum()),
             "voxels_ref": int(ref.sum()),
@@ -190,8 +222,10 @@ def summarize(rows):
     enhancing = np.array([r["dice_enhancing"] for r in rows])
     enhancing = enhancing[~np.isnan(enhancing)]
     if len(enhancing):
+        used = sorted({r["ref_enhancing_label"] for r in rows})
         print(f"\nDice по активной части (наша метка {OURS_ENHANCING} против "
-              f"эталонной {REF_ENHANCING}): средний {enhancing.mean():.4f}, "
+              f"эталонной {', '.join(str(v) for v in used)}): "
+              f"средний {enhancing.mean():.4f}, "
               f"медиана {np.median(enhancing):.4f}, n={len(enhancing)}")
 
     print(f"\nСмещение центров масс, мм: медиана {np.median(shift_mm):.1f}, "
