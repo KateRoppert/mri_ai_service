@@ -77,12 +77,21 @@ def pick_patients():
 
 
 def reference_for(subject_original):
+    """Эталон пациента. Две раскладки: папка на пациента (частный набор) и
+    плоский список файлов с идентификатором в начале имени (UPENN)."""
     key = norm(subject_original)
-    for directory in REF.iterdir():
-        if directory.is_dir() and norm(directory.name.replace("sub-", "")) == key:
-            masks = list(directory.glob("*.nii.gz"))
-            if masks:
-                return masks[0]
+    for entry in sorted(REF.iterdir()):
+        if entry.is_dir():
+            if norm(entry.name.replace("sub-", "")) == key:
+                masks = list(entry.glob("*.nii.gz"))
+                if masks:
+                    return masks[0]
+        elif entry.name.endswith((".nii", ".nii.gz")):
+            stem = entry.name.split(".nii")[0]
+            parts = stem.split("_")
+            head = parts[0] if len(parts) > 1 and parts[1].isdigit() else stem
+            if norm(head) == key:
+                return entry
     return None
 
 
