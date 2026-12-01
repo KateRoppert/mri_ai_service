@@ -53,6 +53,20 @@ def _gbm(root: Path, sub: str, ses: str, voxels: int, edema: int = 0):
     }), encoding="utf-8")
 
 
+def _mapping(root: Path, numbers: dict):
+    """bids_organized/dataset_mapping.json — откуда берётся больничный номер.
+
+    Значение None означает пациента без original_id: событие ему построить
+    не из чего.
+    """
+    path = root / "bids_organized" / "dataset_mapping.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "patients": {sub: {"original_id": number}
+                     for sub, number in numbers.items()}
+    }, ensure_ascii=False), encoding="utf-8")
+
+
 def _ms(root: Path, sub: str, ses: str, lesion_count: int):
     path = (
         root / "segmentation" / sub / ses / "anat" / "multiple_sclerosis"
@@ -340,91 +354,109 @@ def test_a_bad_period_is_400(params):
     assert response.status_code == 400
 
 
-def test_a_finished_run_writes_one_event_per_study(tmp_path):
+def test_a_finished_run_writes_one_event_per_study(tmp_path, monkeypatch):
+    """Id — солёный хеш больничного номера, а не sub-XXX.
+
+    sub-XXX уникален лишь внутри датасета Kappa, см. sigma_identity.
+    """
+    monkeypatch.setenv("SIGMA_ID_SALT", "test-salt")
+    from sigma_identity import event_id
     from sigma_period_stats import write_run_events
 
     root = tmp_path / "out"
     _gbm(root, "sub-002", "ses-001", voxels=5)
     _gbm(root, "sub-001", "ses-001", voxels=0, edema=10)
+    _mapping(root, {"sub-001": "X116441", "sub-002": "P68571"})
     finished = datetime(2026, 11, 16, 9, 40, tzinfo=timezone.utc)
 
-    path = write_run_events(
+    path, unusable = write_run_events(
         root, "glioblastoma",
         finished_at=finished, kappa_user_name="e.roppert",
     )
 
     assert path == root / "logs" / "sigma_events.json"
     assert not (root / "logs" / "sigma_period_stats.json").exists()
+    assert unusable == []
     events = json.loads(path.read_text(encoding="utf-8"))
     assert events == [
         {
-            "Id": "sub-001",
+            "Id": event_id("X116441", "test-salt"),
             "modality": "Mri",
-            "timestamp": "2026-11-16T09:40:00Z",
+            "timestamp": "2026-11-16T16:40:00+07:00",
             "source": "Federal Center of Neurosurgery",
             "description": "normal",
         },
         {
-            "Id": "sub-002",
+            "Id": event_id("P68571", "test-salt"),
             "modality": "Mri",
-            "timestamp": "2026-11-16T09:40:00Z",
+            "timestamp": "2026-11-16T16:40:00+07:00",
             "source": "Federal Center of Neurosurgery",
             "description": "glioblastoma",
         },
     ]
 
 
-def test_the_other_account_is_the_tomography_center(tmp_path):
+def test_the_other_account_is_the_tomography_center(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIGMA_ID_SALT", "test-salt")
+    from sigma_identity import event_id
     from sigma_period_stats import write_run_events
 
     root = tmp_path / "out"
     _ms(root, "sub-010", "ses-001", lesion_count=3)
+    _mapping(root, {"sub-010": "K7788"})
     finished = datetime(2026, 11, 16, 12, 0, tzinfo=timezone.utc)
 
-    path = write_run_events(
+    path, _unusable = write_run_events(
         root, "multiple_sclerosis",
         finished_at=finished, kappa_user_name="test_med1",
     )
 
     events = json.loads(path.read_text(encoding="utf-8"))
     assert events == [{
-        "Id": "sub-010",
+        "Id": event_id("K7788", "test-salt"),
         "modality": "Mri",
-        "timestamp": "2026-11-16T12:00:00Z",
+        "timestamp": "2026-11-16T19:00:00+07:00",
         "source": "International Tomography Center",
         "description": "multiple sclerosis",
     }]
 
 
-def test_two_sessions_of_one_patient_share_the_patient_id(tmp_path):
+def test_session_without_a_hospital_number_is_reported_not_sent(tmp_path, monkeypatch):
+    """Без устойчивого идентификатора событие бессмысленно."""
+    monkeypatch.setenv("SIGMA_ID_SALT", "test-salt")
     from sigma_period_stats import write_run_events
 
     root = tmp_path / "out"
-    _gbm(root, "sub-001", "ses-002", voxels=0)
-    _gbm(root, "sub-001", "ses-001", voxels=4)
-    finished = datetime(2026, 11, 16, 9, 40, tzinfo=timezone.utc)
+    _gbm(root, "sub-001", "ses-001", voxels=5)
+    _mapping(root, {"sub-001": None})
 
-    path = write_run_events(
+    path, unusable = write_run_events(
         root, "glioblastoma",
-        finished_at=finished, kappa_user_name="e.roppert",
+        finished_at=datetime(2026, 11, 16, 9, 40, tzinfo=timezone.utc),
+        kappa_user_name="e.roppert",
     )
 
-    events = json.loads(path.read_text(encoding="utf-8"))
-    assert [event["Id"] for event in events] == ["sub-001", "sub-001"]
-    assert [event["description"] for event in events] == ["glioblastoma", "normal"]
+    assert json.loads(path.read_text(encoding="utf-8")) == []
+    assert unusable == [{"session": "sub-001_ses-001",
+                         "reason": "нет original_id"}]
 
 
-def test_an_unknown_login_does_not_invent_an_organization(tmp_path):
+def test_without_the_salt_nothing_is_written_and_the_reason_says_so(tmp_path,
+                                                                    monkeypatch):
+    """Хеширование пустой солью дало бы обратимый и молча неверный Id."""
+    monkeypatch.delenv("SIGMA_ID_SALT", raising=False)
     from sigma_period_stats import write_run_events
 
     root = tmp_path / "out"
-    _gbm(root, "sub-001", "ses-001", voxels=1)
-    finished = datetime(2026, 11, 16, 9, 40, tzinfo=timezone.utc)
+    _gbm(root, "sub-001", "ses-001", voxels=5)
+    _mapping(root, {"sub-001": "X116441"})
 
-    path = write_run_events(
-        root, "glioblastoma", finished_at=finished, kappa_user_name=None,
+    path, unusable = write_run_events(
+        root, "glioblastoma",
+        finished_at=datetime(2026, 11, 16, 9, 40, tzinfo=timezone.utc),
+        kappa_user_name="e.roppert",
     )
 
-    events = json.loads(path.read_text(encoding="utf-8"))
-    assert events[0]["source"] == ""
-    assert events[0]["description"] == "glioblastoma"
+    assert json.loads(path.read_text(encoding="utf-8")) == []
+    assert len(unusable) == 1
+    assert "SIGMA_ID_SALT" in unusable[0]["reason"]

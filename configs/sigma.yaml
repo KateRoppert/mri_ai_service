@@ -1,0 +1,25 @@
+# Отправка событий и свода в СИГМУ. Секретов здесь нет: они в .env.
+# UUID зарегистрированных источников сюда не писать — файл в гите, а
+# идентификаторы внешнего контура к нему не относятся.
+enabled: true              # выключатель отправки целиком
+contour: emulator          # emulator | external
+endpoints:
+  emulator: http://sigma-emulator:5003/api-gateway
+  external: https://fwsigma.nsu.ru/api-gateway
+keycloak_url: https://fwsigma.nsu.ru/keycloak
+realm: sigma
+# Временные значения из чужого примера. Настоящие выдаёт оператор вместе с учёткой.
+client_id: sigma-frontend
+redirect_uri: http://localhost:3000/callback
+sources:
+  events:
+    name: mri-diagnosis-events
+    domain: healthcare
+    # 0.0.0.0/0 годится эмулятору. Для внешнего контура подсеть выдаёт оператор:
+    # шлюз пускает только адрес из этой подсети, иначе 403.
+    ip: 0.0.0.0/0
+  stats:
+    name: mri-period-stats
+    domain: healthcare
+    # Та же оговорка, что у events: на внешнем контуре подсеть выдаёт оператор.
+    ip: 0.0.0.0/0

@@ -339,13 +339,24 @@ def test_stage_01_without_a_scope_is_unchanged():
     assert "--numbering-scope" not in cmd
 
 
-def test_a_successful_run_leaves_sigma_events_in_logs(tmp_path):
+def test_a_successful_run_leaves_sigma_events_in_logs(tmp_path, monkeypatch):
+    """Id — солёный хеш больничного номера, поэтому нужны карта и соль."""
+    monkeypatch.setenv("SIGMA_ID_SALT", "test-salt")
+    # Доставка включена в configs/sigma.yaml. Очередь теста не должна
+    # оказаться в backend/data и не должна открывать сокет.
+    monkeypatch.setenv("SIGMA_OUTBOX_PATH", str(tmp_path / "outbox.json"))
+    monkeypatch.setenv("SIGMA_SOURCES_PATH", str(tmp_path / "no-sources.json"))
     report = (
         tmp_path / "segmentation" / "sub-001" / "ses-001" / "anat" / "glioblastoma"
         / "sub-001_ses-001_t1_volume_report.json"
     )
     report.parent.mkdir(parents=True)
     report.write_text(json.dumps({"total_tumor": {"voxel_count": 4}}), encoding="utf-8")
+    mapping = tmp_path / "bids_organized" / "dataset_mapping.json"
+    mapping.parent.mkdir(parents=True, exist_ok=True)
+    mapping.write_text(
+        json.dumps({"patients": {"sub-001": {"original_id": "X116441"}}}),
+        encoding="utf-8")
     config = create_test_config()
     config["general"]["root_output_dir"] = tmp_path
     config["general"]["lesion_type"] = "glioblastoma"
@@ -358,11 +369,14 @@ def test_a_successful_run_leaves_sigma_events_in_logs(tmp_path):
         False, logging.getLogger("test-sigma"),
     )
 
+    sys.path.insert(0, str(Path(__file__).parent / "backend"))
+    from sigma_identity import event_id
+
     written = json.loads((tmp_path / "logs" / "sigma_events.json").read_text(encoding="utf-8"))
     assert written == [{
-        "Id": "sub-001",
+        "Id": event_id("X116441", "test-salt"),
         "modality": "Mri",
-        "timestamp": "2026-11-16T09:20:00Z",
+        "timestamp": "2026-11-16T16:20:00+07:00",
         "source": "Federal Center of Neurosurgery",
         "description": "glioblastoma",
     }]
