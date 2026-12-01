@@ -63,6 +63,15 @@ class Settings(BaseSettings):
     
     # Отладка
     keep_runtime_configs: bool = False  # Если True, runtime конфиги не удаляются
+
+    # Секреты СИГМА лежат в .env рядом с остальными. Без объявления Settings
+    # отвергает файл целиком: соль тогда нельзя положить, не сломав запуск.
+    # События читают их через окружение, не через этот объект.
+    sigma_id_salt: Optional[str] = None
+    sigma_app_id: Optional[str] = None
+    sigma_secret_key: Optional[str] = None
+    sigma_user_email: Optional[str] = None
+    sigma_user_password: Optional[str] = None
     
     # UI stage_number -> script number. Script 02 (metadata) is not a UI
     # row, so the seven StageExecution rows stay 1..7: 01→1, 03→2, 06→5.

@@ -99,6 +99,13 @@ backend/data/diff_cache/
 backend/data/slicer_cache/
 # HD-BET model weights, downloaded on first use (~120 MB)
 backend/data/hdbet_weights/
+# Очередь и след СИГМА, UUID источников и хранилище эмулятора.
+# В гит не идут: UUID внешнего контура и принятые события — данные машины.
+backend/data/sigma_outbox.json
+backend/data/sigma_outbox.json.corrupt-*
+backend/data/sigma_sources.json
+backend/data/sigma_delivery_stats.json
+backend/data/sigma_emulator/
 pipeline_config_calibration.yaml
 .calibration_scratch/
 

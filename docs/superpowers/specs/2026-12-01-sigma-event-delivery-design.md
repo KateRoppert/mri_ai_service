@@ -143,7 +143,7 @@ Id = sha256(SIGMA_ID_SALT + original_patient_id).hexdigest()[:16]
 {"msg": {
   "Id": "9f2b7c1d4e5a6b80",
   "modality": "Mri",
-  "timestamp": "2026-12-01T10:00:00Z",
+  "timestamp": "2026-12-01T17:00:00+07:00",
   "source": "Federal Center of Neurosurgery",
   "description": "glioblastoma",
   "payload": {"correlation_id": "<run_id>:<Id>:<timestamp>"}

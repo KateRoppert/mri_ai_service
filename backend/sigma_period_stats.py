@@ -7,16 +7,22 @@
 """
 import json
 import logging
-from datetime import datetime, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 from database import PipelineRun
+from sigma_identity import IdentityError, event_id
 
 logger = logging.getLogger(__name__)
 
 CLASS_KEYS = ("normal", "glioblastoma", "multiple_sclerosis")
+
+# Новосибирск, без летнего времени. Платформа показывает timestamp как
+# написано: суффикс Z — это UTC, и 15:34 местного уезжает как 08:34.
+NOVOSIBIRSK = timezone(timedelta(hours=7))
 
 # Пока две тестовые учётки. Имя в Kappa — не название центра, поэтому
 # соответствие задано здесь, а в событие уходит английское название.
@@ -55,18 +61,42 @@ def parse_period(start: Optional[str], end: Optional[str]):
     return start_dt, end_dt
 
 
+def _hospital_numbers(root: Path) -> Dict[str, Optional[str]]:
+    """Субъект -> больничный номер из bids_organized/dataset_mapping.json.
+
+    Пустая карта при любой беде с файлом: каждая сессия тогда попадёт в
+    непригодные с внятной причиной, а не получит пустой идентификатор.
+    """
+    path = root / "bids_organized" / "dataset_mapping.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Событие СИГМА: карта пациентов не читается (%s): %s",
+                       path, exc)
+        return {}
+    patients = (data or {}).get("patients") or {}
+    return {sub: (info or {}).get("original_id")
+            for sub, info in patients.items()}
+
+
 def write_run_events(
     output_path,
     lesion_type: str,
     *,
     finished_at: datetime,
     kappa_user_name: Optional[str] = None,
-) -> Optional[Path]:
+) -> Tuple[Optional[Path], List[dict]]:
     """Положить события исследований этого запуска в его logs/.
 
-    Одно событие на сессию, у которой есть класс. Id — пациент sub-XXX,
-    не сессия и не больничный номер. Организация берётся по логину того,
-    кто стартовал прогон; неизвестный логин не получает чужой центр.
+    Возвращает путь к файлу и список НЕПРИГОДНЫХ сессий с причинами. Второе
+    не менее важно первого: документ без организации или без устойчивого
+    идентификатора провалит таблицу 20 на стороне платформы, и лучше
+    увидеть это у себя, чем узнать от комиссии.
+
+    `Id` — солёный хеш больничного номера, а не `sub-XXX`: см.
+    `sigma_identity`. Организация берётся по логину того, кто стартовал
+    прогон; неизвестный логин не получает чужой центр.
+
     Ошибка записи не поднимается: прогон уже состоялся.
     """
     root = Path(output_path)
@@ -84,18 +114,36 @@ def write_run_events(
         lesion_type=lesion_type,
         kappa_dataset_id=None,
     )
-    stamp = _iso_z(finished_at)
+    stamp = _iso_novosibirsk(finished_at)
     classes = _classes_for_run(run)
-    events = []
+    numbers = _hospital_numbers(root)
+    salt = os.environ.get("SIGMA_ID_SALT", "")
+
+    events: List[dict] = []
+    unusable: List[dict] = []
     for session_key in sorted(classes):
-        patient_id = session_key.split("_", 1)[0]
+        subject = session_key.split("_", 1)[0]
+        number = numbers.get(subject)
+        if not number:
+            unusable.append({"session": session_key, "reason": "нет original_id"})
+            continue
+        try:
+            identifier = event_id(number, salt)
+        except IdentityError as exc:
+            unusable.append({"session": session_key, "reason": str(exc)})
+            continue
         events.append({
-            "Id": patient_id,
+            "Id": identifier,
             "modality": "Mri",
             "timestamp": stamp,
             "source": source,
             "description": _DESCRIPTION[classes[session_key]],
         })
+
+    if unusable:
+        logger.warning("Событие СИГМА: непригодных сессий %s (%s)",
+                       len(unusable), unusable[0]["reason"])
+
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -104,9 +152,9 @@ def write_run_events(
         )
     except OSError as exc:
         logger.warning("События СИГМА не записаны в %s: %s", path, exc)
-        return None
+        return None, unusable
     logger.info("События СИГМА записаны: %s (%s)", path, len(events))
-    return path
+    return path, unusable
 
 
 def build_period_stats(db, start: datetime, end: datetime) -> dict:
@@ -283,3 +331,8 @@ def _as_utc(moment: datetime) -> datetime:
 
 def _iso_z(moment: datetime) -> str:
     return _as_utc(moment).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_novosibirsk(moment: datetime) -> str:
+    local = _as_utc(moment).astimezone(NOVOSIBIRSK).replace(microsecond=0)
+    return local.isoformat()

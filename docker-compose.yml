@@ -20,10 +20,21 @@ services:
       # Same absolute path inside the container (/home bind-mount) and on the host
       # where slicer_agent.py runs. Do not use /app/backend/data here.
       - SLICER_CACHE_DIR=/home/ubuntu/mri_ai_service/backend/data/slicer_cache
+      # Секреты СИГМА живут в .env хоста и подставляются сюда. Пустое значение
+      # не подменяет соль: без SIGMA_ID_SALT событие не получит Id.
+      - SIGMA_ID_SALT=${SIGMA_ID_SALT:-}
+      - SIGMA_APP_ID=${SIGMA_APP_ID:-}
+      - SIGMA_SECRET_KEY=${SIGMA_SECRET_KEY:-}
+      - SIGMA_USER_EMAIL=${SIGMA_USER_EMAIL:-}
+      - SIGMA_USER_PASSWORD=${SIGMA_USER_PASSWORD:-}
     volumes:
       - /home:/home:rw
       - ./demo_workspace:/workspace:rw
       - ./scripts:/app/scripts:ro
+      # Новый модуль бэкенда иначе остаётся в образе до пересборки, и этап
+      # доставки импортирует старый orchestrator. Данные — отдельным томом ниже.
+      - ./backend:/app/backend:ro
+      - ./orchestrator.py:/app/orchestrator.py:ro
       # utils/ is a live mount too: stage scripts (mounted above) import
       # utils.* (e.g. utils.nifti_integrity). Without this, a new util module
       # added to the repo is missing from the baked image and the mounted
@@ -181,4 +192,19 @@ services:
       - ./services/tb-clf/weights:/app/weights:ro
     mem_limit: 4g
     memswap_limit: 4g
+    profiles: ["full"]
+
+  # Точка приёма СИГМА для демонстрации. Порт наружу не публикуется:
+  # веб ходит по имени sigma-emulator, а открытый порт выглядел бы как
+  # настоящая платформа. docker-compose.barguzin.yml не трогаем.
+  sigma-emulator:
+    build:
+      context: ./services/sigma-emulator
+      dockerfile: Dockerfile
+    image: brain-lesion-sigma-emulator:demo
+    environment:
+      - TZ=Asia/Novosibirsk
+      - SIGMA_EMULATOR_STORE=/data/store.json
+    volumes:
+      - ./backend/data/sigma_emulator:/data
     profiles: ["full"]
