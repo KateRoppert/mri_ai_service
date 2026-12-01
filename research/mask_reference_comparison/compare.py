@@ -29,6 +29,8 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+from nibabel.orientations import (aff2axcodes, apply_orientation, axcodes2ornt,
+                                  ornt_transform)
 
 # Our labels follow BraTS with one addition (3 = non-enhancing tumour, which
 # the reference convention does not have); the reference uses 1/2/3. Only the
@@ -54,6 +56,34 @@ def centre_of_mass(mask: np.ndarray):
     if not mask.any():
         return None
     return np.array(np.nonzero(mask)).mean(axis=1)
+
+
+def match_orientation(reference, reference_affine, target_affine):
+    """Bring the reference array into the target's voxel orientation.
+
+    Comparing two arrays element-wise is only valid when both are stored in
+    the same orientation. Equal affines are not enough to assume it: the
+    affine is what the producing tool *declares*, and two files can share a
+    grid while storing the data along different axis directions.
+
+    Measured on the 363-mask private set (2026-12-01): 279 references are
+    ('L','A','S') like ours, and 2 are ('L','A','I') — the Z axis inverted.
+    Without this step those two were compared along a flipped axis. Their
+    Dice barely moved (0.0023 -> 0.0022 and 0.0000 -> 0.0140) because the
+    model had missed those tumours anyway, so the cohort mean changed by
+    0.0001 — but a silent axis flip is not something to leave in a
+    measurement tool.
+
+    The transform comes from the affines, not from trying flips until the
+    score improves: that would be fitting the transform to the metric.
+    """
+    source_codes = aff2axcodes(reference_affine)
+    target_codes = aff2axcodes(target_affine)
+    if source_codes == target_codes:
+        return reference, False
+    transform = ornt_transform(axcodes2ornt(source_codes),
+                               axcodes2ornt(target_codes))
+    return apply_orientation(reference, transform), True
 
 
 def collect_references(refs_dir: Path) -> dict:
@@ -115,6 +145,9 @@ def compare(run: Path, refs_dir: Path, only: set | None = None):
             skipped.append((original, f"shape {our_labels.shape} vs {ref_labels.shape}"))
             continue
 
+        ref_labels, reoriented = match_orientation(
+            ref_labels, ref_img.affine, our_img.affine)
+
         ours, ref = our_labels > 0, ref_labels > 0
         if not ours.any() or not ref.any():
             skipped.append((original, "empty mask"
@@ -134,6 +167,7 @@ def compare(run: Path, refs_dir: Path, only: set | None = None):
             "com_shift_mm": float(np.linalg.norm(cr - co)),
             "voxels_ours": int(ours.sum()),
             "voxels_ref": int(ref.sum()),
+            "reoriented": reoriented,
             "our_mask": str(ours_by_subject[subject]),
             "ref_mask": str(references[key]),
         })
@@ -258,7 +292,8 @@ def main():
 
     if args.csv:
         fields = ["original_id", "subject", "dice", "dice_shifted",
-                  "dice_enhancing", "com_shift_mm", "voxels_ours", "voxels_ref"]
+                  "dice_enhancing", "com_shift_mm", "voxels_ours", "voxels_ref",
+                  "reoriented"]
         with open(args.csv, "w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
