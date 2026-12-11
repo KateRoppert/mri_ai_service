@@ -476,6 +476,33 @@ def run_pipeline_background(
 # API ENDPOINTS
 # ============================================
 
+@app.get("/api/fs/directories")
+def browse_directories(path: str = ""):
+    """Содержимое папки для полей пути на форме запуска.
+
+    Файлы перечисляются наравне с папками и помечаются `is_dir: false`:
+    они показываются для ориентира, но выбрать их нельзя.
+    """
+    from fs_browser import list_directories
+
+    try:
+        return list_directories(path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Папка не найдена")
+    except NotADirectoryError:
+        raise HTTPException(status_code=400, detail="Это не папка")
+    except PermissionError:
+        # Одним ответом и выход за корни, и нечитаемый каталог: для
+        # оператора это один и тот же исход — сюда ходить нельзя. Список
+        # корней в тексте, иначе набравший /data не узнает, куда можно.
+        from fs_browser import ALLOWED_ROOTS
+
+        raise HTTPException(
+            status_code=403,
+            detail=f"Эта папка недоступна. Доступны: {', '.join(ALLOWED_ROOTS)}",
+        )
+
+
 @app.get("/api/health", response_model=HealthCheckResponse)
 async def root():
     """Health check endpoint"""

@@ -75,6 +75,11 @@ class Settings(BaseSettings):
     # UUID учётной записи в СИГМЕ. Объявлен явно: лишние ключи в .env
     # запрещены, и необъявленный ключ роняет бэкенд при старте.
     sigma_user_id: Optional[str] = None
+
+    # Домашний каталог оператора для проводника на форме запуска. Читается
+    # из окружения в fs_browser; объявлен здесь, потому что лишние ключи в
+    # .env запрещены и необъявленный ключ роняет бэкенд при старте.
+    fs_browser_home: Optional[str] = None
     
     # UI stage_number -> script number. Script 02 (metadata) is not a UI
     # row, so the seven StageExecution rows stay 1..7: 01→1, 03→2, 06→5.

@@ -23,6 +23,11 @@ services:
       # Секреты СИГМА живут в .env хоста и подставляются сюда. Пустое значение
       # не подменяет соль: без SIGMA_ID_SALT событие не получит Id.
       - SIGMA_ID_SALT=${SIGMA_ID_SALT:-}
+      # Домашний каталог оператора для проводника на форме запуска.
+      # Контейнер работает от root и хостовых пользователей не знает,
+      # а угадать по содержимому /home нельзя: на баргузине там семь
+      # домов разных людей. Пусто — проводник откроется в /home.
+      - FS_BROWSER_HOME=${FS_BROWSER_HOME:-}
       - SIGMA_APP_ID=${SIGMA_APP_ID:-}
       - SIGMA_SECRET_KEY=${SIGMA_SECRET_KEY:-}
       - SIGMA_USER_EMAIL=${SIGMA_USER_EMAIL:-}
