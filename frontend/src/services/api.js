@@ -29,6 +29,12 @@ export const startPipeline = async (inputPath, outputPath, useDefaultOutput = fa
   return response.data;
 };
 
+/** Папки машины, на которой выполняется сервис. Пустой path — корни. */
+export const listDirectories = async (path = '') => {
+  const response = await apiClient.get('/fs/directories', { params: { path } });
+  return response.data;
+};
+
 /**
  * Получить статус выполнения pipeline
  */

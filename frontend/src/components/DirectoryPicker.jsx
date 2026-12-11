@@ -131,7 +131,12 @@ const DirectoryPicker = ({ open, title, initialPath, onCancel, onSelect }) => {
           dataSource={listing?.entries || []}
           renderItem={(item) => (
             <List.Item
-              style={{ cursor: item.is_dir ? 'pointer' : 'default' }}
+              // По умолчанию List.Item разносит содержимое по краям, и имя
+              // уезжало вправо от иконки.
+              style={{
+                cursor: item.is_dir ? 'pointer' : 'default',
+                justifyContent: 'flex-start',
+              }}
               onClick={item.is_dir ? () => go(item.path) : undefined}
             >
               {item.is_dir
