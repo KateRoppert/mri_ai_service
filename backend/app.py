@@ -493,8 +493,14 @@ def browse_directories(path: str = ""):
         raise HTTPException(status_code=400, detail="Это не папка")
     except PermissionError:
         # Одним ответом и выход за корни, и нечитаемый каталог: для
-        # оператора это один и тот же исход — сюда ходить нельзя.
-        raise HTTPException(status_code=403, detail="Эта папка недоступна")
+        # оператора это один и тот же исход — сюда ходить нельзя. Список
+        # корней в тексте, иначе набравший /data не узнает, куда можно.
+        from fs_browser import ALLOWED_ROOTS
+
+        raise HTTPException(
+            status_code=403,
+            detail=f"Эта папка недоступна. Доступны: {', '.join(ALLOWED_ROOTS)}",
+        )
 
 
 @app.get("/api/health", response_model=HealthCheckResponse)

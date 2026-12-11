@@ -64,7 +64,9 @@ def test_empty_path_lists_the_roots_and_a_root_steps_back_there(tmp_path):
     top = list_directories("", roots=[root.resolve()])
     assert top["path"] == ""
     assert top["parent"] is None
-    assert top["entries"] == [{"name": str(root.resolve()), "path": str(root.resolve())}]
+    assert top["entries"] == [
+        {"name": str(root.resolve()), "path": str(root.resolve()), "is_dir": True},
+    ]
 
     opened = list_directories(str(root), roots=[root.resolve()])
     assert opened["parent"] == ""
@@ -119,3 +121,56 @@ def test_an_unreadable_directory_raises_permission_error(tmp_path):
             list_directories(str(closed), roots=[tmp_path.resolve()])
     finally:
         closed.chmod(0o755)
+
+
+def test_roots_are_offered_as_directories(tmp_path):
+    """Без is_dir фронт рисует корни файлами, и экран корней — тупик.
+
+    Строку не кликнуть, «вверх» и «выбрать» отключены: выйти можно только
+    отменой. А экран корней — единственный способ перейти с /home на /mnt
+    мышью.
+    """
+    (tmp_path / "a").mkdir()
+
+    top = list_directories("", roots=[tmp_path.resolve()])
+
+    assert all(item["is_dir"] for item in top["entries"])
+
+
+def test_a_file_outside_the_roots_is_refused_without_confirming_it_exists(tmp_path):
+    """Иначе эндпоинт отвечает «это не папка» и подтверждает: файл есть."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("x", encoding="utf-8")
+    root = tmp_path / "home"
+    root.mkdir()
+
+    with pytest.raises(PermissionError):
+        list_directories(str(secret), roots=[root.resolve()])
+
+
+def test_a_missing_path_outside_the_roots_is_also_refused(tmp_path):
+    """Отказ не должен зависеть от того, существует путь или нет."""
+    root = tmp_path / "home"
+    root.mkdir()
+
+    with pytest.raises(PermissionError):
+        list_directories(str(tmp_path / "outside" / "нет"), roots=[root.resolve()])
+
+
+def test_an_unknown_user_in_a_tilde_path_is_refused_not_crashed(tmp_path):
+    """В контейнере хостовых пользователей нет, и expanduser бросает RuntimeError.
+
+    Без обработки оператор получает 500 и английское «Internal Server
+    Error» вместо понятного отказа.
+    """
+    with pytest.raises(PermissionError):
+        list_directories("~нетакогопользователя", roots=[tmp_path.resolve()])
+
+
+def test_an_unreadable_home_does_not_break_opening(tmp_path, monkeypatch):
+    """starting_directory зовётся при каждом открытии окна, не только на старте."""
+    monkeypatch.setenv("FS_BROWSER_HOME", "~нетакогопользователя")
+
+    assert starting_directory(roots=[tmp_path.resolve()]) == str(tmp_path.resolve())
