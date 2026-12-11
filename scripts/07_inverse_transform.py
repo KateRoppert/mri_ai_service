@@ -26,6 +26,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from performance_monitor import PerformanceMonitor, BenchmarkLogger, ExperimentMetrics
 from preprocessing_steps.registration import inverse_transform_subject_masks
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import known_lesion_types
 from utils.nifti_integrity import is_complete_nifti
 
 logger = logging.getLogger(__name__)
@@ -286,7 +287,7 @@ def main():
         "--lesion-type",
         type=str,
         default="glioblastoma",
-        choices=["glioblastoma", "multiple_sclerosis"],
+        choices=known_lesion_types(),
         help="Lesion type to process (determines output subfolder and inference service)"
     )
 

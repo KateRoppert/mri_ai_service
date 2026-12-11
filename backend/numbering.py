@@ -38,7 +38,14 @@ async def scope_for_run(
     down. Such a run must never number into `local:<type>`: those numbers are
     fixed and would collide with whatever the dataset already holds. See
     offline() below for what it uses instead.
+
+    A disease with nothing to upload (no mask labels) passes False. It must
+    return before any session lookup: resolve_or_create would otherwise
+    create a Kappa dataset for a type that will never be delivered.
     """
+    if not intends_upload:
+        return local_scope(lesion_type), None, None
+
     def offline() -> Tuple[str, Optional[int], Optional[str]]:
         """Во что нумеровать, когда Kappa недоступна.
 

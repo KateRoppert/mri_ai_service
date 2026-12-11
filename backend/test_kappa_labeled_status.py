@@ -182,6 +182,8 @@ def test_kappa_labels_match_the_segmentation_manifests():
     for path in (REPO / "services").glob("*/manifest.yaml"):
         m = yaml.safe_load(path.read_text())
         lesions = _find(m, "lesion_types") or []
+        if _find(m, "kind") not in ("multi_class_mask", "binary_mask"):
+            continue
         classes = _find(m, "classes")
         for lesion in lesions:
             if isinstance(classes, dict):
@@ -189,6 +191,13 @@ def test_kappa_labels_match_the_segmentation_manifests():
     assert manifests, "no segmentation manifest with classes found"
     for lesion, classes in manifests.items():
         assert lesion_types[lesion]["kappa_labels"] == classes, lesion
+
+
+def test_classification_services_are_not_checked_for_mask_labels():
+    manifest = yaml.safe_load((REPO / "services" / "tb-clf" / "manifest.yaml").read_text())
+    assert _find(manifest, "kind") == "binary_classification"
+    lesion_types = yaml.safe_load((REPO / "configs" / "lesion_types.yaml").read_text())
+    assert lesion_types["tuberculosis"]["kappa_labels"] == []
 
 
 def _find(node, key):
@@ -208,8 +217,11 @@ async def test_validation_reports_a_refused_status(monkeypatch):
     import kappa_auth
     import validation_service
 
+    # user_name обязателен: эндпоинт валидации теперь проверяет роль
+    # действующего (ПМИ, таблица 18), а роль определяется по логину.
     monkeypatch.setattr(kappa_auth, "get_session", lambda sid, **k: {
         "kappa_token": "t", "user_id": 26, "user_type_id": 3,
+        "user_name": "e.roppert",
         "first_name": "K", "last_name": "R"})
     monkeypatch.setattr(validation_service, "record_action", lambda **k: None)
     monkeypatch.setattr(validation_service, "get_current_votes",

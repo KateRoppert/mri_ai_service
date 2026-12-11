@@ -27,7 +27,7 @@ from typing import Optional, List, Dict, Any
 from lesion_diff import cached_compare_labeled_masks, coregistration_dice
 from patient_registry import find_by_patient_id, find_by_bids_id, find_by_bids_subject
 
-from config import settings
+from config import applicable_stage_numbers, settings
 
 # Persistent cache for longitudinal lesion diffs (see cached_compare_labeled_masks).
 # Lives under the mounted data dir so it survives container restarts.
@@ -39,9 +39,12 @@ DIFF_CACHE_DIR = Path(__file__).parent / "data" / "diff_cache"
 # Well-registered pairs measure ~0.88-0.98; a gross failure (partial coverage /
 # bad registration) measures ~0.4.
 COREG_DICE_THRESHOLD = 0.7
+from roles import require_expert, role_for_login, ROLE_NAMES_RU
 from models import (
     PipelineStartRequest,
     PipelineStartResponse,
+    DeleteRunsRequest,
+    DeleteRunsResponse,
     RequeueRequest,
     PipelineStatusResponse,
     PipelineStatus,
@@ -64,7 +67,14 @@ from models import (
     LongitudinalDiffResponse,
     LongitudinalDiffPair,
     LesionDiffEntry,
+    VolumeDeltaEntry,
+    VolumeDiffPair,
+    VolumeDiffResponse,
+    ValidationErrorsResponse,
+    StageStatisticsResponse,
+    DeidentificationResponse,
     IncompletePatientsResponse,
+    SeriesAssignment,
     RelabelSeriesRequest,
     RelabelSeriesResponse,
     AssignmentRequest,
@@ -88,6 +98,7 @@ from database import (
     queue_requeue,
     clear_queued_requeue,
     clear_all_queued_requeues,
+    delete_pipeline_runs,
     update_pipeline_run,
     update_pipeline_run_if_active,
     get_stage_executions,
@@ -547,8 +558,14 @@ async def start_pipeline(
     # start even when Kappa is unreachable — see numbering.scope_for_run.
     lesion_type = request.lesion_type or "glioblastoma"
     run_id = str(uuid.uuid4())
+    # A disease with empty kappa_labels has no mask to deliver. Asking Kappa
+    # for a dataset here would create one (resolve_or_create) and then leave
+    # the run pending forever, because the worker can never finish it.
+    from utils.lesion_type_registry import uploads_to_kappa
+    intends_upload = uploads_to_kappa(lesion_type)
     numbering_scope, kappa_dataset_id, scope_warning = await numbering.scope_for_run(
-        run_id, lesion_type, request.kappa_session_id, intends_upload=True
+        run_id, lesion_type, request.kappa_session_id,
+        intends_upload=intends_upload,
     )
 
     # Pinned here, next to the dataset and for the same reason: by upload time
@@ -558,13 +575,15 @@ async def start_pipeline(
     # between that check and the row write.
     run_preprocessing_id = numbering.pin_preprocessing_id()
 
-    # Upload intent, recorded at birth. Every run started from the web UI is
-    # meant for Kappa — including one started while Kappa is unreachable, which
-    # is the whole point of deferred delivery. The owning account may be
-    # unknown for now; logging in adopts such runs
-    # (kappa_delivery_worker.adopt_orphan_runs). CLI and orchestrator runs do
-    # not pass through here and so stay out of the queue by construction.
-    upload_status = "pending"
+    # Upload intent, recorded at birth. A run that will go to Kappa is
+    # pending even when Kappa is unreachable — that is the point of deferred
+    # delivery. A disease with nothing to upload is terminal instead:
+    # `not_applicable` is outside the worker's and the summary's
+    # pending/needs_attention filter, so the badge does not grow.
+    # The owning account may be unknown for now; logging in adopts pending
+    # runs (kappa_delivery_worker.adopt_orphan_runs). CLI and orchestrator
+    # runs do not pass through here and so stay out of the queue by construction.
+    upload_status = "pending" if intends_upload else "not_applicable"
     upload_user_id = None
     upload_user_name = None
     if request.kappa_session_id:
@@ -623,6 +642,7 @@ async def start_pipeline(
         message=(scope_warning or "Pipeline запущен и будет выполнен в фоновом режиме"),
         created_at=run.created_at,
         lesion_type=run.lesion_type,
+        numbering_scope=numbering_scope,
     )
 
 
@@ -659,6 +679,16 @@ async def stop_pipeline_run(
         stopped_at_stage=run.current_stage,
         config_path=str(pipeline_manager.runtime_config_path(run_id)),
         completed_at=datetime.utcnow(),
+        # Снимаем прогон с очереди доставки здесь же, а не отдельным вызовом:
+        # возобновление создаёт НОВЫЙ прогон из снимка, а этот остаётся
+        # остановленным навсегда, и воркер доставки смотрит только на
+        # завершённые. Оставленный `pending` не разрешится ничем и будет
+        # вечно надувать плашку в истории числом, которое оператор не может
+        # убрать никаким действием (так накопилось 12 прогонов к 30.11.2026).
+        # Та же причина и то же значение, что у упавших прогонов в
+        # pipeline_monitor._abandon_delivery.
+        kappa_upload_status=None,
+        kappa_upload_next_attempt=None,
     )
 
     # Retain preprocessing settings as they were at stop — resume compares
@@ -854,6 +884,25 @@ async def requeue_pipeline_run(
     )
 
 
+@app.post("/api/pipeline-runs/delete", response_model=DeleteRunsResponse)
+async def delete_runs(request: DeleteRunsRequest,
+                      db: Session = Depends(get_db)):
+    """Удалить записи истории запусков.
+
+    Один эндпоинт и для «удалить выбранные», и для «очистить историю»: правила
+    отказа одинаковые, а очистка не превращается в сотни запросов.
+
+    Удаляется только запись. Файлы результатов на диске остаются (решение
+    владельца 30.11.2026) — чистка диска ручная.
+
+    Отказ по одному прогону не делает неуспешным весь вызов: при очистке
+    истории нормально, что один прогон идёт прямо сейчас, а остальные
+    удаляются. Поэтому 200 и разбор по строкам, а не 409 на всю партию.
+    """
+    result = delete_pipeline_runs(db, request.run_ids)
+    return DeleteRunsResponse(**result)
+
+
 @app.delete("/api/pipeline-runs/{run_id}/requeue")
 async def cancel_queued_requeue(run_id: str, db: Session = Depends(get_db)):
     """Снять запуск с очереди на пути этого прогона.
@@ -917,7 +966,9 @@ async def get_pipeline_status(
                 run.current_stage = progress_info['current_stage']
                 run.overall_progress = progress_info['overall_progress']
     
-    # Формируем ответ
+    # Семь строк в базе остаются. В ответе — только этапы, которые этот
+    # тип поражения действительно запускает. Номера глобальные: 06 это 5.
+    applicable = set(applicable_stage_numbers(getattr(run, "lesion_type", None)))
     stages = [
         StageProgress(
             stage_number=stage.stage_number,
@@ -929,6 +980,7 @@ async def get_pipeline_status(
             error=stage.error_message
         )
         for stage in stage_executions
+        if stage.stage_number in applicable
     ]
     
     return PipelineStatusResponse(
@@ -942,14 +994,39 @@ async def get_pipeline_status(
         error=run.error_message,
         lesion_type=getattr(run, "lesion_type", None),
         parent_run_id=getattr(run, "parent_run_id", None),
+        classification=_read_classification(run.output_path),
     )
+
+
+def _read_classification(output_path: Optional[str]):
+    """Вердикт из файла прогона. Столбца нет: файл пишется этапом 06.
+
+    Один файл — сам объект (так устроен ответ для одной сессии). Несколько
+    сессий — список в порядке пути, чтобы история не теряла второй снимок.
+    """
+    if not output_path:
+        return None
+    root = Path(output_path)
+    if not root.is_dir():
+        return None
+    verdicts = []
+    for path in sorted(root.rglob("*_classification.json")):
+        try:
+            verdicts.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            continue
+    if not verdicts:
+        return None
+    if len(verdicts) == 1:
+        return verdicts[0]
+    return verdicts
 
 
 def _delivery_status(run) -> Optional[KappaDeliveryStatus]:
     """Delivery state for the history list. None means this run never
     intended to upload (CLI, no Kappa session), which the UI shows as a dash
     rather than as a problem."""
-    if not getattr(run, "kappa_upload_status", None):
+    if getattr(run, "kappa_upload_status", None) in (None, "", "not_applicable"):
         return None
     detail = get_kappa_delivery(run)
 
@@ -1043,6 +1120,7 @@ async def get_history(
             ),
             lesion_type=getattr(run, 'lesion_type', None) or 'glioblastoma',
             kappa_upload=_delivery_status(run),
+            classification=_read_classification(run.output_path),
         )
         for run in runs
     ]
@@ -1052,6 +1130,134 @@ async def get_history(
         runs=history_items
     )
 
+
+@app.get("/api/stage-statistics/{run_id}", response_model=StageStatisticsResponse)
+async def get_stage_statistics_endpoint(
+    run_id: str,
+    db: Session = Depends(get_db)
+):
+    """Сколько сессий вошло в каждый этап и сколько вышло полными.
+
+    ПМИ, таблица 5: сверка состава и количества на выходе этапа с тем, что
+    было на входе. Числа не считаются заново — их уже посчитал
+    InputOutputValidator внутри каждого этапа.
+
+    Этап, у которого отчёта нет (07 и 08 его не пишут, либо очередь до
+    этапа не дошла), в ответе отсутствует: ноль прочитался бы как «всё
+    потеряно».
+    """
+    run = get_pipeline_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+
+    stats = pipeline_manager.get_stage_statistics(run.output_path)
+
+    try:
+        from utils.config_loader import load_lesion_type_config
+        required = load_lesion_type_config(
+            run.lesion_type or 'glioblastoma')['required_modalities']
+    except Exception:  # noqa: BLE001 — без канона считаем по умолчанию ГБМ
+        required = ['t1', 't1c', 't2', 't2fl']
+
+    stages = []
+    previous_complete = None
+    for number in range(1, 8):
+        payload = stats.get(number)
+        if payload:
+            stages.append({"stage_number": number, "live": False, **payload})
+            previous_complete = payload["complete_sessions"]
+            continue
+
+        # Отчёта нет: этап ещё идёт, либо это 07/08, которые его не пишут.
+        live = pipeline_manager.count_live_sessions(
+            run.output_path, number, required_modalities=required)
+        if not live or (live["seen_sessions"] == 0
+                        and number != (run.current_stage or 0)):
+            continue
+        stages.append({
+            "stage_number": number,
+            "stage": f"этап {number}",
+            "live": True,
+            "complete_sessions": live["complete_sessions"],
+            "total_sessions": previous_complete or live["seen_sessions"],
+            # Просто разница. Потерей она становится только у завершённого
+            # этапа, и решает это тот, кто знает его статус, — интерфейс.
+            "lost_sessions": max(
+                0, (previous_complete or live["seen_sessions"])
+                - live["complete_sessions"]),
+        })
+
+    return StageStatisticsResponse(stages=stages)
+
+@app.get("/api/deidentification/{run_id}", response_model=DeidentificationResponse)
+async def get_deidentification_endpoint(
+    run_id: str,
+    sample: bool = False,
+    with_source: bool = True,
+    db: Session = Depends(get_db)
+):
+    """Проверка деперсонализации сформированного исследования (ПМИ, таблица 3).
+
+    Сканирует дерево заново, а не читает отчёт этапа: отчёт, написанный тем
+    же кодом, который снимал теги, — это утверждение, а проверка должна быть
+    измерением. Список тегов у сканера свой, по DICOM PS3.15, а не из
+    configs/dicom_tags.yaml — иначе забытый в конфиге тег был бы невидим и
+    для анонимизатора, и для проверки.
+
+    with_source=true добавляет колонку «в исходных данных» для сравнения:
+    исходник просматривается выборочно, по одному файлу на серию.
+    """
+    from utils.deidentification import sample_per_directory, scan_files, scan_tree
+    from utils.dicom_file_ops import find_dicom_files
+
+    run = get_pipeline_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+
+    bids_dir = Path(run.output_path) / "bids_organized"
+    report = scan_tree(bids_dir, limit_per_dir=1 if sample else None)
+
+    source_files_checked = None
+    if with_source and run.input_path:
+        source_root = Path(run.input_path)
+        if source_root.is_dir():
+            source_report = scan_files(
+                sample_per_directory(find_dicom_files(source_root)),
+                root=source_root,
+            )
+            source_files_checked = source_report["files_checked"]
+            source_by_name = {t["name"]: t["with_value"]
+                              for t in source_report["tags"]}
+            for tag in report["tags"]:
+                tag["source_with_value"] = source_by_name.get(tag["name"])
+
+    return DeidentificationResponse(
+        source_files_checked=source_files_checked, **report)
+
+@app.get("/api/validation-errors/{run_id}", response_model=ValidationErrorsResponse)
+async def get_validation_errors_endpoint(
+    run_id: str,
+    db: Session = Depends(get_db)
+):
+    """Входные файлы, отклонённые как некорректные (ПМИ, таблица 19).
+
+    404 — отчёта нет: этап 01 ещё не дошёл до конца либо прогон старше
+    самой проверки. Пустой список при 200 означает, что проверка прошла и
+    отклонять было нечего.
+    """
+    run = get_pipeline_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+
+    report = pipeline_manager.get_validation_errors(run.output_path)
+    if report is None:
+        raise HTTPException(status_code=404, detail="Validation report not found")
+
+    return ValidationErrorsResponse(
+        total_rejected=report.get("total_rejected", 0),
+        rejected_files=report.get("rejected_files", []),
+        timestamp=report.get("timestamp"),
+    )
 
 @app.get("/api/quality-report/{run_id}", response_model=QualityReportListResponse)
 async def get_quality_report_endpoint(
@@ -1215,6 +1421,26 @@ async def get_nifti_files_list(
     segmentation_dir = output_base / "segmentation"
     nifti_dir = output_base / "nifti"
     
+    # A radiograph has no preprocessed volume and no mask. The viewer lists
+    # the NIfTI from stage 03 and leaves the mask fields empty.
+    if getattr(run, "lesion_type", None) == "tuberculosis":
+        if not nifti_dir.is_dir():
+            raise HTTPException(status_code=404, detail="NIfTI directory not found")
+        radiographs = []
+        for image_path in sorted(nifti_dir.rglob("*_cxr.nii.gz")):
+            stem = image_path.name.replace(".nii.gz", "")
+            parts = stem.split("_")
+            radiographs.append(NIfTIFile(
+                filename=image_path.name,
+                mask_filename="",
+                patient_id=parts[0],
+                session_id=parts[1] if len(parts) > 1 else "ses-001",
+                modality="CXR",
+                image_url=f"/api/nifti/{run_id}/nifti/{image_path.name}",
+                mask_url="",
+            ))
+        return NIfTIFilesResponse(total=len(radiographs), files=radiographs)
+
     if not preprocessed_dir.exists():
         raise HTTPException(status_code=404, detail="Preprocessed directory not found")
     
@@ -1419,11 +1645,15 @@ async def get_mcdonald_reports(
 @app.get("/api/incomplete-patients/{run_id}", response_model=IncompletePatientsResponse)
 async def get_incomplete_patients(
     run_id: str,
+    scope: str = "review",
     db: Session = Depends(get_db)
 ):
-    """
-    Получить список неполных сессий (не хватает требуемых модальностей)
-    для данного запуска — очередь ручного review для врача
+    """Сессии прогона с присвоенными модальностями по каждой серии.
+
+    scope="review" — только требующие внимания врача (как было).
+    scope="all" — все сессии прогона: ПМИ, таблица 4, шаг 3 требует видеть
+    присвоенный тип последовательности по КАЖДОЙ серии, а не только у
+    проблемных пациентов. Просмотр побочных эффектов не имеет.
     """
     logger.info(f"Запрос неполных пациентов для run_id: {run_id}")
 
@@ -1432,7 +1662,8 @@ async def get_incomplete_patients(
         raise HTTPException(status_code=404, detail="Pipeline run not found")
 
     sessions = pipeline_manager.get_incomplete_patients(
-        run.output_path, lesion_type=run.lesion_type or 'glioblastoma', current_run_id=run_id,
+        run.output_path, lesion_type=run.lesion_type or 'glioblastoma',
+        current_run_id=run_id, scope=scope,
     )
 
     # Флаг лежит на прогоне, занимающем путь, — там же его и спрашиваем.
@@ -1706,6 +1937,114 @@ def _resolve_longitudinal_records(
     return [r for r in all_records if r.get("lesion_type") == lesion_type]
 
 
+# Clinical classes of a glioblastoma volume report (stage 06), in the order
+# an operator reads them. `tumor_core` is CE+ plus CE−; edema is outside it.
+_GBM_VOLUME_CLASSES = (
+    ("tumor_core", "Суммарная опухоль (CE+ + CE−)"),
+    ("ce_positive", "Контраст-позитивная (CE+)"),
+    ("ce_negative", "Контраст-негативная (CE−)"),
+    ("edema", "Перитуморальный отёк"),
+)
+
+
+def _gbm_volumes(report_data: Optional[Dict[str, Any]]) -> Dict[str, float]:
+    """Volumes in cm³ per clinical class from one stage-06 volume report."""
+    clinical = (report_data or {}).get("clinical") or {}
+    volumes: Dict[str, float] = {}
+    for key, _ in _GBM_VOLUME_CLASSES:
+        block = clinical.get(key)
+        if isinstance(block, dict) and block.get("volume_cm3") is not None:
+            volumes[key] = float(block["volume_cm3"])
+    if "tumor_core" not in volumes:
+        # Reports written before the clinical block existed carry only this.
+        total = (report_data or {}).get("total_tumor") or {}
+        if total.get("volume_cm3") is not None:
+            volumes["tumor_core"] = float(total["volume_cm3"])
+    return volumes
+
+
+def _longitudinal_points(
+    patient_id: str, lesion_type: str, run_id: Optional[str], db: Session
+) -> List[LongitudinalPoint]:
+    """Сессии пациента как ряд точек, от ранней к поздней.
+
+    Общий сбор для обоих эндпоинтов динамики. У РС мерой служит число и
+    объём очагов из `*_lesion_stats_report.json`, у ГБМ — объёмы
+    клинических классов из `*_volume_report.json`: очаг один, считать его
+    штуками нечего. Матчинг в обоих случаях один и тот же — по ключу сессии.
+    """
+    records = _resolve_longitudinal_records(patient_id, lesion_type, run_id, db)
+
+    if not records:
+        raise HTTPException(status_code=404, detail="No sessions found for this patient/lesion_type")
+
+    is_gbm = lesion_type == "glioblastoma"
+    reports_of_run = (pipeline_manager.get_volume_reports if is_gbm
+                      else pipeline_manager.get_lesion_stats_reports)
+
+    # Each registry record is one session. A single run can hold several
+    # sessions, so iterate every record (not unique run_ids) and cache each
+    # run's stats to avoid re-reading. Match a stats entry to a record by the
+    # full session key: stats files store patient_id="sub-001" + session_id
+    # ="ses-002", whereas the registry bids_id is the combined "sub-001_ses-002".
+    run_stats_cache: dict = {}
+    all_stats = []
+    for record in records:
+        # Not `run_id`: that is the caller's dataset-scoping argument, and
+        # overwriting it here would clobber it for the rest of the call.
+        record_run_id = record.get("pipeline_run_id")
+        if not record_run_id:
+            continue
+        if record_run_id not in run_stats_cache:
+            run = get_pipeline_run(db, record_run_id)
+            run_stats_cache[record_run_id] = (
+                reports_of_run(run.output_path) or []
+                if run and run.output_path else []
+            )
+        bids_id = record.get("bids_id", "")
+        for s in run_stats_cache[record_run_id]:
+            session_key = f"{s.get('patient_id')}_{s.get('session_id')}"
+            if session_key == bids_id:
+                all_stats.append({**s, "_scan_date": record.get("scan_date")})
+
+    # Deduplicate by session_id, sort by scan_date
+    seen_sessions: set = set()
+    points = []
+    for s in sorted(all_stats, key=lambda x: x.get("_scan_date") or ""):
+        sid = s.get("session_id", "")
+        if sid in seen_sessions:
+            continue
+        seen_sessions.add(sid)
+        scan_date = str(s["_scan_date"]) if s.get("_scan_date") else None
+        if is_gbm:
+            volumes = _gbm_volumes(s.get("report_data"))
+            points.append(LongitudinalPoint(
+                session_id=sid,
+                scan_date=scan_date,
+                # Основная линия графика одна и та же для обоих типов.
+                total_volume_cm3=volumes.get("tumor_core", 0.0),
+                tumor_core_cm3=volumes.get("tumor_core"),
+                ce_positive_cm3=volumes.get("ce_positive"),
+                ce_negative_cm3=volumes.get("ce_negative"),
+                edema_cm3=volumes.get("edema"),
+            ))
+        else:
+            points.append(LongitudinalPoint(
+                session_id=sid,
+                scan_date=scan_date,
+                total_volume_cm3=s.get("total_volume_cm3", 0.0),
+                lesion_count=s.get("lesion_count"),
+            ))
+
+    if len(points) < 2:
+        raise HTTPException(
+            status_code=404,
+            detail="Not enough sessions for longitudinal analysis (need >= 2)"
+        )
+
+    return points
+
+
 @app.get("/api/longitudinal/{patient_id}", response_model=LongitudinalResponse)
 async def get_longitudinal(
     patient_id: str,
@@ -1721,59 +2060,78 @@ async def get_longitudinal(
     run_id (опционально) — даёт датасет запуска, чтобы "sub-001" резолвился
     внутри правильного аккаунта, а не по всей базе.
     """
-    records = _resolve_longitudinal_records(patient_id, lesion_type, run_id, db)
-
-    if not records:
-        raise HTTPException(status_code=404, detail="No sessions found for this patient/lesion_type")
-
-    # Each registry record is one session. A single run can hold several
-    # sessions, so iterate every record (not unique run_ids) and cache each
-    # run's stats to avoid re-reading. Match a stats entry to a record by the
-    # full session key: stats files store patient_id="sub-001" + session_id
-    # ="ses-002", whereas the registry bids_id is the combined "sub-001_ses-002".
-    run_stats_cache: dict = {}
-    all_stats = []
-    for record in records:
-        run_id = record.get("pipeline_run_id")  # registry key for the run
-        if not run_id:
-            continue
-        if run_id not in run_stats_cache:
-            run = get_pipeline_run(db, run_id)
-            run_stats_cache[run_id] = (
-                pipeline_manager.get_lesion_stats_reports(run.output_path) or []
-                if run and run.output_path else []
-            )
-        bids_id = record.get("bids_id", "")
-        for s in run_stats_cache[run_id]:
-            session_key = f"{s.get('patient_id')}_{s.get('session_id')}"
-            if session_key == bids_id:
-                all_stats.append({**s, "_scan_date": record.get("scan_date")})
-
-    # Deduplicate by session_id, sort by scan_date
-    seen_sessions: set = set()
-    points = []
-    for s in sorted(all_stats, key=lambda x: x.get("_scan_date") or ""):
-        sid = s.get("session_id", "")
-        if sid in seen_sessions:
-            continue
-        seen_sessions.add(sid)
-        points.append(LongitudinalPoint(
-            session_id=sid,
-            scan_date=str(s["_scan_date"]) if s.get("_scan_date") else None,
-            total_volume_cm3=s.get("total_volume_cm3", 0.0),
-            lesion_count=s.get("lesion_count"),
-        ))
-
-    if len(points) < 2:
-        raise HTTPException(
-            status_code=404,
-            detail="Not enough sessions for longitudinal analysis (need >= 2)"
-        )
-
     return LongitudinalResponse(
         patient_id=patient_id,
         lesion_type=lesion_type,
-        points=points,
+        points=_longitudinal_points(patient_id, lesion_type, run_id, db),
+    )
+
+
+@app.get("/api/longitudinal/{patient_id}/volume-diff",
+         response_model=VolumeDiffResponse)
+async def get_longitudinal_volume_diff(
+    patient_id: str,
+    lesion_type: str = "glioblastoma",
+    run_id: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """Количественная оценка динамики объёма поражения между сессиями.
+
+    ПМИ, таблица 13. Для ГБМ очаг один, и изменение измеряется объёмом по
+    клиническим классам, а не сопоставлением отдельных очагов, как у РС
+    (тот путь — `/diff`). Направление задаётся знаком разницы: категории
+    ответа на лечение требуют врачебных порогов, которых у нас нет.
+    """
+    points = _longitudinal_points(patient_id, lesion_type, run_id, db)
+
+    pairs = []
+    for earlier, later in zip(points, points[1:]):
+        classes = []
+        for key, name_ru in _GBM_VOLUME_CLASSES:
+            before = getattr(earlier, f"{key}_cm3", None)
+            after = getattr(later, f"{key}_cm3", None)
+            if before is None and after is None:
+                continue
+            classes.append(_volume_delta(key, name_ru, before, after))
+
+        if not classes:
+            # Не ГБМ: классов в точках нет. Отдаём суммарный объём, чтобы
+            # пара несла число, а не пустой список.
+            classes.append(_volume_delta(
+                "total", "Суммарный объём",
+                earlier.total_volume_cm3, later.total_volume_cm3))
+
+        pairs.append(VolumeDiffPair(
+            from_session_id=earlier.session_id,
+            to_session_id=later.session_id,
+            from_scan_date=earlier.scan_date,
+            to_scan_date=later.scan_date,
+            classes=classes,
+        ))
+
+    return VolumeDiffResponse(
+        patient_id=patient_id,
+        lesion_type=lesion_type,
+        pairs=pairs,
+    )
+
+
+def _volume_delta(key: str, name_ru: str,
+                  before: Optional[float], after: Optional[float]) -> VolumeDeltaEntry:
+    """One class's change between two sessions. A missing side counts as 0."""
+    before = float(before or 0.0)
+    after = float(after or 0.0)
+    delta = round(after - before, 3)
+    return VolumeDeltaEntry(
+        name=key,
+        name_ru=name_ru,
+        from_cm3=before,
+        to_cm3=after,
+        delta_cm3=delta,
+        # Нулевой исходный объём: процент не определён, но абсолютная
+        # разница осмысленна и остаётся.
+        delta_percent=round(delta / before * 100, 1) if before else None,
+        direction=("growth" if delta > 0 else "reduction" if delta < 0 else "stable"),
     )
 
 
@@ -2197,6 +2555,9 @@ async def upload_edited_mask(
     4. Регистрация новой версии в mask_versions
     5. Возврат информации о новой версии
     """
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(session_id)
+
     import shutil
     from kappa_auth import get_session
     from kappa_client import append_entity_file
@@ -2418,6 +2779,8 @@ async def sync_masks_with_kappa(entity_id: str, session_id: str):
     Удаляет записи, для которых нет ни kappa_file_id, ни локального файла.
     Для записей с kappa_file_id проверяет наличие файла в Каппе.
     """
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(session_id)
     from kappa_auth import get_session
     from kappa_client import get_entity_details
     from mask_service import get_mask_history, delete_mask_version
@@ -2567,6 +2930,8 @@ async def open_in_slicer_from_kappa(
     mask_version: Optional[int] = None,
 ):
     """Open Slicer from Kappa files (validation tab / expert host). No local run required."""
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(session_id)
     from kappa_auth import get_session
     from slicer_workspace import MaskMissingError, materialize_from_kappa
     import httpx
@@ -2640,6 +3005,8 @@ async def open_in_slicer(
         Если не передан и в run'е больше одной записи — 400.
     selected_mask_version — если указана, эта версия маски будет default в Slicer.
     """
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(session_id)
     from patient_registry import find_by_run_id
     from database import SessionLocal as DBSessionLocal
     import httpx
@@ -2786,6 +3153,8 @@ class ValidationActionRequest(PydanticBaseModel):
 @app.post("/api/validation/action")
 async def validation_action(request: ValidationActionRequest):
     """Записать действие валидации (confirm/reject/revoke) и обновить статус в Каппе."""
+    # ПМИ, таблица 18: ручное редактирование — право роли «врач-эксперт».
+    require_expert(request.session_id)
     from kappa_auth import get_session
     from kappa_client import set_entity_status
     from validation_service import record_action, get_current_votes
@@ -2968,7 +3337,10 @@ async def kappa_login_endpoint(request: KappaLoginRequest):
     except Exception as e:  # noqa: BLE001 — login must never fail over this
         logger.error("Не удалось возобновить отложенные выгрузки: %s", e)
 
-    return result
+    # Роль сразу в ответе входа: иначе интерфейс узнал бы её только после
+    # перезагрузки страницы, когда сработает /api/kappa/me.
+    role = role_for_login(result.get("user_name"))
+    return {**result, "role": role, "role_ru": ROLE_NAMES_RU[role]}
 
 
 @app.get("/api/kappa/health")
@@ -3015,11 +3387,16 @@ async def kappa_me(session_id: str):
     session = get_session(session_id)
     if not session:
         raise HTTPException(status_code=401, detail="Сессия не найдена или истекла")
+    # Роль нужна интерфейсу, чтобы не показывать экспертные инструменты
+    # рентгенологу. Решение всё равно принимает сервер — см. require_expert.
+    role = role_for_login(session["user_name"])
     return {
         "user_name": session["user_name"],
         "first_name": session["first_name"],
         "last_name": session["last_name"],
         "token_expiry": session["token_expiry"],
+        "role": role,
+        "role_ru": ROLE_NAMES_RU[role],
     }
 
 
@@ -3376,7 +3753,10 @@ def sigma_period_stats(start: Optional[str] = None, end: Optional[str] = None):
 
     db = SessionLocal()
     try:
-        return build_period_stats(db, start_dt, end_dt)
+        # Документ на каждую модальность: МРТ и рентген в одном своде не
+        # уживаются. Завёрнуто в объект, а не отдано голым списком, чтобы
+        # ответ можно было расширить, не ломая клиентов.
+        return {"documents": build_period_stats(db, start_dt, end_dt)}
     finally:
         db.close()
 

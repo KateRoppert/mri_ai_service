@@ -3,7 +3,7 @@ Pydantic модели для API
 """
 
 from pydantic import BaseModel, Field, ConfigDict
-from typing import Optional, List, Dict, Union
+from typing import Any, Optional, List, Dict, Union
 from datetime import datetime
 from enum import Enum
 
@@ -149,6 +149,16 @@ class SelectedModality(BaseModel):
     slice_count: int = Field(0, description="Число DICOM-файлов в серии")
 
 
+class SeriesAssignment(BaseModel):
+    """Серия и присвоенная ей модальность — строка таблицы сопоставления"""
+    modality: str = Field(..., description="Присвоенная модальность (t1, t1c, t2, t2fl)")
+    series_description: str = Field("", description="Имя серии из протокола DICOM")
+    original_path: str = Field("", description="Путь к исходной серии")
+    slice_count: int = Field(0, description="Число срезов")
+    required: bool = Field(
+        True, description="Обязательна ли эта модальность для типа поражения")
+
+
 class IncompletePatientSession(BaseModel):
     """Одна неполная сессия, требующая внимания врача"""
     patient_id: str = Field(..., description="BIDS ID пациента (sub-XXX)")
@@ -169,6 +179,17 @@ class IncompletePatientSession(BaseModel):
         description="Обязательные модальности ДЛЯ ЭТОГО типа поражения",
     )
     merged_into_session_id: Optional[str] = Field(None, description="Если статус 'merged' — ID сессии, в которую объединили")
+    review_reason: Optional[str] = Field(
+        None,
+        description="Почему сессия требует внимания: incomplete | alternatives | "
+                    "discarded | merged | reviewed. None — решать нечего. "
+                    "По этому полю интерфейс раскладывает сессии на группы",
+    )
+    all_series: List[SeriesAssignment] = Field(
+        default_factory=list,
+        description="Все серии сессии с присвоенными модальностями, включая "
+                    "необязательные для данного типа поражения",
+    )
 
 
 class IncompletePatientsResponse(BaseModel):
@@ -304,6 +325,33 @@ class PipelineStartRequest(BaseModel):
     )
 
 
+class DeleteRunsRequest(BaseModel):
+    """Какие записи истории удалить.
+
+    Список, а не один идентификатор, даже для удаления одной строки: тогда
+    «удалить выбранные» и «очистить историю» идут одной веткой кода с
+    одинаковыми правилами отказа, а очистка истории не превращается в
+    несколько сотен запросов.
+    """
+    run_ids: List[str] = Field(
+        ..., min_length=1,
+        description="Идентификаторы запусков, которые нужно удалить",
+    )
+
+
+class DeleteRunsResponse(BaseModel):
+    """Что удалено и что отклонено — по каждому запуску отдельно.
+
+    Отказ не делает весь вызов неуспешным: при очистке истории нормально,
+    что один прогон идёт прямо сейчас, а остальные удаляются.
+    """
+    deleted: List[str] = Field(default_factory=list)
+    refused: List[dict] = Field(
+        default_factory=list,
+        description="[{run_id, reason}], reason: not_found | pending | running",
+    )
+
+
 class RequeueRequest(BaseModel):
     """Опции повторного запуска."""
     use_snapshot: bool = Field(
@@ -335,6 +383,10 @@ class PipelineStartResponse(BaseModel):
     message: str = Field(..., description="Информационное сообщение")
     created_at: datetime = Field(..., description="Время создания задачи")
     lesion_type: Optional[str] = Field(None, description="Тип поражения")
+    numbering_scope: Optional[str] = Field(
+        None,
+        description="Пространство нумерации BIDS, зафиксированное на старте",
+    )
     queued: bool = Field(
         False,
         description=(
@@ -371,6 +423,13 @@ class PipelineStatusResponse(BaseModel):
     error: Optional[str] = Field(None, description="Сообщение об ошибке")
     lesion_type: Optional[str] = Field(None, description="Тип поражения (glioblastoma / multiple_sclerosis)")
     parent_run_id: Optional[str] = Field(None, description="ID исходного запуска, если это requeue")
+    classification: Optional[Any] = Field(
+        None,
+        description=(
+            "Вердикт классификации из файла прогона. Один файл — объект, "
+            "несколько сессий — список, файла нет — null. Столбца в БД нет."
+        ),
+    )
 
 
 # ============================================
@@ -398,6 +457,14 @@ class QualityReportResponse(BaseModel):
     quality_category: QualityCategory = Field(..., description="Категория качества")
     quality_category_ru: str = Field(..., description="Категория качества на русском")
     metrics: QualityMetrics = Field(..., description="Подробные метрики")
+    # Verdict fields (stage 04 `quality_verdict`). Optional on purpose: runs
+    # processed before they existed must keep opening, so an old report
+    # without them is valid and simply carries no verdict.
+    suitable: Optional[bool] = Field(
+        None, description="Заключение о пригодности для дальнейшего анализа")
+    conclusion: str = Field("", description="Заключение о пригодности, текстом")
+    recommendation: str = Field(
+        "", description="Рекомендация оператору; пусто, если ничего не требуется")
 
 class QualityReportListResponse(BaseModel):
     total: int
@@ -482,6 +549,10 @@ class PipelineRunHistoryItem(BaseModel):
     kappa_upload: Optional[KappaDeliveryStatus] = Field(
         None, description="Состояние выгрузки в Kappa; None — выгрузка не предполагалась"
     )
+    classification: Optional[Any] = Field(
+        None,
+        description="Вердикт классификации из файла прогона; null, если файла нет",
+    )
 
 
 class PipelineHistoryResponse(BaseModel):
@@ -525,11 +596,124 @@ class LongitudinalPoint(BaseModel):
     scan_date: Optional[str] = None
     total_volume_cm3: float
     lesion_count: Optional[int] = None
+    # Клинические классы глиобластомы из отчёта этапа 06. У РС их нет, у ГБМ
+    # нет lesion_count: очаг один, мерой служит объём. total_volume_cm3 у ГБМ
+    # равен tumor_core — так основная линия графика остаётся одной и той же.
+    tumor_core_cm3: Optional[float] = None
+    ce_positive_cm3: Optional[float] = None
+    ce_negative_cm3: Optional[float] = None
+    edema_cm3: Optional[float] = None
 
 class LongitudinalResponse(BaseModel):
     patient_id: str
     lesion_type: str
     points: List[LongitudinalPoint]
+
+class DeidentificationTag(BaseModel):
+    """Один идентифицирующий тег в проверке деперсонализации"""
+    tag: str = Field(..., description="Адрес тега, например (0010,0030)")
+    name: str = Field(..., description="Имя тега")
+    pseudonym_target: bool = Field(
+        False, description="В этот тег пишется sub-XXX; значение-псевдоним "
+                           "нарушением не считается")
+    present: int = Field(..., description="В скольких файлах тег присутствует")
+    with_value: int = Field(..., description="В скольких из них он непустой")
+    violations: int = Field(
+        ..., description="В скольких файлах найдено персональное значение")
+    example_file: Optional[str] = Field(
+        None, description="Где смотреть; само значение не сохраняется")
+    source_with_value: Optional[int] = Field(
+        None, description="Для сравнения: в скольких исходных файлах заполнен")
+
+
+class DeidentificationResponse(BaseModel):
+    """Проверка деперсонализации сформированного исследования (ПМИ, таблица 3)"""
+    checked: bool = Field(
+        ..., description="False — проверять было нечего; это не «проверка прошла»")
+    sampled: bool = Field(False, description="Проверена выборка, а не все файлы")
+    files_per_directory: Optional[int] = None
+    files_checked: int
+    files_unreadable: int = 0
+    violations_total: int
+    source_files_checked: Optional[int] = Field(
+        None, description="Сколько исходных файлов просмотрено для сравнения")
+    tags: List[DeidentificationTag]
+
+
+class StageStatistics(BaseModel):
+    """Сколько сессий вошло в этап и сколько вышло полными"""
+    stage_number: int = Field(..., description="Номер этапа, как его показывает интерфейс")
+    stage: str = Field(..., description="Внутреннее имя этапа, например 03_convert")
+    complete_sessions: int = Field(..., description="Вышло полными")
+    total_sessions: int = Field(..., description="Вошло в этап")
+    lost_sessions: int = Field(
+        ...,
+        description="Разница total - complete. Потерей это становится только "
+                    "у завершённого этапа: у идущего несделанное ещё не "
+                    "потеряно. Вердикт выносит тот, кто знает статус этапа",
+    )
+    live: bool = Field(
+        False,
+        description="Число посчитано по файлам на диске, а не взято из отчёта "
+                    "валидатора. Это про ИСТОЧНИК числа, а не про состояние "
+                    "этапа: у 07 и 08 отчётов нет вовсе, и их завершённый "
+                    "итог тоже приходит живым счётом",
+    )
+    complete_patients: Optional[int] = None
+    total_patients: Optional[int] = None
+    success_rate_percent: Optional[float] = None
+
+
+class StageStatisticsResponse(BaseModel):
+    """Итоги этапов прогона. Этап без отчёта в список не попадает."""
+    stages: List[StageStatistics] = Field(default_factory=list)
+
+
+class RejectedFile(BaseModel):
+    """Входной файл, отклонённый проверкой корректности (этап 01)"""
+    file: str = Field(..., description="Имя файла")
+    reason: str = Field(..., description="Причина отклонения, текстом для оператора")
+    patient_id: str = Field("", description="Пациент, если файл удалось отнести")
+    session_id: str = Field("", description="Сессия")
+    modality: str = Field("", description="Модальность серии")
+    path: str = Field("", description="Полный путь к исходному файлу")
+
+class ValidationErrorsResponse(BaseModel):
+    """Отчёт о проверке корректности входных данных прогона"""
+    total_rejected: int
+    rejected_files: List[RejectedFile]
+    timestamp: Optional[str] = None
+
+class VolumeDeltaEntry(BaseModel):
+    """Изменение объёма одного класса между двумя сессиями"""
+    name: str = Field(..., description="tumor_core | ce_positive | ce_negative | edema")
+    name_ru: str = Field(..., description="Название класса для оператора")
+    from_cm3: float = Field(..., description="Объём в более ранней сессии, см³")
+    to_cm3: float = Field(..., description="Объём в более поздней сессии, см³")
+    delta_cm3: float = Field(..., description="Разница объёмов, см³")
+    delta_percent: Optional[float] = Field(
+        None,
+        description="Относительное изменение, %. None, если в ранней сессии "
+                    "объём нулевой — делить не на что",
+    )
+    # Направление по знаку разницы, без клинической трактовки. Категории
+    # ответа на лечение (RANO и подобные) требуют врачебных порогов, которых
+    # у нас нет: выдумывать их в коде нельзя.
+    direction: str = Field(..., description="growth | reduction | stable")
+
+class VolumeDiffPair(BaseModel):
+    """Динамика объёмов между двумя соседними по времени сессиями"""
+    from_session_id: str
+    to_session_id: str
+    from_scan_date: Optional[str] = None
+    to_scan_date: Optional[str] = None
+    classes: List[VolumeDeltaEntry]
+
+class VolumeDiffResponse(BaseModel):
+    """Количественная оценка динамики по всем парам соседних сессий"""
+    patient_id: str
+    lesion_type: str
+    pairs: List[VolumeDiffPair]
 
 class LesionDiffEntry(BaseModel):
     """Классификация одного очага между двумя сессиями"""

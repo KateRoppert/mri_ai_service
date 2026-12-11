@@ -82,6 +82,16 @@ data/dropbox_33/
 data/templates/ms_zones_raw/
 data/templates/ms_zones_work/
 data/MS60
+# NSK — клинический набор ФЦН (35 пациентов), нужен локально для проверок ПМИ
+data/NSK/
+data/NSK34/
+# Подготовленные наборы под проверки ПМИ — производные от клинических
+data/pmi_checks/
+# Эксперименты с классификацией туберкулёза: веса и окружение тяжёлые,
+# а данные производны от клинических
+services/tb-clf/venv/
+services/tb-clf/weights/
+services/tb-clf/data/
 .superpowers/
 
 # Generated longitudinal diff cache
@@ -89,6 +99,15 @@ backend/data/diff_cache/
 backend/data/slicer_cache/
 # HD-BET model weights, downloaded on first use (~120 MB)
 backend/data/hdbet_weights/
+# Очередь и след СИГМА, UUID источников и хранилище эмулятора.
+# В гит не идут: UUID внешнего контура и принятые события — данные машины.
+backend/data/sigma_outbox.json
+backend/data/sigma_outbox.json.corrupt-*
+backend/data/sigma_sources.json
+# Копии идентификаторов другого контура: те же внешние UUID, что и выше.
+backend/data/sigma_sources.*.json
+backend/data/sigma_delivery_stats.json
+backend/data/sigma_emulator/
 pipeline_config_calibration.yaml
 .calibration_scratch/
 

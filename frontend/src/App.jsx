@@ -2,7 +2,7 @@
  * Главный компонент приложения
  */
 import { useState, useEffect, useRef } from 'react';
-import { Layout, Typography, Space, Divider, Tabs, Card, Button, Alert, Modal, message } from 'antd';
+import { Layout, Typography, Space, Divider, Tabs, Card, Button, Alert, Modal, message, Tag } from 'antd';
 import { RocketOutlined, HistoryOutlined, LogoutOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import KappaLogin from './components/KappaLogin';
 import PipelineForm from './components/PipelineForm';
@@ -12,7 +12,7 @@ import QualityReport from './components/QualityReport';
 import ClinicalReport from './components/ClinicalReport';
 import NIfTIViewer from './components/NIfTIViewer';
 import ValidationPanel from './components/ValidationPanel';
-import IncompletePatients from './components/IncompletePatients';
+import SeriesModalities from './components/SeriesModalities';
 import PipelineLosses from './components/PipelineLosses';
 import './App.css';
 import { getEntitiesForRun, getKappaMe, getKappaHealth } from './services/api';
@@ -245,7 +245,7 @@ function App() {
   };
 
   /**
-   * Показать неполных пациентов из истории
+   * Показать серии и модальности прогона из истории
    */
   const handleShowHistoryIncompletePatients = (runId, status) => {
     setHistoryIncompletePatientsRunId(runId);
@@ -335,6 +335,13 @@ function App() {
             <Text style={{ color: 'white', whiteSpace: 'nowrap' }}>
               {kappaSession.first_name} {kappaSession.last_name}
             </Text>
+            {/* Роль видна сразу: по ней отличается набор доступных действий
+                (ПМИ, таблица 18). */}
+            {kappaSession.role_ru && (
+              <Tag color={kappaSession.role === 'expert' ? 'gold' : 'blue'}>
+                {kappaSession.role_ru}
+              </Tag>
+            )}
             <Button
               icon={<LogoutOutlined />}
               onClick={handleLogout}
@@ -592,7 +599,7 @@ function App() {
               />
             )}
             {showHistoryIncompletePatients && (
-              <IncompletePatients
+              <SeriesModalities
                 runId={historyIncompletePatientsRunId}
                 visible={showHistoryIncompletePatients}
                 onClose={() => setShowHistoryIncompletePatients(false)}

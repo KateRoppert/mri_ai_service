@@ -9,15 +9,32 @@ services:
     ports:
       - "8000:8000"
     environment:
+      # Часовой пояс контейнера. Без него контейнер живёт в UTC, и все журналы
+      # — мастер-лог, журналы этапов, kappa.log — пишутся на 7 часов назад от
+      # времени оператора. Значения в БД это НЕ меняет: туда пишет
+      # `datetime.utcnow()`, то есть они остаются в UTC осознанно, а на
+      # отображение их переводит фронтенд.
+      - TZ=Asia/Novosibirsk
       - SEGMENTATION_URL=http://service-gbm-seg:5000
       - FSLDIR=${FSLDIR:-/usr/local/fsl}
       # Same absolute path inside the container (/home bind-mount) and on the host
       # where slicer_agent.py runs. Do not use /app/backend/data here.
       - SLICER_CACHE_DIR=/home/ubuntu/mri_ai_service/backend/data/slicer_cache
+      # Секреты СИГМА живут в .env хоста и подставляются сюда. Пустое значение
+      # не подменяет соль: без SIGMA_ID_SALT событие не получит Id.
+      - SIGMA_ID_SALT=${SIGMA_ID_SALT:-}
+      - SIGMA_APP_ID=${SIGMA_APP_ID:-}
+      - SIGMA_SECRET_KEY=${SIGMA_SECRET_KEY:-}
+      - SIGMA_USER_EMAIL=${SIGMA_USER_EMAIL:-}
+      - SIGMA_USER_PASSWORD=${SIGMA_USER_PASSWORD:-}
     volumes:
       - /home:/home:rw
       - ./demo_workspace:/workspace:rw
       - ./scripts:/app/scripts:ro
+      # Новый модуль бэкенда иначе остаётся в образе до пересборки, и этап
+      # доставки импортирует старый orchestrator. Данные — отдельным томом ниже.
+      - ./backend:/app/backend:ro
+      - ./orchestrator.py:/app/orchestrator.py:ro
       # utils/ is a live mount too: stage scripts (mounted above) import
       # utils.* (e.g. utils.nifti_integrity). Without this, a new util module
       # added to the repo is missing from the baked image and the mounted
@@ -81,6 +98,7 @@ services:
     ports:
       - "5000:5000"
     environment:
+      - TZ=Asia/Novosibirsk
       - WEIGHTS_PATH=/app/weights
       - DEVICE=cuda
     volumes:
@@ -126,6 +144,7 @@ services:
     ports:
       - "5001:5001"
     environment:
+      - TZ=Asia/Novosibirsk
       - DEVICE=cuda
     volumes:
       - ./demo_workspace:/workspace:rw
@@ -144,3 +163,69 @@ services:
     memswap_limit: 16g
     shm_size: 4g
     profiles: ["full", "gpu"]
+
+  # Tuberculosis classification (RAD-DINO + logistic head). CPU only:
+  # one radiograph is a second of inference, and the image must not
+  # reserve a GPU the segmentation services need.
+  service-tb-clf:
+    build:
+      context: ./services
+      dockerfile: tb-clf/Dockerfile
+      network: host
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        http_proxy: ${HTTP_PROXY:-}
+        https_proxy: ${HTTPS_PROXY:-}
+    image: brain-lesion-tb-clf:demo
+    ports:
+      - "5002:5002"
+    environment:
+      - TZ=Asia/Novosibirsk
+      - HF_HUB_OFFLINE=1
+      - TRANSFORMERS_OFFLINE=1
+      - HF_HOME=/app/weights
+      - SERVICE_PORT=5002
+    volumes:
+      - ./demo_workspace:/workspace:rw
+      - /home:/home:rw
+      - ./services/tb-clf/weights:/app/weights:ro
+    mem_limit: 4g
+    memswap_limit: 4g
+    profiles: ["full"]
+
+  # Точка приёма СИГМА для демонстрации. Порт наружу не публикуется:
+  # веб ходит по имени sigma-emulator, а открытый порт выглядел бы как
+  # настоящая платформа. docker-compose.barguzin.yml не трогаем.
+  sigma-emulator:
+    build:
+      context: ./services/sigma-emulator
+      dockerfile: Dockerfile
+    image: brain-lesion-sigma-emulator:demo
+    environment:
+      - TZ=Asia/Novosibirsk
+      - SIGMA_EMULATOR_STORE=/data/store.json
+    volumes:
+      - ./backend/data/sigma_emulator:/data
+    profiles: ["full"]
+  # Сводная панель для СИГМЫ. Единственный сервис, который смотрит наружу
+  # контура НГУ, поэтому вынесен отдельно от web: в нём физически нет кода,
+  # отдающего изображения и персональные данные, а не выключенные маршруты.
+  # БД монтируется только на чтение; порт наружу не публикуется — обратный
+  # прокси ходит по имени sigma-dashboard внутри сети.
+  sigma-dashboard:
+    build:
+      # Контекст — корень репозитория: образу нужен backend/sigma_aggregate.py,
+      # общий с бэкендом модуль подсчёта. Дублировать правила подсчёта на две
+      # стороны нельзя — панель и документ в СИГМУ разойдутся в числах.
+      context: .
+      dockerfile: services/sigma-dashboard/Dockerfile
+    image: brain-lesion-sigma-dashboard:latest
+    environment:
+      - TZ=Asia/Novosibirsk
+      - SIGMA_DASHBOARD_DB=/data/brain_lesion.db
+      - SIGMA_DASHBOARD_DAYS=30
+    volumes:
+      - ./backend/data:/data:ro
+    restart: unless-stopped
+    profiles: ["full"]

@@ -1,7 +1,7 @@
 /**
  * Компонент для отображения прогресса одного этапа
  */
-import { Progress, Space, Tag, Button } from 'antd';
+import { Progress, Space, Tag, Button, Tooltip } from 'antd';
 import {
   CheckCircleOutlined,
   CloseCircleOutlined,
@@ -14,7 +14,9 @@ import {
   TeamOutlined
 } from '@ant-design/icons';
 
-const StageProgress = ({ stageNumber, stageName, status, progress, onShowQualityReport, onShowVisualization, onShowClinicalReport, onShowIncompletePatients }) => {
+const StageProgress = ({ stageNumber, stageName, status, progress, stats,
+  displayNumber,
+  onShowQualityReport, onShowVisualization, onShowClinicalReport, onShowIncompletePatients }) => {
   /**
    * Определяем цвет и иконку в зависимости от статуса
    */
@@ -66,12 +68,34 @@ const StageProgress = ({ stageNumber, stageName, status, progress, onShowQuality
   // Показываем кнопку отчёта только для 3-го этапа после завершения
   const showQualityButton = stageNumber === 3 && status === 'completed' && onShowQualityReport;
   
-  // Показываем кнопку визуализации только для 5-го этапа после завершения
-  const showVisualizationButton = stageNumber === 6 && status === 'completed' && onShowVisualization;
+  // Кнопка снимка: у МРТ она на этапе обратной трансформации (номер 6),
+  // у классификации — на этапе 5, который и есть результат. Номер для
+  // подписи — позиция в списке, его передают отдельно.
+  const showVisualizationButton = status === 'completed' && onShowVisualization
+    && (stageNumber === 6 || stageNumber === 5);
   const showClinicalButton = (stageNumber === 6 || stageNumber === 7) && status === 'completed' && onShowClinicalReport;
 
-  // Показываем кнопку неполных пациентов только для 1-го этапа после завершения
+  // Кнопка «Серии и модальности» — только для 1-го этапа после завершения
   const showIncompletePatientsButton = stageNumber === 1 && status === 'completed' && onShowIncompletePatients;
+
+  const isFinished = status === 'completed';
+  const counterHint = (() => {
+    if (!stats) return '';
+    if (!isFinished) {
+      return `Этап идёт: готово сессий ${stats.complete_sessions}`
+        + (stats.total_sessions ? ` из ${stats.total_sessions}.` : '.')
+        + ' Число растёт, итог будет виден по завершении.';
+    }
+    const base = `Вошло сессий: ${stats.total_sessions}, вышло полными: `
+      + `${stats.complete_sessions}.`;
+    const verdict = stats.lost_sessions > 0
+      ? ` Потеряно: ${stats.lost_sessions} — причины в «Потерях пайплайна».`
+      : ' Ни одна сессия не потеряна.';
+    // Честно про источник: у 07 и 08 своего отчёта нет, их итог считается
+    // по файлам на диске.
+    const source = stats.live ? ' Посчитано по файлам в каталоге этапа.' : '';
+    return base + verdict + source;
+  })();
 
   return (
     <div style={{ marginBottom: 16 }}>
@@ -80,12 +104,31 @@ const StageProgress = ({ stageNumber, stageName, status, progress, onShowQuality
           <Tag color={statusConfig.color} icon={statusConfig.icon}>
             {statusConfig.text}
           </Tag>
-          <strong>Этап {stageNumber}:</strong>
+          <strong>Этап {displayNumber ?? stageNumber}:</strong>
           <span>{stageName}</span>
+          {/* Сколько сессий вошло в этап и сколько вышло полными. Цифры
+              пишет валидатор внутри самого этапа, здесь только показ.
+              Жёлтый — потеря, а не авария: неполный пациент законно не
+              доходит до сегментации, и красить это как сбой значило бы
+              приучить врача не смотреть на красное. */}
+          {stats && (
+            <Tooltip title={counterHint}>
+              {/* Цвет зависит от СТАТУСА этапа, а не от того, откуда взято
+                  число. Пока этап идёт — это прогресс, и красить его как
+                  потерю нельзя: несделанное ещё не потеряно. Когда этап
+                  завершён, число окончательное, даже если посчитано по
+                  файлам: у этапов 07 и 08 отчёта валидатора нет вовсе. */}
+              <Tag color={!isFinished
+                ? 'default'
+                : (stats.lost_sessions > 0 ? 'warning' : 'success')}>
+                {stats.complete_sessions} / {stats.total_sessions || '—'}
+              </Tag>
+            </Tooltip>
+          )}
         </Space>
         
         <Space>
-          {/* Кнопка неполных пациентов */}
+          {/* Кнопка «Серии и модальности» */}
           {showIncompletePatientsButton && (
             <Button
               type="link"
@@ -93,7 +136,7 @@ const StageProgress = ({ stageNumber, stageName, status, progress, onShowQuality
               icon={<TeamOutlined />}
               onClick={onShowIncompletePatients}
             >
-              Неполные пациенты
+              Серии и модальности
             </Button>
           )}
 

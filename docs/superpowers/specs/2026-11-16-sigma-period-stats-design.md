@@ -158,7 +158,7 @@ the run.
   {
     "Id": "sub-001",
     "modality": "Mri",
-    "timestamp": "2026-11-16T09:40:00Z",
+    "timestamp": "2026-11-16T16:40:00+07:00",
     "source": "Federal Center of Neurosurgery",
     "description": "glioblastoma"
   }
@@ -167,7 +167,8 @@ the run.
 
 `Id` is the depersonalized patient, `sub-XXX`. Two sessions of one
 patient are two events with the same `Id`. `timestamp` is the run's
-finish, ISO 8601 UTC. `description` is `normal`, `glioblastoma`, or
+finish, ISO 8601 in UTC+7 (`+07:00`). The same instant in UTC is seven
+hours earlier, and the platform shows the string as written. `description` is `normal`, `glioblastoma`, or
 `multiple sclerosis`. `source` is the organization of the Kappa login
 that started the run:
 

@@ -25,3 +25,9 @@ services:
     url: http://service-ms-seg:5001
     description: "MS lesion binary segmentation (nnUNet v2 + CATMIL fork)"
     enabled: true
+
+  tuberculosis:
+    service_id: tb-clf
+    url: http://service-tb-clf:5002
+    description: "Tuberculosis classification on a chest radiograph (RAD-DINO + logistic head)"
+    enabled: true
