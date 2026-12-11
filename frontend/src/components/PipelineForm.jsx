@@ -33,10 +33,17 @@ const PipelineForm = ({ onPipelineStarted }) => {
   const handleSubmit = async (values) => {
     setLoading(true);
 
+    // Путь, скопированный из терминала или файлового менеджера, часто несёт
+    // хвостовой пробел или перевод строки. Невидимый в поле, он даёт
+    // «директория не существует» на визуально верном пути, а в выходном —
+    // молча создаёт каталог с пробелом в имени.
+    const inputPath = (values.inputPath ?? '').trim();
+    const outputPath = (values.outputPath ?? '').trim();
+
     try {
       const response = await startPipeline(
-        values.inputPath,
-        useDefault ? null : values.outputPath,
+        inputPath,
+        useDefault ? null : outputPath,
         useDefault,
         values.lesionType
       );

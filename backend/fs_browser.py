@@ -24,22 +24,35 @@ def list_directories(path: Optional[str], roots: Optional[Iterable[Path]] = None
             "path": "",
             "parent": None,
             "start": starting_directory(roots=allowed),
-            "entries": [{"name": str(root), "path": str(root)} for root in allowed],
+            # is_dir обязателен: по нему фронт решает, можно ли войти.
+            # Без него экран корней становится тупиком.
+            "entries": [
+                {"name": str(root), "path": str(root), "is_dir": True}
+                for root in allowed
+            ],
         }
 
-    target = Path(path).expanduser()
+    try:
+        target = Path(path).expanduser()
+        resolved = target.resolve()
+    except (OSError, RuntimeError, ValueError):
+        # `~чужой-пользователь` в контейнере даёт RuntimeError: хостовых
+        # пользователей в нём нет. Слишком длинный путь — OSError, путь с
+        # нулевым байтом — ValueError. Всё это отказ, а не поломка сервера.
+        raise PermissionError(path)
+
+    # Проверка корней идёт ПЕРЕД проверкой существования: иначе ответ
+    # «это не папка» подтверждает, что файл вне корней существует, и
+    # эндпоинт работает щупом по чужой файловой системе.
+    if not _inside(resolved, allowed):
+        raise PermissionError(path)
     if not target.exists():
         raise FileNotFoundError(path)
     if not target.is_dir():
         raise NotADirectoryError(path)
-    resolved = target.resolve()
-    if not _inside(resolved, allowed):
-        raise PermissionError(path)
 
-    try:
-        children = sorted(resolved.iterdir(), key=lambda item: item.name.lower())
-    except PermissionError:
-        raise
+    # PermissionError из iterdir поднимается наверх: эндпоинт отвечает 403.
+    children = sorted(resolved.iterdir(), key=lambda item: item.name.lower())
 
     # Папки идут первыми, файлы следом — внутри групп порядок уже задан
     # сортировкой выше. Файлы показываются для ориентира: по ним видно,
@@ -93,7 +106,7 @@ def starting_directory(roots: Optional[Iterable[Path]] = None,
         try:
             resolved = Path(candidate).expanduser().resolve()
             usable = resolved.is_dir() and _inside(resolved, allowed)
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             usable = False
         if usable:
             return str(resolved)
