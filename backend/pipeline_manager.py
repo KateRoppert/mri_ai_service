@@ -30,6 +30,12 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from utils.dicom_file_ops import find_dicom_files, copy_and_anonymize_series, MODALITY_BIDS_SUFFIX
+
+#: Файл базы сервиса, выведенный из настроек. Оркестратор получает его в
+#: runtime-конфиге и сам путь нигде не угадывает: запуск с другой базой
+#: (тесты, разработка) не должен попадать в рабочую.
+DATABASE_FILE = settings.database_url.split("sqlite:///", 1)[-1] or ""
+
 from utils.config_loader import load_lesion_type_config
 from utils.lesion_type_registry import pipeline_stages
 from utils.stage_reports import STAGE_REPORT_FILES
@@ -293,6 +299,10 @@ class PipelineManager:
         # upload cannot target different datasets.
         config['general']['numbering_scope'] = numbering_scope
         config['general']['kappa_user_name'] = kappa_user_name
+        # База сервиса называется явно, а не ищется оркестратором по
+        # соглашению о путях: при поиске от корня проекта тесты находили
+        # рабочую базу и писали в неё журнал событий.
+        config['general']['database_path'] = str(DATABASE_FILE)
         
         # ВАЖНО: Преобразуем относительные пути к скриптам в абсолютные
         # Иначе они будут искаться относительно runtime_configs директории
@@ -371,6 +381,10 @@ class PipelineManager:
         # This run's starter, not whoever started the stopped run. A resume
         # without a session must not keep the previous login.
         config["general"]["kappa_user_name"] = kappa_user_name
+        # База сервиса называется явно, а не ищется оркестратором по
+        # соглашению о путях: при поиске от корня проекта тесты находили
+        # рабочую базу и писали в неё журнал событий.
+        config["general"]['database_path'] = str(DATABASE_FILE)
 
         for stage_name, stage_config in config.get("stages", {}).items():
             if not isinstance(stage_config, dict):

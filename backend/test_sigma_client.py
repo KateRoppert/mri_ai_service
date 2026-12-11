@@ -121,7 +121,8 @@ def test_list_events_asks_for_processed_explicitly(monkeypatch):
 
 def test_user_token_rejects_a_changed_state(monkeypatch):
     """state сверяется: иначе код авторизации мог прийти не от нашего запроса."""
-    def fake_get(self, url, params=None, timeout=None, headers=None):
+    def fake_get(self, url, params=None, timeout=None, headers=None,
+                 allow_redirects=True):
         return _Response(200, '<form action="http://kc/login-actions/authenticate?x=1">')
 
     def fake_post(self, url, data=None, json=None, headers=None, timeout=None,
@@ -138,3 +139,85 @@ def test_user_token_rejects_a_changed_state(monkeypatch):
     )
     with pytest.raises(SigmaError, match="state"):
         client.user_token()
+
+
+def test_an_existing_keycloak_session_skips_the_login_form(monkeypatch):
+    """Второй вход за запуск получает код сразу: форма уже пройдена.
+
+    Идти по этому редиректу нельзя — он ведёт на redirect_uri, адрес
+    браузера пользователя, которого здесь нет. На боевом Keycloak это
+    упиралось в localhost:3000 и теряло уже выданный код.
+    """
+    from sigma_client import SigmaClient
+
+    client = SigmaClient(
+        "https://x/api-gateway", keycloak_url="https://x/keycloak",
+        realm="sigma", client_id="c", redirect_uri="http://localhost:3000/callback",
+        user_email="a@b.c", user_password="p",
+    )
+    seen = {}
+
+    def fake_get(url, params=None, timeout=None, headers=None,
+                 allow_redirects=True):
+        seen["allow_redirects"] = allow_redirects
+        location = (f"http://localhost:3000/callback?state={params['state']}"
+                    "&code=granted")
+        return _Response(302, "", headers={"Location": location})
+
+    def fake_post(url, data=None, json=None, headers=None, timeout=None,
+                  allow_redirects=True, params=None):
+        seen["code"] = (data or {}).get("code")
+        # json затенён одноимённым параметром — отдаём литерал.
+        return _Response(200, '{"access_token": "T", "expires_in": 300}')
+
+    monkeypatch.setattr(client.session, "get", fake_get)
+    monkeypatch.setattr(client.session, "post", fake_post)
+
+    assert client.user_token() == "T"
+    assert seen["allow_redirects"] is False
+    assert seen["code"] == "granted"
+
+
+def test_the_user_token_is_reused_within_one_run(monkeypatch):
+    """Повторный вход оставлял бы лишние сессии и ломал второй запрос."""
+    from sigma_client import SigmaClient
+
+    client = SigmaClient(
+        "https://x/api-gateway", keycloak_url="https://x/keycloak",
+        realm="sigma", client_id="c", redirect_uri="http://localhost:3000/callback",
+        user_email="a@b.c", user_password="p",
+    )
+    client._user_access = "cached"
+    calls = []
+    monkeypatch.setattr(client.session, "get",
+                        lambda *a, **k: calls.append(1) or _Response(200, ""))
+
+    assert client.user_token() == "cached"
+    assert calls == []
+
+
+def test_listing_falls_back_to_the_user_token(monkeypatch):
+    """Без реквизитов приложения листинг всё равно нужен.
+
+    На нём держится проверка дубликатов и подтверждение доставки; боевой
+    контур отдаёт список и под пользовательским токеном.
+    """
+    from sigma_client import SigmaClient
+
+    client = SigmaClient(
+        "https://x/api-gateway", keycloak_url="https://x/keycloak",
+        realm="sigma", client_id="c", redirect_uri="http://localhost:3000/callback",
+        user_email="a@b.c", user_password="p",
+    )
+    client._user_access = "USER-TOKEN"
+    seen = {}
+
+    def fake_get(url, params=None, headers=None, timeout=None,
+                 allow_redirects=True):
+        seen["auth"] = (headers or {}).get("Authorization")
+        return _Response(200, "[]")
+
+    monkeypatch.setattr(client.session, "get", fake_get)
+
+    assert client.list_events("S1") == []
+    assert seen["auth"] == "Bearer USER-TOKEN"
