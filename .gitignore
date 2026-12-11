@@ -104,6 +104,8 @@ backend/data/hdbet_weights/
 backend/data/sigma_outbox.json
 backend/data/sigma_outbox.json.corrupt-*
 backend/data/sigma_sources.json
+# Копии идентификаторов другого контура: те же внешние UUID, что и выше.
+backend/data/sigma_sources.*.json
 backend/data/sigma_delivery_stats.json
 backend/data/sigma_emulator/
 pipeline_config_calibration.yaml
