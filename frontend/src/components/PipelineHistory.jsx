@@ -12,22 +12,37 @@ import {
   SyncOutlined,
   MedicineBoxOutlined,
   PauseCircleOutlined,
-  CloudUploadOutlined,
-  WarningOutlined,
+  DeleteOutlined,
 } from '@ant-design/icons';
 import {
   getPipelineHistory,
   retryKappaUpload,
   replaceKappaEntity,
   getKappaDeliverySummary,
+  deleteRuns,
 } from '../services/api';
 import { confirmAndResume } from '../utils/resumeRun';
+import { formatDateTime, serverDateValue } from '../utils/datetime';
 
 /**
  * Отпечаток сводки. Пока числа те же — плашку закрыли осознанно; как только
  * появился ещё один непоехавший прогон, она возвращается.
  */
 const summaryKey = (s) => `${s?.needs_attention ?? 0}:${s?.pending ?? 0}`;
+
+/**
+ * Идёт прямо сейчас — такую запись удалить нельзя: процесс ещё пишет в неё.
+ * Это единственный отказ, и он технический. Всё остальное, включая
+ * недоставленное в Kappa, решает оператор: статус он видит в строке.
+ */
+const isInFlight = (run) => run?.status === 'running' || run?.status === 'pending';
+
+/** Числится недоставленным в Kappa — не запрет, но об этом предупреждаем. */
+const isUndelivered = (run) =>
+  run?.kappa_upload?.status === 'pending' ||
+  run?.kappa_upload?.status === 'needs_attention';
+
+import DeidentificationCheck from './DeidentificationCheck';
 
 const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClinicalReport, onShowIncompletePatients, onShowPipelineLosses, onRunResumed }) => {
   const [loading, setLoading] = useState(false);
@@ -39,6 +54,8 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
   const [deliverySummary, setDeliverySummary] = useState(null);
   const [deliveryDetail, setDeliveryDetail] = useState(null);
   const [retrying, setRetrying] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState([]);
+  const [deleting, setDeleting] = useState(false);
   const [replacing, setReplacing] = useState(null);
   // Закрытие сводной плашки. Ключ — сами числа, а не флаг: иначе плашка,
   // закрытая один раз, не вернулась бы при новой проблеме, и оператор
@@ -207,19 +224,10 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
   };
 
   /**
-   * Форматирование даты
+   * Форматирование даты. Бэкенд отдаёт UTC без смещения, поэтому разбор и
+   * показ — через общий помощник: см. `utils/datetime.js`.
    */
-  const formatDate = (dateString) => {
-    if (!dateString) return '-';
-    const date = new Date(dateString);
-    return date.toLocaleString('ru-RU', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  };
+  const formatDate = (dateString) => formatDateTime(dateString);
 
   /**
     * Форматировать длительность из секунд
@@ -297,31 +305,135 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
   /**
    * Колонки таблицы
    */
-  const columns = [
-    {
-      title: 'ID',
-      dataIndex: 'run_id',
-      key: 'run_id',
-      width: 100,
-      render: (id) => (
-        <span style={{ fontFamily: 'monospace', fontSize: 11 }}>
-          {id.substring(0, 8)}...
-        </span>
+  /**
+   * Удалить переданные записи и разобрать ответ.
+   *
+   * Отказ по отдельной строке не делает вызов неуспешным, поэтому читаем
+   * `refused`, а не только код ответа: при очистке истории нормально, что
+   * один прогон идёт прямо сейчас, а остальные удалились.
+   */
+  const runDelete = async (runIds) => {
+    if (runIds.length === 0) return;
+    setDeleting(true);
+    try {
+      const result = await deleteRuns(runIds);
+      const removed = (result.deleted || []).length;
+      const refused = result.refused || [];
+      if (removed > 0) {
+        message.success(`Удалено записей: ${removed}`);
+      }
+      if (refused.length > 0) {
+        message.warning(
+          `Пропущено: ${refused.length} — выполняются прямо сейчас`,
+        );
+      }
+      setSelectedKeys([]);
+      await fetchHistory();
+    } catch (error) {
+      message.error(
+        `Не удалось удалить: ${error.response?.data?.detail || error.message}`,
+      );
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  /**
+   * «Очистить историю» — обо всех записях, а не только о текущей странице и
+   * не только о выбранном фильтре. Поэтому сначала запрашиваем полный
+   * список, а подтверждение называет точные числа: сколько уйдёт, сколько
+   * пропустится и сколько из уходящих числятся недоставленными в Kappa.
+   * Иначе оператор нажимает «очистить» в одном смысле, а получает другой.
+   */
+  const handleClearAll = async () => {
+    setDeleting(true);
+    let all = [];
+    try {
+      const data = await getPipelineHistory(10000, 0);
+      all = data.runs || [];
+    } catch (error) {
+      message.error(`Не удалось получить список: ${error.message}`);
+      setDeleting(false);
+      return;
+    }
+    setDeleting(false);
+
+    const deletable = all.filter((run) => !isInFlight(run));
+    const busy = all.length - deletable.length;
+    const undelivered = deletable.filter(isUndelivered).length;
+
+    if (deletable.length === 0) {
+      message.info('Удалять нечего: все записи выполняются прямо сейчас');
+      return;
+    }
+
+    Modal.confirm({
+      title: 'Очистить историю запусков?',
+      okText: `Удалить ${deletable.length}`,
+      okButtonProps: { danger: true },
+      cancelText: 'Отмена',
+      width: 520,
+      content: (
+        <Space direction="vertical" size={8}>
+          <span>Будет удалено записей: <b>{deletable.length}</b>.</span>
+          {busy > 0 && (
+            <span>Пропущено как выполняющиеся: <b>{busy}</b>.</span>
+          )}
+          {undelivered > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              message={`Из них ещё не выгружены в Kappa: ${undelivered}`}
+              description="Записи уйдут вместе с невыполненной выгрузкой."
+            />
+          )}
+          <span style={{ color: '#888' }}>
+            Результаты на диске остаются — удаляются только записи истории.
+          </span>
+        </Space>
       ),
-    },
+      onOk: () => runDelete(deletable.map((run) => run.run_id)),
+    });
+  };
+
+  const rowSelection = {
+    selectedRowKeys: selectedKeys,
+    onChange: setSelectedKeys,
+    // Галочка неактивна там, где удаление невозможно: правило видно ДО
+    // действия, а не прилетает ошибкой после.
+    getCheckboxProps: (record) => ({ disabled: isInFlight(record) }),
+    columnWidth: 36,
+  };
+
+  const selectedRuns = history.filter((run) => selectedKeys.includes(run.run_id));
+  const selectedUndelivered = selectedRuns.filter(isUndelivered).length;
+
+  const columns = [
     {
       title: 'Дата запуска',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 150,
-      render: (date) => formatDate(date),
-      sorter: (a, b) => new Date(a.created_at) - new Date(b.created_at),
+      // Идентификатор под датой: отдельная колонка ID забирала ширину,
+      // на которой не помещалась колонка действий.
+      width: 124,
+      render: (date, record) => (
+        <div>
+          <div style={{ whiteSpace: 'nowrap' }}>{formatDate(date)}</div>
+          <div
+            style={{ fontFamily: 'monospace', fontSize: 11, color: '#8c8c8c', lineHeight: 1.2 }}
+            title={record.run_id}
+          >
+            {record.run_id.substring(0, 8)}...
+          </div>
+        </div>
+      ),
+      sorter: (a, b) => serverDateValue(a.created_at) - serverDateValue(b.created_at),
     },
     {
       title: 'Статус',
       dataIndex: 'status',
       key: 'status',
-      width: 130,
+      width: 92,
       render: (status) => {
         const config = getStatusConfig(status);
         return (
@@ -332,20 +444,33 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
       },
     },
     {
-      title: 'Входные данные',
+      title: (
+        <span style={{ display: 'inline-block', lineHeight: 1.2, whiteSpace: 'normal' }}>
+          Входные<br />данные
+        </span>
+      ),
       dataIndex: 'input_path',
       key: 'input_path',
-      ellipsis: true,
       render: (path) => (
-        <span style={{ fontSize: 12 }} title={path}>
+        <span
+          style={{
+            fontSize: 12,
+            display: 'block',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+          title={path}
+        >
           {path}
         </span>
       ),
+      width: 88,
     },
     {
       title: 'Качество',
       key: 'quality',
-      width: 100,
+      width: 96,
       render: (_, record) => {
         if (!record.quality_score) return '-';
         
@@ -366,22 +491,20 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
     {
       title: 'Kappa',
       key: 'kappa_upload',
-      width: 280,
+      // Было 280px — на узком окне тег «Kappa 1/1» не нуждается в такой
+      // ширине, а действия из-за неё уезжали за край.
+      width: 108,
       render: (_, record) => {
         const d = record.kappa_upload;
         if (!d) return <span style={{ color: '#bbb' }}>—</span>;
         const color = d.status === 'done'
           ? (notProcessed(d).length > 0 ? 'warning' : 'success')
           : d.status === 'needs_attention' ? 'error' : 'processing';
-        const icon = d.status === 'needs_attention'
-          ? <WarningOutlined />
-          : <CloudUploadOutlined />;
         return (
           <Tooltip title={deliveryHint(d)}>
             <Tag
               color={color}
-              icon={icon}
-              style={{ cursor: 'pointer', whiteSpace: 'normal', height: 'auto' }}
+              style={{ cursor: 'pointer', marginInlineEnd: 0 }}
               onClick={() => setDeliveryDetail(record)}
             >
               {deliveryLabel(d)}
@@ -393,21 +516,28 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
     {
       title: 'Длительность',
       key: 'duration',
-      width: 100,
+      width: 116,
       render: (_, record) => formatDuration(record.duration_seconds),
     },
     {
       title: 'Действия',
       key: 'actions',
-      width: 200,
+      // Самая широкая колонка: подписи кнопок должны читаться целиком.
+      width: 250,
       render: (_, record) => (
-        <Space direction="vertical" size={2}>
+        <Space direction="vertical" size={2} style={{ display: 'flex' }}>
           {record.status === 'stopped' && (
             <Button size="small" onClick={() => handleResume(record.run_id)}>
               Возобновить
             </Button>
           )}
-          {record.status === 'completed' && record.current_stage >= 3 && (
+          {record.current_stage >= 1 && (
+            /* Деперсонализация проверяема сразу после этапа приёма данных —
+               ждать конца всего прогона не нужно (ПМИ, таблица 3). */
+            <DeidentificationCheck runId={record.run_id} />
+          )}
+          {record.status === 'completed' && record.current_stage >= 3
+            && record.lesion_type !== 'tuberculosis' && (
             <Button
               type="link"
               size="small"
@@ -417,7 +547,8 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               Отчёт качества
             </Button>
           )}
-          {record.status === 'completed' && record.current_stage >= 7 && (
+          {record.status === 'completed' && record.current_stage >= 7
+            && record.lesion_type !== 'tuberculosis' && (
             <Button
               type="link"
               size="small"
@@ -427,14 +558,15 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               Клинический отчёт
             </Button>
           )}
-          {record.status === 'completed' && record.current_stage >= 6 && (
+          {record.status === 'completed'
+            && (record.current_stage >= 6 || record.lesion_type === 'tuberculosis') && (
             <Button
               type="primary"
               size="small"
               icon={<EyeOutlined />}
               onClick={() => onShowVisualization(record.run_id, record.lesion_type || 'glioblastoma')}
             >
-              3D
+              {record.lesion_type === 'tuberculosis' ? 'Снимок' : '3D'}
             </Button>
           )}
           {record.current_stage >= 1 && record.status !== 'pending' && (
@@ -443,7 +575,7 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               size="small"
               onClick={() => onShowIncompletePatients(record.run_id, record.status)}
             >
-              Неполные пациенты
+              Серии и модальности
             </Button>
           )}
           {record.current_stage >= 1 && record.status !== 'pending' && (
@@ -514,6 +646,41 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               { label: 'С ошибками', value: 'failed' },
             ]}
           />
+          <Popconfirm
+            title={`Удалить записей: ${selectedKeys.length}?`}
+            description={
+              <div style={{ maxWidth: 320 }}>
+                {selectedUndelivered > 0 && (
+                  <div style={{ marginBottom: 4 }}>
+                    Из них не выгружены в Kappa: <b>{selectedUndelivered}</b>.
+                  </div>
+                )}
+                Результаты на диске остаются — уйдут только записи истории.
+              </div>
+            }
+            okText="Удалить"
+            okButtonProps={{ danger: true }}
+            cancelText="Отмена"
+            disabled={selectedKeys.length === 0}
+            onConfirm={() => runDelete(selectedKeys)}
+          >
+            <Button
+              danger
+              icon={<DeleteOutlined />}
+              disabled={selectedKeys.length === 0}
+              loading={deleting}
+            >
+              Удалить выбранные{selectedKeys.length > 0 ? ` (${selectedKeys.length})` : ''}
+            </Button>
+          </Popconfirm>
+          <Button
+            danger
+            icon={<DeleteOutlined />}
+            onClick={handleClearAll}
+            loading={deleting}
+          >
+            Очистить историю
+          </Button>
           <Button
             icon={<ReloadOutlined />}
             onClick={fetchHistory}
@@ -528,6 +695,9 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
         columns={columns}
         dataSource={history}
         rowKey="run_id"
+        tableLayout="fixed"
+        size="small"
+        rowSelection={rowSelection}
         loading={loading}
         pagination={{
           current: currentPage,
@@ -584,9 +754,7 @@ const PipelineHistory = ({ onShowVisualization, onShowQualityReport, onShowClini
               {deliveryDetail.kappa_upload.next_attempt_at
                 && deliveryDetail.kappa_upload.reason === 'network' && (
                 <> Повтор:{' '}
-                  {new Date(
-                    deliveryDetail.kappa_upload.next_attempt_at,
-                  ).toLocaleString('ru-RU')}.
+                  {formatDateTime(deliveryDetail.kappa_upload.next_attempt_at)}.
                 </>
               )}
             </p>

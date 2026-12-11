@@ -26,6 +26,7 @@ import subprocess
 import atexit
 import socket
 import getpass
+import json
 import shutil
 import aiohttp
 import asyncio
@@ -35,6 +36,7 @@ from performance_monitor import PerformanceMonitor, BenchmarkLogger, ExperimentM
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import known_lesion_types
 from utils.nifti_integrity import is_complete_nifti
 from pipeline_validator import InputOutputValidator
 
@@ -359,13 +361,11 @@ class Config:
         modality_map = self._data.get('segmentation', {}).get('modality_input_map')
         if not modality_map:
             raise ValueError("'segmentation.modality_input_map' not found in config.")
-        
-        # Validate that all required keys are present
-        required_keys = {"t1", "t1c", "t2", "t2fl"}
-        if not required_keys.issubset(modality_map.keys()):
-            missing = required_keys - modality_map.keys()
-            raise ValueError(f"Missing required modality keys in config: {missing}")
-        
+
+        # Which keys are required depends on the disease (cxr for a
+        # radiograph, the four MRI series for a brain study). The scanner
+        # checks that, against the disease's required_modalities. Requiring
+        # the MRI keys here made a one-modality map unloadable.
         return modality_map
     
     def get_connection_type(self) -> str:
@@ -469,9 +469,10 @@ class SubjectSession:
     """
     subject_id: str
     session_id: Optional[str]
-    modality_files: dict[str, Path]  # Keys: t1, t1c, t2, t2fl (lesion-type dependent)
+    modality_files: dict[str, Path]  # Keys: the disease's required modalities
     output_mask_path: Path
     required_modalities: frozenset = frozenset({"t1", "t1c", "t2", "t2fl"})
+    reference_modality: str = "t1"
 
     def get_identifier(self) -> str:
         """Returns a human-readable identifier for logging."""
@@ -484,6 +485,14 @@ class SubjectSession:
         return self.required_modalities.issubset(self.modality_files.keys())
 
 
+def classification_verdict_path(session: SubjectSession) -> Path:
+    """Where a classification result is written, next to where a mask would be.
+
+    The name follows the session, not the modality: one radiograph, one verdict.
+    """
+    return session.output_mask_path.parent / f"{session.get_identifier()}_classification.json"
+
+
 class BIDSScanner:
     """
     Scans a BIDS directory structure and discovers subject/session combinations.
@@ -494,6 +503,7 @@ class BIDSScanner:
         output_dir: Path,
         modality_map: dict[str, str],
         required_modalities: set = None,
+        reference_modality: str = "t1",
     ):
         self.input_dir = input_dir
         self.output_dir = output_dir
@@ -502,6 +512,7 @@ class BIDSScanner:
             required_modalities if required_modalities is not None
             else {"t1", "t1c", "t2", "t2fl"}
         )
+        self.reference_modality = reference_modality
         
         if not input_dir.exists():
             raise FileNotFoundError(f"Input directory does not exist: {input_dir}")
@@ -581,17 +592,20 @@ class BIDSScanner:
         """
         identifier = f"{subject_id}_{session_id}" if session_id else subject_id
         
-        # Find files for each modality
+        # Find files for each modality this disease actually requires.
+        # Stage 03 names the NIfTI with the modality itself
+        # (sub-001_ses-001_cxr.nii.gz). The segmentation map may override
+        # that suffix; a modality it does not mention keeps its own name.
         modality_files = {}
-        for server_key, bids_suffix in self.modality_map.items():
-            # Pattern: sub-XXX_ses-YYY_<bids_suffix>.nii.gz or sub-XXX_<bids_suffix>.nii.gz
+        for server_key in sorted(self.required_modalities):
+            bids_suffix = self.modality_map.get(server_key, server_key)
             if session_id:
                 pattern = f"{subject_id}_{session_id}_{bids_suffix}.nii.gz"
             else:
                 pattern = f"{subject_id}_{bids_suffix}.nii.gz"
-            
+
             matches = list(anat_dir.glob(pattern))
-            
+
             if matches:
                 modality_files[server_key] = matches[0]
             else:
@@ -612,19 +626,24 @@ class BIDSScanner:
             output_anat_dir = self.output_dir / subject_id / "anat"
             base_filename = subject_id
         
-        # Pick one modality file to derive the output name from (e.g., T1w)
-        reference_file = modality_files["t1"]
-        # Extract the full suffix after subject/session ID
-        # e.g., sub-001_ses-01_T1w.nii.gz -> T1w.nii.gz
+        # The reference modality is the disease's, not a hardcoded T1.
+        # A radiograph has no t1, and looking it up here raised KeyError
+        # after the session had already been accepted.
+        reference = self.reference_modality
+        if reference not in modality_files:
+            logger.warning(
+                f"⚠️  Skipping {identifier}: reference modality '{reference}' "
+                f"was not found")
+            return None
+        reference_file = modality_files[reference]
+        reference_suffix = self.modality_map.get(reference, reference)
         ref_name = reference_file.name
-        suffix_start = ref_name.find(self.modality_map["t1"])
+        suffix_start = ref_name.find(reference_suffix)
         if suffix_start != -1:
             original_suffix = ref_name[suffix_start:]
-            # Insert _segmask before .nii.gz
             output_name = original_suffix.replace('.nii.gz', '_segmask.nii.gz')
         else:
-            # Fallback if pattern not found
-            output_name = f"{self.modality_map['t1']}_segmask.nii.gz"
+            output_name = f"{reference_suffix}_segmask.nii.gz"
         
         # Output organized by lesion_type subfolder (Stage 2 contract).
         # Existing pipeline conventions are preserved: filename still ends
@@ -641,6 +660,7 @@ class BIDSScanner:
             modality_files=modality_files,
             output_mask_path=output_mask_path,
             required_modalities=self.required_modalities,
+            reference_modality=reference,
         )
     
     def filter_existing(
@@ -649,7 +669,11 @@ class BIDSScanner:
     ) -> tuple[list[SubjectSession], int]:
         """
         Filter out sessions that already have output mask files.
-        
+
+        A classification disease leaves a verdict JSON instead of a mask.
+        That file counts as "already done" for the same reason a complete
+        mask does: skip-existing must not send the radiograph again.
+
         Args:
             sessions: List of SubjectSession objects to filter
         
@@ -660,7 +684,7 @@ class BIDSScanner:
         skipped = 0
         
         for session in sessions:
-            if is_complete_nifti(session.output_mask_path):
+            if is_complete_nifti(session.output_mask_path) or classification_verdict_path(session).is_file():
                 identifier = session.get_identifier()
                 logger.debug(f"⊙ Skipping {identifier}: Output mask already exists at {session.output_mask_path}")
                 skipped += 1
@@ -807,6 +831,7 @@ class AsyncSegmentationClient:
                             "job_id": job_id,
                             "gpu_id": status_data.get("gpu_id"),
                             "mask_path": result_data.get("mask_path"),
+                            "classification": result_data.get("classification"),
                             "output_classes": result_data.get("output_classes"),
                             "lesion_type": result_data.get("lesion_type"),
                             "model": result_data.get("model"),
@@ -971,13 +996,16 @@ class SegmentationRunner:
             try:
                 _lt_cfg = load_lesion_type_config(self.args.lesion_type)
                 _required = set(_lt_cfg['required_modalities'])
+                _reference = _lt_cfg.get('reference_modality') or "t1"
             except (KeyError, Exception):
                 _required = {"t1", "t1c", "t2", "t2fl"}
+                _reference = "t1"
             scanner = BIDSScanner(
                 input_dir=self.args.input_dir,
                 output_dir=self.args.output_dir,
                 modality_map=self.config.get_modality_map(),
                 required_modalities=_required,
+                reference_modality=_reference,
             )
             
             sessions = scanner.scan(max_subjects=self.args.max_subjects)
@@ -1068,7 +1096,7 @@ class SegmentationRunner:
                                 f"Required file not found: {_path}"
                             )
 
-                    input_dir = session.modality_files["t1"].parent
+                    input_dir = session.modality_files[session.reference_modality].parent
                     output_dir = session.output_mask_path.parent
                     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1100,7 +1128,21 @@ class SegmentationRunner:
                         else:
                             break  # non-retryable error or last attempt
 
-                    if success and task_status.get("mask_path"):
+                    classification = task_status.get("classification") if success else None
+                    if success and isinstance(classification, dict):
+                        # No mask for this result. The verdict is the artifact
+                        # later stages and the UI read back.
+                        verdict = classification_verdict_path(session)
+                        verdict.parent.mkdir(parents=True, exist_ok=True)
+                        verdict.write_text(json.dumps({
+                            "label": classification.get("label"),
+                            "probability": classification.get("probability"),
+                            "threshold": classification.get("threshold"),
+                            "encoder": classification.get("encoder"),
+                            "head": classification.get("head"),
+                            "source_file": classification.get("source_file"),
+                        }), encoding="utf-8")
+                    elif success and task_status.get("mask_path"):
                         produced = Path(task_status["mask_path"])
                         if produced.resolve() != session.output_mask_path.resolve():
                             if produced.exists():
@@ -1113,14 +1155,20 @@ class SegmentationRunner:
                                     f"Service reported mask_path {produced} but file is missing"
                                 )
                                 success = False
+                    elif success:
+                        logger.error(
+                            f"  {identifier}: result has neither mask_path nor classification"
+                        )
+                        success = False
 
                     if success:
                         self.stats.successful += 1
-                        try:
-                            from compute_volumes import compute_and_save_volume_report
-                            compute_and_save_volume_report(session.output_mask_path)
-                        except Exception as e:
-                            logger.warning(f"  Volume report failed for {identifier}: {e}")
+                        if not isinstance(classification, dict):
+                            try:
+                                from compute_volumes import compute_and_save_volume_report
+                                compute_and_save_volume_report(session.output_mask_path)
+                            except Exception as e:
+                                logger.warning(f"  Volume report failed for {identifier}: {e}")
                         if self.args.benchmark and task_status and 'gpu_metrics' in task_status:
                             self.gpu_metrics_collected.append(task_status['gpu_metrics'])
                     else:
@@ -1477,7 +1525,7 @@ if __name__ == "__main__":
         "--lesion-type",
         type=str,
         default="glioblastoma",
-        choices=["glioblastoma", "multiple_sclerosis"],
+        choices=known_lesion_types(),
         help="Lesion type to process (determines output subfolder and inference service)"
     )
     

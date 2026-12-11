@@ -4,6 +4,7 @@
  * Кнопка «Редактировать» открывает модалку:
  *   - Скачать Slicer-пакет → редактировать в 3D Slicer → загрузить маску обратно.
  */
+import { formatDateTime } from '../utils/datetime';
 import { useState, useEffect, useRef } from 'react';
 import {
   Button, Space, Tag, Tooltip, message, Popconfirm,
@@ -15,6 +16,7 @@ import {
   EditOutlined,
   UndoOutlined,
   HistoryOutlined,
+  EyeOutlined,
 } from '@ant-design/icons';
 import {
   validationAction,
@@ -25,6 +27,7 @@ import {
   checkSlicerAgent,
   openInSlicer,
   openInSlicerFromKappa,
+  getKappaMe,
 } from '../services/api';
 
 const { Text } = Typography;
@@ -36,6 +39,21 @@ const STATUS_TAG = {
 };
 
 const ValidationActions = ({ entityId, datasetId, runId, onStatusChange, onMaskUploaded, onCloseViewer, onMaskVersionSelect }) => {
+  // Роль решает, показывать ли инструменты эксперта. Решение всё равно за
+  // сервером (ПМИ, таблица 18): эти эндпоинты отвечают 403 рентгенологу,
+  // даже если кнопку найти в обход интерфейса.
+  const [role, setRole] = useState(null);
+  useEffect(() => {
+    const sessionId = localStorage.getItem('kappa_session_id');
+    if (!sessionId) return;
+    let cancelled = false;
+    getKappaMe(sessionId)
+      .then((me) => { if (!cancelled) setRole(me.role || null); })
+      .catch(() => { if (!cancelled) setRole(null); });
+    return () => { cancelled = true; };
+  }, []);
+  const canEdit = role === 'expert';
+
   const [loading, setLoading] = useState(false);
   const [votes, setVotes] = useState(null);
   const [myVote, setMyVote] = useState(null);
@@ -274,7 +292,7 @@ const ValidationActions = ({ entityId, datasetId, runId, onStatusChange, onMaskU
           </Tag>
         </Tooltip>
 
-        {myVote === 'confirm' || myVote === 'reject' ? (
+        {canEdit && (myVote === 'confirm' || myVote === 'reject') ? (
           <>
             <Tag
               icon={myVote === 'confirm' ? <CheckCircleOutlined /> : <CloseCircleOutlined />}
@@ -293,7 +311,7 @@ const ValidationActions = ({ entityId, datasetId, runId, onStatusChange, onMaskU
               </Button>
             </Popconfirm>
           </>
-        ) : (
+        ) : canEdit ? (
           <>
             <Button
               type="primary"
@@ -312,16 +330,22 @@ const ValidationActions = ({ entityId, datasetId, runId, onStatusChange, onMaskU
               Отклонить
             </Button>
           </>
-        )}
+        ) : null}
 
-        <Button
-          icon={<EditOutlined />}
-          onClick={handleEditClick}
-          disabled={!runId && !(entityId && datasetId)}
-          loading={slicerOpening}
-        >
-          Редактировать
-        </Button>
+        {canEdit ? (
+          <Button
+            icon={<EditOutlined />}
+            onClick={handleEditClick}
+            disabled={!runId && !(entityId && datasetId)}
+            loading={slicerOpening}
+          >
+            Редактировать
+          </Button>
+        ) : (
+          <Tooltip title="Подтверждение, отклонение и редактирование маски доступны роли «врач-эксперт»">
+            <Tag icon={<EyeOutlined />}>Только просмотр</Tag>
+          </Tooltip>
+        )}
 
         <Tooltip title="История версий маски">
           <Button
@@ -396,9 +420,7 @@ const ValidationActions = ({ entityId, datasetId, runId, onStatusChange, onMaskU
                       <Text type="secondary">
                         {v.uploaded_by_name || 'AI Pipeline'}
                         {' — '}
-                        {v.created_at
-                          ? new Date(v.created_at).toLocaleString('ru-RU')
-                          : '—'}
+                        {formatDateTime(v.created_at)}
                       </Text>
                       <br />
                       <Text type="secondary" style={{ fontSize: 12 }}>

@@ -30,10 +30,49 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from utils.dicom_file_ops import find_dicom_files, copy_and_anonymize_series, MODALITY_BIDS_SUFFIX
+
+#: Файл базы сервиса, выведенный из настроек. Оркестратор получает его в
+#: runtime-конфиге и сам путь нигде не угадывает: запуск с другой базой
+#: (тесты, разработка) не должен попадать в рабочую.
+DATABASE_FILE = settings.database_url.split("sqlite:///", 1)[-1] or ""
+
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import pipeline_stages
+from utils.stage_reports import STAGE_REPORT_FILES
 from scripts.metadata_extractor import MetadataExtractor
 
 logger = logging.getLogger(__name__)
+
+# Script number in configs/lesion_types.yaml `pipeline_stages` -> the key
+# under `stages` in pipeline_config.yaml. Stage 02 is absent from every
+# disease's list on purpose (it re-reads tags stage 01 has already stripped).
+_STAGE_KEY_BY_SCRIPT = {
+    1: "stage_01_reorganize",
+    2: "stage_02_metadata",
+    3: "stage_03_convert",
+    4: "stage_04_quality",
+    5: "stage_05_preprocessing",
+    6: "stage_06_segmentation",
+    7: "stage_07_inverse_transform",
+    8: "stage_08_anatomical_analysis",
+}
+
+
+def _apply_lesion_stage_set(config: dict, lesion_type: str) -> None:
+    """Force `stages.*.enabled` from the disease's pipeline_stages list.
+
+    pipeline_config.yaml is per-machine and uncommitted, so it cannot be the
+    switch that turns preprocessing off for a chest radiograph. The same list
+    is applied on resume: a stopped run's snapshot must not bring back a
+    stage this disease does not have.
+    """
+    enabled = {
+        _STAGE_KEY_BY_SCRIPT[int(number)]
+        for number in pipeline_stages(lesion_type)
+    }
+    for name, stage in (config.get("stages") or {}).items():
+        if isinstance(stage, dict):
+            stage["enabled"] = name in enabled
 
 # run_id -> Popen of the orchestrator driving that run.
 #
@@ -56,13 +95,41 @@ _BIDS_SESSION_ID_PATTERN = re.compile(r'^ses-\d+$')
 # 01/03/04/05/06 into their own output directories, but never read by
 # anything (KI-054 in KNOWN_ISSUES.md). Stages 07/08 don't write this
 # report yet — not covered here.
-_LOSS_REPORT_FILES = [
-    ("01_reorganize", "bids_organized/incomplete_data/01_reorganize_folders_incomplete_data.json"),
-    ("03_convert", "nifti/incomplete_data/03_convert_to_nifti_incomplete_data.json"),
-    ("04_quality", "quality_reports/incomplete_data/04_assess_quality_incomplete_data.json"),
-    ("05_preprocessing", "preprocessed/incomplete_data/preprocessing_incomplete_data.json"),
-    ("06_segmentation", "segmentation/incomplete_data/segmentation_incomplete_data.json"),
-]
+# Пути к отчётам этапов живут в utils/stage_reports.py: их читает не только
+# бэкенд, но и оркестратор — он по ним решает, есть ли смысл идти дальше.
+# Две копии разъехались бы в день, когда этап сменит каталог вывода.
+_LOSS_REPORT_FILES = STAGE_REPORT_FILES
+
+
+# Номер этапа в интерфейсе для каждого отчёта о потерях. Маппинг тот же, что
+# в parse_log_for_progress: оркестратор пишет stage_01/03/04/05/06 (02
+# отключён), интерфейс показывает 1-5. Этапы 07 и 08 своих отчётов не пишут —
+# известный пробел, и отсутствие строки честнее нуля.
+_STAGE_REPORT_TO_DISPLAY = {
+    "01_reorganize": 1,
+    "03_convert": 2,
+    "04_quality": 3,
+    "05_preprocessing": 4,
+    "06_segmentation": 5,
+}
+
+
+# Что считать признаком того, что сессия прошла этап, и сколько таких
+# артефактов должно быть. None в третьем поле — «по одному на обязательную
+# модальность», число — фиксированное количество на сессию.
+#
+# Правило неизбежно разное: этап 03 делает по тому на модальность, а этап
+# 06 из четырёх входов делает одну маску. Единой формулы здесь нет, и
+# выдумывать её значило бы врать в одну или другую сторону.
+_STAGE_LIVE_ARTIFACTS = {
+    1: ("bids_organized", "*/", None),
+    2: ("nifti", "*.nii.gz", None),
+    3: ("quality_reports", "*.json", None),
+    4: ("preprocessed", "*.nii.gz", None),
+    5: ("segmentation", "*_segmask.nii.gz", 1),
+    6: ("segmentation", "*_segmask_native*.nii.gz", 1),
+    7: ("segmentation", "*_report.json", 1),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -225,12 +292,17 @@ class PipelineManager:
         # Пробрасываем lesion_type — для stages 06/07/08 (диспетчеризация сервиса +
         # подпапка выхода). Дефолт — glioblastoma для обратной совместимости.
         config['general']['lesion_type'] = lesion_type
+        _apply_lesion_stage_set(config, lesion_type)
 
         # Numbering space for Stage 01 (utils.bids_allocator) — the Kappa
         # dataset this run uploads to, fixed once here so numbering and
         # upload cannot target different datasets.
         config['general']['numbering_scope'] = numbering_scope
         config['general']['kappa_user_name'] = kappa_user_name
+        # База сервиса называется явно, а не ищется оркестратором по
+        # соглашению о путях: при поиске от корня проекта тесты находили
+        # рабочую базу и писали в неё журнал событий.
+        config['general']['database_path'] = str(DATABASE_FILE)
         
         # ВАЖНО: Преобразуем относительные пути к скриптам в абсолютные
         # Иначе они будут искаться относительно runtime_configs директории
@@ -278,8 +350,10 @@ class PipelineManager:
         """
         Build a new run's runtime YAML from a stopped run's retained config.
 
-        Paths and lesion_type are overwritten for the requeue; stage enablement
-        and other settings stay as they were when the original run was stopped.
+        Paths and lesion_type are overwritten for the requeue. Stage
+        enablement is taken from the disease's pipeline_stages list, not
+        from the snapshot: a stopped run must not resurrect a stage this
+        disease does not run. Other settings stay as they were.
         When a preprocessing snapshot exists, stage args that still name
         configs/preprocessing_config.yaml are rewritten to that absolute path
         so stages 05/07/08 use the saved steps — the live file is left alone.
@@ -299,6 +373,7 @@ class PipelineManager:
         config["general"]["root_input_dir"] = input_path
         config["general"]["root_output_dir"] = output_path
         config["general"]["lesion_type"] = lesion_type
+        _apply_lesion_stage_set(config, lesion_type)
         # Overwritten even if the snapshot already had one — resume inherits
         # the PARENT run's dataset (backend/numbering.scope_from_dataset_id),
         # not whatever this stopped run itself last numbered into.
@@ -306,6 +381,10 @@ class PipelineManager:
         # This run's starter, not whoever started the stopped run. A resume
         # without a session must not keep the previous login.
         config["general"]["kappa_user_name"] = kappa_user_name
+        # База сервиса называется явно, а не ищется оркестратором по
+        # соглашению о путях: при поиске от корня проекта тесты находили
+        # рабочую базу и писали в неё журнал событий.
+        config["general"]['database_path'] = str(DATABASE_FILE)
 
         for stage_name, stage_config in config.get("stages", {}).items():
             if not isinstance(stage_config, dict):
@@ -831,6 +910,25 @@ class PipelineManager:
     def _dataset_mapping_path(self, output_path: str) -> Path:
         return Path(output_path) / "bids_organized" / "dataset_mapping.json"
 
+    def get_validation_errors(self, output_path: str) -> Optional[Dict[str, Any]]:
+        """Отчёт этапа 01 об отклонённых входных файлах.
+
+        None — отчёта нет: либо этап 01 ещё не завершён, либо прогон старше
+        самой проверки. Это не то же самое, что «отклонённых файлов нет»:
+        при пройденной проверке отчёт существует и содержит нулевой счётчик.
+        """
+        report_path = (Path(output_path) / "bids_organized"
+                       / "01_validation_errors.json")
+        if not report_path.is_file():
+            logger.info(f"Отчёт о проверке входных данных не найден: {report_path}")
+            return None
+        try:
+            with open(report_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.error(f"Отчёт о проверке входных данных не читается: {exc}")
+            return None
+
     def _build_metadata_extractor(self) -> Optional['MetadataExtractor']:
         """
         Same anonymization config stage 01 uses (configs/dicom_tags.yaml, see
@@ -850,6 +948,7 @@ class PipelineManager:
     def get_incomplete_patients(
         self, output_path: str, lesion_type: str = 'glioblastoma',
         current_run_id: Optional[str] = None,
+        scope: str = 'review',
     ) -> List[Dict[str, Any]]:
         """
         Read dataset_mapping.json and return the doctor-review queue for a
@@ -896,14 +995,28 @@ class PipelineManager:
                     current_run_id is None
                     or session_data.get('merged_at_run_id') == current_run_id
                 )
-                needs_review = (
-                    status == 'incomplete'
-                    or (status == 'complete' and has_alternatives)
-                    or status == 'discarded'
-                    or is_visible_merge
-                    or manually_reviewed
-                )
-                if not needs_review:
+                # Одна причина на сессию, в порядке убывания срочности: по ней
+                # интерфейс раскладывает сессии на группы, и правило должно
+                # жить здесь, а не повторяться на фронте. Терминальные статусы
+                # старше неполноты: решение по ним уже принято, внимания они
+                # не требуют.
+                if status == 'discarded':
+                    review_reason = 'discarded'
+                elif is_visible_merge:
+                    review_reason = 'merged'
+                elif status == 'incomplete':
+                    review_reason = 'incomplete'
+                elif status == 'complete' and has_alternatives:
+                    review_reason = 'alternatives'
+                elif manually_reviewed:
+                    review_reason = 'reviewed'
+                else:
+                    review_reason = None
+
+                # scope='all' отдаёт все сессии прогона: ПМИ требует видеть
+                # присвоенную модальность по каждой серии, а не только у
+                # проблемных пациентов (таблица 4, шаг 3).
+                if scope != 'all' and review_reason is None:
                     continue
 
                 # manually_reviewed is the ONLY reason this session is
@@ -911,7 +1024,10 @@ class PipelineManager:
                 # to reconsider) — a one-shot confirmation, not a permanent
                 # audit-trail entry like "discarded". Clear it now so the
                 # NEXT fetch (doctor reopens the queue later) excludes it.
-                if manually_reviewed and status == 'complete' and not has_alternatives:
+                if (scope == 'review' and manually_reviewed
+                        and status == 'complete' and not has_alternatives):
+                    # Просмотр всех сессий не должен тратить подтверждение:
+                    # врач, пролиставший список, потерял бы «стала полной».
                     session_data['manually_reviewed'] = False
                     mapping_changed = True
 
@@ -934,7 +1050,27 @@ class PipelineManager:
                     for modality in sorted(required)
                     if modality in series
                 ]
+                # Таблица сопоставления строится по этому полю: selected
+                # перечисляет только обязательные модальности, и серия,
+                # присвоенная необязательной (t1c в исследовании РС), была бы
+                # не видна вовсе.
+                all_series = sorted(
+                    (
+                        {
+                            "modality": modality,
+                            "series_description": (info or {}).get(
+                                'series_description', ''),
+                            "original_path": (info or {}).get('original_path', ''),
+                            "slice_count": (info or {}).get('slice_count', 0),
+                            "required": modality in required,
+                        }
+                        for modality, info in series.items()
+                    ),
+                    key=lambda item: (not item["required"], item["modality"]),
+                )
                 results.append({
+                    "review_reason": review_reason,
+                    "all_series": all_series,
                     "patient_id": patient_id,
                     "original_id": patient_data.get('original_id', ''),
                     "session_id": session_id,
@@ -955,6 +1091,101 @@ class PipelineManager:
                 json.dump(mapping_data, f, indent=2, ensure_ascii=False)
 
         return results
+
+    def get_stage_statistics(self, output_path: str) -> Dict[int, Dict[str, Any]]:
+        """Сколько сессий вошло в этап и сколько вышло полными.
+
+        Ничего не считает заново: каждый этап уже прогоняет
+        InputOutputValidator и кладёт итог в свой *_incomplete_data.json —
+        те же файлы, что читает get_pipeline_losses. Здесь они только
+        раскладываются по номерам этапов, как их показывает интерфейс.
+
+        Этап, у которого отчёта нет (07, 08 или ещё не дошла очередь), в
+        ответе отсутствует. Ноль прочитался бы как «всё потеряно».
+        """
+        stats: Dict[int, Dict[str, Any]] = {}
+        base = Path(output_path)
+
+        for stage_label, relative_path in _LOSS_REPORT_FILES:
+            display = _STAGE_REPORT_TO_DISPLAY.get(stage_label)
+            if display is None:
+                continue
+            report_file = base / relative_path
+            if not report_file.exists():
+                continue
+            try:
+                with open(report_file, 'r', encoding='utf-8') as f:
+                    report = json.load(f)
+            except (OSError, json.JSONDecodeError) as exc:
+                # Один нечитаемый отчёт не должен прятать остальные.
+                logger.warning(f"Отчёт этапа не читается ({report_file}): {exc}")
+                continue
+
+            block = report.get('statistics')
+            if not isinstance(block, dict) or 'total_sessions' not in block:
+                logger.warning(f"В отчёте {report_file} нет статистики")
+                continue
+
+            complete = int(block.get('complete_sessions') or 0)
+            total = int(block.get('total_sessions') or 0)
+            stats[display] = {
+                "stage": stage_label,
+                "complete_sessions": complete,
+                "total_sessions": total,
+                "lost_sessions": max(total - complete, 0),
+                "complete_patients": block.get('complete_patients'),
+                "total_patients": block.get('total_patients'),
+                "success_rate_percent": block.get('success_rate_percent'),
+            }
+        return stats
+
+    def count_live_sessions(
+        self, output_path: str, display_stage: int,
+        required_modalities: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Сколько сессий уже прошло этап, по артефактам на диске.
+
+        Нужно, пока этап идёт: отчёт валидатора появляется только в конце.
+        Правило то же, что у валидатора, поэтому к концу этапа число
+        сходится с тем, что он напишет — измерено на прогоне в 500
+        пациентов, 0,02 с на этап.
+
+        Этап, для которого правила нет, возвращает None: показать ноль
+        там, где считать нечем, хуже, чем промолчать.
+        """
+        rule = _STAGE_LIVE_ARTIFACTS.get(display_stage)
+        if rule is None:
+            return None
+        subdir, pattern, fixed_count = rule
+        required = list(required_modalities or ['t1', 't1c', 't2', 't2fl'])
+        expected_per_session = fixed_count if fixed_count else len(required)
+
+        root = Path(output_path) / subdir
+        if not root.is_dir():
+            return {"complete_sessions": 0, "seen_sessions": 0,
+                    "expected_per_session": expected_per_session}
+
+        per_session: Dict[tuple, int] = {}
+        # Этап 01 кладёт DICOM — их сотни тысяч, обходить файлами нельзя.
+        # Там считаются каталоги модальностей, их единицы на сессию.
+        entries = (p for p in root.rglob("*") if p.is_dir()) \
+            if display_stage == 1 else root.rglob(pattern)
+        for item in entries:
+            parts = item.parts
+            sub = next((x for x in parts if x.startswith("sub-")), None)
+            ses = next((x for x in parts if x.startswith("ses-")), None)
+            if not sub or not ses:
+                continue
+            if display_stage == 1 and item.name not in required:
+                continue
+            per_session[(sub, ses)] = per_session.get((sub, ses), 0) + 1
+
+        complete = sum(1 for n in per_session.values() if n >= expected_per_session)
+        return {
+            "complete_sessions": complete,
+            "seen_sessions": len(per_session),
+            "expected_per_session": expected_per_session,
+        }
 
     def get_pipeline_losses(self, output_path: str) -> List[Dict[str, Any]]:
         """

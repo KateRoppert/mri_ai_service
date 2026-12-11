@@ -50,7 +50,8 @@ async def test_mapped_dataset_becomes_the_scope(monkeypatch):
                         lambda scope, floor: recorded.update(scope=scope, floor=floor))
 
     scope, dataset_id, warning = await numbering.scope_for_run(
-        run_id="r1", lesion_type="glioblastoma", kappa_session_id="s1")
+        run_id="r1", lesion_type="glioblastoma", kappa_session_id="s1",
+        intends_upload=True)
 
     assert (scope, dataset_id, warning) == ("ds:337", 337, None)
     assert recorded == {"scope": "ds:337", "floor": 7}
@@ -68,7 +69,8 @@ async def test_unreachable_kappa_with_no_dataset_falls_back_to_pending(monkeypat
     monkeypatch.setattr(numbering, "resolve_or_create", boom)
 
     scope, dataset_id, warning = await numbering.scope_for_run(
-        run_id="r1", lesion_type="glioblastoma", kappa_session_id="s1")
+        run_id="r1", lesion_type="glioblastoma", kappa_session_id="s1",
+        intends_upload=True)
 
     assert scope == "pending:r1"
     assert dataset_id is None
@@ -87,7 +89,8 @@ async def test_no_dataset_and_kappa_reachable_falls_back_to_pending(monkeypatch)
     monkeypatch.setattr(numbering, "resolve_or_create", fake_resolve)
 
     scope, dataset_id, warning = await numbering.scope_for_run(
-        run_id="r1", lesion_type="glioblastoma", kappa_session_id="s1")
+        run_id="r1", lesion_type="glioblastoma", kappa_session_id="s1",
+        intends_upload=True)
 
     assert scope == "pending:r1"
     assert dataset_id is None
@@ -111,10 +114,32 @@ async def test_unknown_floor_does_not_reset_numbering(monkeypatch):
     monkeypatch.setattr(numbering, "set_floor", lambda *a: calls.append(a))
 
     scope, dataset_id, warning = await numbering.scope_for_run(
-        run_id="r1", lesion_type="glioblastoma", kappa_session_id="s1")
+        run_id="r1", lesion_type="glioblastoma", kappa_session_id="s1",
+        intends_upload=True)
 
     assert (scope, dataset_id) == ("ds:337", 337)
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_upload_does_not_call_kappa_even_with_a_live_session(monkeypatch):
+    """Tuberculosis has a logged-in operator and still must not create a dataset."""
+    called = []
+
+    async def _resolve(**kwargs):
+        called.append(1)
+        return 337
+
+    monkeypatch.setattr(numbering, "get_session",
+                        lambda sid: {"kappa_token": "t", "user_id": 26, "user_type_id": 3})
+    monkeypatch.setattr(numbering, "resolve_or_create", _resolve)
+
+    scope, dataset_id, warning = await numbering.scope_for_run(
+        run_id="r1", lesion_type="tuberculosis", kappa_session_id="s1",
+        intends_upload=False)
+
+    assert called == []
+    assert (scope, dataset_id, warning) == ("local:tuberculosis", None, None)
 
 
 def test_scope_from_dataset_id_uses_the_dataset():

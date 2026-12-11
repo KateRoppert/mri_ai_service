@@ -50,8 +50,7 @@ def create_minimal_valid_config() -> dict:
             'stage_06': 'segmentation',
             'stage_07': 'segmentation',
             'stage_08': 'segmentation',
-            'logs': 'logs',
-            'reports': 'reports'
+            'logs': 'logs'
         },
         'stages': {
             'stage_01_reorganize': {

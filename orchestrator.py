@@ -4,6 +4,8 @@
 
 from pathlib import Path
 from typing import Dict, Any, List
+import json
+import os
 import subprocess
 import logging
 import time
@@ -12,6 +14,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 
 # Импорт из utils
+from utils.stage_reports import nothing_left_to_process
 from utils.config_loader import (
     load_config,
     resolve_paths,
@@ -342,7 +345,6 @@ def create_output_directories(config: Dict[str, Any]) -> None:
         root_output / output_struct['stage_08'],
         root_output / output_struct['logs'],
         root_output / output_struct['logs'] / 'stages',
-        root_output / output_struct['reports']
     ]
     
     for directory in directories:
@@ -410,6 +412,15 @@ def run_pipeline(
     logger.info("="*70)
     logger.info("PIPELINE STARTED")
     logger.info("="*70)
+    # Пояс пишем явно, и это не украшение. Журналы до 01.12.2026 писались в
+    # UTC (в образе не было tzdata, и переменная TZ молча не работала), а с
+    # этой даты — в местном времени. Файл, который сам говорит свой пояс,
+    # нельзя прочитать неправильно, сравнивая старый прогон с новым.
+    #
+    # Смещение берём у системы на момент запуска, а не из константы: если
+    # пояс машины изменится, строка не соврёт.
+    _offset = datetime.now().astimezone().strftime('%z')
+    logger.info(f"Время в журнале: местное, UTC{_offset[:3]}:{_offset[3:]}")
     logger.info(f"Config: {config.get('_config_path', 'N/A')}")
     logger.info(f"Root input: {config['general']['root_input_dir']}")
     logger.info(f"Root output: {config['general']['root_output_dir']}")
@@ -465,7 +476,24 @@ def run_pipeline(
             logger.error(f"PIPELINE STOPPED due to critical error in {stage_name}")
             logger.error("="*70)
             break
-        
+
+        # Дальше может быть нечего обрабатывать. Этап при пустом входе
+        # возвращается с кодом 0 — и правильно делает, он не ломался, — но
+        # прогон, не обработавший ни одного пациента, проходил все семь
+        # этапов и выглядел полностью успешным. ПМИ (таблица 7) ждёт, что
+        # обработка завершится на первом этапе.
+        #
+        # Это не ошибка: этап отработал и честно сообщил, что годных данных
+        # нет. Поэтому INFO, а не ERROR, и статус этапа остаётся SUCCESS.
+        stop_reason = nothing_left_to_process(
+            config['general']['root_output_dir'], stage_name)
+        if stop_reason:
+            logger.info("")
+            logger.info("="*70)
+            logger.info(f"PIPELINE STOPPED: {stop_reason}")
+            logger.info("="*70)
+            break
+
         logger.info("")
     
     # Итоги
@@ -523,17 +551,124 @@ def _write_sigma_events(
         sys.path.insert(0, backend)
     try:
         from sigma_period_stats import write_run_events
-        path = write_run_events(
+        from sigma_event_log import existing_db
+        path, unusable = write_run_events(
             config["general"]["root_output_dir"],
             config["general"].get("lesion_type") or "glioblastoma",
             finished_at=finished_at,
             kappa_user_name=config["general"].get("kappa_user_name"),
+            # Те же события — в журнал базы, откуда их читает сводная панель.
+            # Базу называет конфиг; искать её от корня проекта нельзя —
+            # так тесты находили рабочую базу и писали в неё.
+            db_path=existing_db(config["general"].get("database_path")),
         )
     except Exception as exc:
         logger.warning(f"SIGMA events were not written: {exc}")
         return
     if path is not None:
         logger.info(f"SIGMA events: {path}")
+    # Непригодные сессии называем поимённо: документ без организации или без
+    # устойчивого идентификатора провалит таблицу 20 на стороне платформы, и
+    # оператор должен узнать об этом здесь, а не от комиссии.
+    for item in unusable:
+        logger.warning(
+            f"SIGMA event skipped: {item['session']} — {item['reason']}"
+        )
+    _deliver_sigma_events(config, path, logger)
+
+
+def _deliver_sigma_events(config, events_path, logger) -> None:
+    """Положить события прогона в очередь и вывезти её целиком.
+
+    Вывозится вся очередь, не только свои записи: успешный прогон забирает
+    и то, что застряло, пока платформа была недоступна. Любая ошибка
+    остаётся предупреждением. Обработка уже состоялась.
+    """
+    try:
+        from sigma_config import load_sigma_config
+        from sigma_client import SigmaClient
+        from sigma_outbox import enqueue, flush, outbox_path, sources_path
+        sigma_file = config["general"].get("sigma_config")
+        sigma = load_sigma_config(sigma_file) if sigma_file else load_sigma_config()
+    except Exception as exc:
+        logger.warning(f"SIGMA delivery was not attempted: {exc}")
+        return
+    if not sigma.enabled:
+        logger.info("SIGMA delivery disabled")
+        return
+    # Контур в журнале при каждой отправке: эмулятор нельзя выдать за платформу.
+    logger.info(f"SIGMA delivery contour={sigma.contour} endpoint={sigma.endpoint}")
+    output = Path(config["general"]["root_output_dir"])
+    try:
+        events = []
+        if events_path is not None and Path(events_path).is_file():
+            events = json.loads(Path(events_path).read_text(encoding="utf-8"))
+        run_id = output.name
+        documents = [
+            {
+                "kind": "event",
+                "source": "events",
+                "msg": event,
+                "correlation_id": f"{run_id}:{event['Id']}:{event['timestamp']}",
+                "run_id": run_id,
+            }
+            for event in events
+        ]
+        if documents:
+            enqueue(documents, outbox_path())
+        client = SigmaClient(
+            sigma.endpoint,
+            app_id=os.environ.get("SIGMA_APP_ID") or None,
+            app_secret=os.environ.get("SIGMA_SECRET_KEY") or None,
+            user_email=os.environ.get("SIGMA_USER_EMAIL") or None,
+            user_password=os.environ.get("SIGMA_USER_PASSWORD") or None,
+            keycloak_url=sigma.keycloak_url,
+            realm=sigma.realm,
+            client_id=sigma.client_id,
+            redirect_uri=sigma.redirect_uri,
+        )
+        result = flush(
+            outbox_path(), client, _sigma_source_ids(sources_path()),
+            contour=sigma.contour,
+        )
+        _write_sigma_delivery(output, sigma, result=result)
+    except Exception as exc:
+        logger.warning(f"SIGMA delivery failed: {exc}")
+        try:
+            _write_sigma_delivery(output, sigma, error=str(exc))
+        except Exception as trace_exc:
+            logger.warning(f"SIGMA delivery trace was not written: {trace_exc}")
+
+
+def _sigma_source_ids(path) -> dict:
+    file = Path(path)
+    if not file.is_file():
+        return {}
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_sigma_delivery(output, sigma, result=None, error=None) -> None:
+    trace = {
+        "contour": sigma.contour,
+        "endpoint": sigma.endpoint,
+        "sent": getattr(result, "sent", 0),
+        "failed": getattr(result, "failed", 0),
+        "skipped_as_duplicate": getattr(result, "skipped_as_duplicate", 0),
+        "unusable": getattr(result, "unusable", 0),
+        "attempts": list(getattr(result, "attempts", []) or []),
+    }
+    if error:
+        trace["error"] = error
+    path = Path(output) / "logs" / "sigma_delivery.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(trace, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 # ============================================

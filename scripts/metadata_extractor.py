@@ -18,6 +18,43 @@ from datetime import datetime
 from multiprocessing import Pool, cpu_count
 from pipeline_validator import InputOutputValidator
 
+# What to do with a tag when a copy is de-identified. The action is the
+# fourth element of a tag's config entry (configs/dicom_tags.yaml).
+#
+#   keep      — stays in the copy, goes into the key
+#   remove    — deleted from the copy, goes into the key
+#   pseudonym — replaced in the copy with sub-XXX, goes into the key
+#   strip     — deleted from the copy and NOT put into the key
+#
+# `strip` exists because the key already holds the patient's name and
+# hospital ID; widening it with every other identifier found in the source
+# would make the key more sensitive for no gain.
+ACTION_KEEP = "keep"
+ACTION_REMOVE = "remove"
+ACTION_PSEUDONYM = "pseudonym"
+ACTION_STRIP = "strip"
+
+
+def _tag_action(tag_info: List) -> str:
+    """Normalise a tag's configured action.
+
+    Booleans are the historical spelling and keep working: True meant
+    "remove from the copy, keep in the key".
+    """
+    raw = tag_info[3] if len(tag_info) > 3 else False
+    if raw is True:
+        return ACTION_REMOVE
+    if raw is False or raw is None:
+        return ACTION_KEEP
+    action = str(raw).strip().lower()
+    if action in (ACTION_KEEP, ACTION_REMOVE, ACTION_PSEUDONYM, ACTION_STRIP):
+        return action
+    # Опечатка в конфиге не должна молча оставлять идентификатор в снимке.
+    logging.getLogger(__name__).error(
+        "Неизвестное действие %r для тега в configs/dicom_tags.yaml — "
+        "применяется %s", raw, ACTION_REMOVE)
+    return ACTION_REMOVE
+
 
 class MetadataExtractor:
     """Handles DICOM metadata extraction."""
@@ -163,6 +200,11 @@ class MetadataExtractor:
                 metadata[group_name] = {}
                 
                 for tag_name, tag_info in tags.items():
+                    if _tag_action(tag_info) == ACTION_STRIP:
+                        # Снимается из копии и в ключ не кладётся: ключ и так
+                        # хранит ФИО и больничный номер, расширять его
+                        # остальными идентификаторами незачем.
+                        continue
                     group, element, required = tag_info[0], tag_info[1], tag_info[2]
                     tag_address = (int(group, 16), int(element, 16))
                     
@@ -188,7 +230,12 @@ class MetadataExtractor:
                         metadata[group_name][tag_name] = None
                         if required:
                             required_missing.append(tag_name)
-            
+
+                # Раздел, состоящий только из снимаемых тегов, не должен
+                # оставлять в ключе пустой объект.
+                if not metadata[group_name]:
+                    del metadata[group_name]
+
             # Check if critical tags are missing
             if required_missing:
                 self.logger.warning(
@@ -202,28 +249,42 @@ class MetadataExtractor:
             self.logger.error(f"Failed to read DICOM file {dicom_path}: {e}")
             return None
 
-    def anonymize_dicom(self, dcm: pydicom.Dataset) -> List[str]:
+    def anonymize_dicom(self, dcm: pydicom.Dataset,
+                        pseudonym: Optional[str] = None) -> List[str]:
         """
-        Remove all tags listed in tags_config from DICOM dataset (in-place).
-        
+        De-identify a DICOM dataset in place, per the action on each tag.
+
+        The acceptance protocol (table 3) expects personal data to be
+        "replaced by a de-personalised identifier", so PSEUDONYM tags get
+        the pseudonym written into them rather than being deleted: a
+        reviewer opening the file sees `PatientID: sub-001`, which is the
+        protocol's expected result word for word.
+
         Args:
             dcm: pydicom Dataset to anonymize
-            
+            pseudonym: value written into PSEUDONYM tags, e.g. "sub-001".
+                Without it those tags are deleted — an empty tag is a worse
+                outcome than a pseudonym, but far better than a real ID.
+
         Returns:
-            List of tag names that were removed
+            List of tag names that were removed or replaced
         """
-        removed = []
+        changed = []
         for group_name, tags in self.tags_config.items():
             for tag_name, tag_info in tags.items():
-                anonymize = tag_info[3] if len(tag_info) > 3 else False
-                if not anonymize:
+                action = _tag_action(tag_info)
+                if action == ACTION_KEEP:
                     continue
                 group, element = tag_info[0], tag_info[1]
                 tag_address = (int(group, 16), int(element, 16))
-                if tag_address in dcm:
+                if tag_address not in dcm:
+                    continue
+                if action == ACTION_PSEUDONYM and pseudonym:
+                    dcm[tag_address].value = pseudonym
+                else:
                     del dcm[tag_address]
-                    removed.append(tag_name)
-        return removed
+                changed.append(tag_name)
+        return changed
     
     def save_metadata(self, metadata: Dict, output_dir: Path, 
                       patient_id: str, session: str, modality: str) -> bool:

@@ -106,7 +106,7 @@ def _validate_output_structure(output_structure: Dict[str, str]) -> None:
     """Валидация секции output_structure."""
     required_keys = ['stage_01', 'stage_02', 'stage_03', 'stage_04', 
                      'stage_05_data', 'stage_06', 'stage_07', 'stage_08',
-                     'logs', 'reports']
+                     'logs']
     
     for key in required_keys:
         if key not in output_structure:
@@ -213,7 +213,18 @@ def get_stage_input_dir(stage_name: str, config: Dict[str, Any]) -> Path:
     root_input = config['general']['root_input_dir']
     root_output = config['general']['root_output_dir']
     output_struct = config['output_structure']
-    
+
+    # Stage 06 normally reads preprocessing output. A disease that does not
+    # run stage 05 (chest radiographs) has nothing there; its images are the
+    # NIfTI stage 03 just wrote. Imported lazily: the registry imports this
+    # module, so a top-level import would cycle.
+    segmentation_input = output_struct['stage_05_data']
+    lesion_type = (config.get('general') or {}).get('lesion_type')
+    if lesion_type and stage_name == 'stage_06_segmentation':
+        from utils.lesion_type_registry import pipeline_stages
+        if 5 not in pipeline_stages(lesion_type):
+            segmentation_input = output_struct['stage_03']
+
     # Маппинг: какой этап использует чей выход
     input_mapping = {
         'stage_01_reorganize': root_input,
@@ -221,11 +232,11 @@ def get_stage_input_dir(stage_name: str, config: Dict[str, Any]) -> Path:
         'stage_03_convert': root_output / output_struct['stage_01'],
         'stage_04_quality': root_output / output_struct['stage_03'],
         'stage_05_preprocessing': root_output / output_struct['stage_03'],
-        'stage_06_segmentation': root_output / output_struct['stage_05_data'],
+        'stage_06_segmentation': root_output / segmentation_input,
         'stage_07_inverse_transform': root_output / output_struct['stage_06'],
         'stage_08_anatomical_analysis': root_output / output_struct['stage_06'],
     }
-    
+
     return input_mapping[stage_name]
 
 

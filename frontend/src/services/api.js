@@ -118,6 +118,48 @@ export const getLongitudinalDiff = async (patientId, lesionType = 'multiple_scle
 };
 
 /**
+ * Сколько сессий вошло в каждый этап и сколько вышло полными (ПМИ, таблица 5).
+ * Числа берутся из отчётов, которые этапы уже пишут, а не считаются заново.
+ */
+export const getStageStatistics = async (runId) => {
+  const response = await apiClient.get(`/stage-statistics/${runId}`);
+  return response.data;
+};
+
+/**
+ * Проверка деперсонализации сформированного исследования (ПМИ, таблица 3).
+ * Сканирует дерево заново по запросу; список атрибутов у сканера свой,
+ * по DICOM PS3.15, а не из конфига анонимизации.
+ */
+export const getDeidentificationCheck = async (runId, { sample = false } = {}) => {
+  const response = await apiClient.get(`/deidentification/${runId}`, {
+    params: { sample, with_source: true },
+  });
+  return response.data;
+};
+
+/**
+ * Входные файлы, отклонённые как некорректные (этап 01, ПМИ таблица 19).
+ * 404 означает, что отчёта нет: этап ещё не завершён или прогон старше проверки.
+ */
+export const getValidationErrors = async (runId) => {
+  const response = await apiClient.get(`/validation-errors/${runId}`);
+  return response.data;
+};
+
+/**
+ * Количественная оценка динамики объёма поражения между сессиями (ГБМ).
+ * У глиобластомы очаг один, поэтому мерой изменения служит объём по
+ * клиническим классам, а не сопоставление отдельных очагов, как у МС.
+ */
+export const getLongitudinalVolumeDiff = async (patientId, lesionType = 'glioblastoma', runId = null) => {
+  const response = await apiClient.get(`/longitudinal/${patientId}/volume-diff`, {
+    params: { lesion_type: lesionType, ...(runId ? { run_id: runId } : {}) },
+  });
+  return response.data;
+};
+
+/**
  * Получить список доступных NIfTI файлов для визуализации
  */
 export const getNIfTIFiles = async (runId) => {
@@ -281,10 +323,13 @@ export const getEntityRunInfo = async (entityId) => {
 
 /**
  * Список сессий текущего запуска, требующих внимания врача
- * (неполные + полные с непустым excluded_series)
+ * scope='all' — все сессии прогона с присвоенными модальностями по
+ * каждой серии (ПМИ, таблица 4); без scope — только требующие внимания.
  */
-export const getIncompletePatients = async (runId) => {
-  const response = await apiClient.get(`/incomplete-patients/${runId}`);
+export const getIncompletePatients = async (runId, { scope } = {}) => {
+  const response = await apiClient.get(`/incomplete-patients/${runId}`, {
+    params: scope ? { scope } : undefined,
+  });
   return response.data;
 };
 
@@ -435,6 +480,26 @@ export const getKappaDeliverySummary = async () => {
  */
 export const stopPipelineRun = async (runId) => {
   const response = await apiClient.post(`/pipeline-runs/${runId}/stop`);
+  return response.data;
+};
+
+/**
+ * Удалить записи истории запусков.
+ *
+ * Список, а не один идентификатор, даже когда удаляется одна строка: так
+ * «удалить выбранные» и «очистить историю» идут одной веткой, а очистка не
+ * превращается в сотни запросов.
+ *
+ * Удаляется только запись — файлы результатов на диске остаются.
+ *
+ * Возвращает {deleted: [...], refused: [{run_id, reason}]}. Отказ по одной
+ * строке не делает неуспешным весь вызов, поэтому разбирать надо ответ, а не
+ * только код HTTP.
+ */
+export const deleteRuns = async (runIds) => {
+  const response = await apiClient.post('/pipeline-runs/delete', {
+    run_ids: runIds,
+  });
   return response.data;
 };
 
