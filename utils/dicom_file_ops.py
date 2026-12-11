@@ -14,6 +14,9 @@ MODALITY_BIDS_SUFFIX: Dict[str, str] = {
     't1c':  'T1wCE',
     't2':   'T2w',
     't2fl': 'FLAIR',
+    # Chest radiograph. Without this entry stage 01 drops a series it has
+    # already named `cxr`: the copy filter is the keys of this map.
+    'cxr':  'CXR',
 }
 
 
@@ -77,12 +80,17 @@ def copy_and_anonymize_series(
         try:
             if metadata_extractor:
                 dcm = pydicom.dcmread(str(source_file), force=True)
-                removed = metadata_extractor.anonymize_dicom(dcm)
+                # patient_id is the BIDS pseudonym ("sub-001") — it is what
+                # gets written into PatientID/PatientName, so a reviewer
+                # opening the copy sees the de-personalised identifier
+                # instead of an empty field (acceptance protocol, table 3).
+                changed = metadata_extractor.anonymize_dicom(
+                    dcm, pseudonym=patient_id)
                 dcm.save_as(str(target_path))
                 if idx == 1 and logger:
                     logger.info(
-                        f"    Anonymized: removed {len(removed)} tags: "
-                        f"{', '.join(removed)}"
+                        f"    Deidentified: {len(changed)} tags removed or "
+                        f"replaced: {', '.join(changed)}"
                     )
             else:
                 shutil.copy2(source_file, target_path)

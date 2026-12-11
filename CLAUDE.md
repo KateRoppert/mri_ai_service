@@ -76,14 +76,16 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
 - `configs/lesion_types.yaml` — required modalities + reference + reports
 - `configs/services.yaml` — URL сегментационных сервисов (docker DNS)
 - `configs/kappa_datasets.yaml` — Kappa dataset id по lesion_type
+- `configs/roles.yaml` — логин Kappa → роль (`radiologist` / `expert`), ПМИ таблица 18
+- `configs/quality_config.yaml` — пороги оценки качества, откалиброваны по клинической выборке
 - `backend/schema.sql` — SQLite-схема (не Postgres/Mongo)
 - `backend/data/` — volume: `brain_lesion.db` создаётся при первом запуске
 - `docs/SPEC.md` — MAS-рефакторинг; актуальный статус — `ROADMAP.md`
 
 ## Data stores
 
-- SQLite `backend/data/brain_lesion.db`: pipeline_runs, patient_registry, mask_versions, Kappa sessions, validations
-- Kappa: auth `https://kappa.nsu.ru:8061/user-micro-services/v1`, data `.../data-micro-services/v1` (`backend/kappa_auth.py`, `kappa_client.py`, `kappa_uploader.py`)
+- SQLite `backend/data/brain_lesion.db`: pipeline_runs, patient_registry, mask_versions, Kappa sessions, validations, preprocessing_versions
+- Kappa: auth `https://kappa.nsu.ru:8061/user-micro-services/v2`, data `.../data-micro-services/v2` (`backend/kappa_auth.py`, `kappa_client.py`, `kappa_uploader.py`). v1 закрыт 13.11.2026 — любой путь под ним отдаёт 401 с пустым телом от nginx (KI-081, KI-082)
 - Сессии Kappa в БД, `kappa_session_id` на фронте в localStorage
 
 Секреты: `.env` (не коммитить). Логины Kappa не класть в git/логи.
@@ -114,6 +116,53 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
   квоту и заблокировали вход всем. В коде для этого есть
   `kappa_auth.release_kappa_session(token)`; «выйти везде» в API Kappa нет, так
   что разгребать потом нечем.
+- **На баргузине стек поднимать только со своим override.**
+  `docker-compose.barguzin.yml` — это не удобство, а защита: он привязывает
+  порты к `127.0.0.1` (базовый файл слушает `0.0.0.0`, то есть открывает UI с
+  клиническими данными всей сети), монтирует `/mnt/datastorage` во все три
+  сервиса и ставит `restart: unless-stopped`. Обычный `docker compose up`
+  молча снимает всё три. Чтобы не помнить про флаги, на баргузине в `.env`
+  (вне git) прибит `COMPOSE_FILE=docker-compose.yml:docker-compose.barguzin.yml`
+  — но явный `-f` в командной строке **перебивает** эту переменную, а не
+  добавляется к ней: либо передавать оба файла, либо ни одного.
+- **Происхождение данных фиксируется на старте прогона, не на выгрузке.**
+  `pipeline_runs.preprocessing_id` и `kappa_dataset_id` закрепляются при
+  старте (`numbering.pin_preprocessing_id`, `numbering.scope_for_run`), а
+  выгрузка их читает: отложенная доставка может случиться через дни или
+  месяцы, и живой конфиг к тому времени другой (KI-085). Считать что-либо из
+  `configs/preprocessing_config.yaml` в момент выгрузки — значит пометить
+  данные чужими настройками. История версий — таблица
+  `preprocessing_versions` в БД; `configs/preprocessing_versions.json` только
+  читается, писать в него из приложения нельзя (он в гите, `configs/`
+  смонтирован на запись).
+- **Деперсонализация: действие задаётся у тега, а не флагом.** В
+  `configs/dicom_tags.yaml` четвёртый элемент — `keep` / `remove` /
+  `pseudonym` / `strip` (прежние `true`/`false` работают). `pseudonym` пишет
+  в `PatientID`/`PatientName` значение `sub-XXX` вместо удаления — ПМИ ждёт
+  замены на деперсонализированный идентификатор. `strip` снимает тег и **не**
+  кладёт его в ключ `metadata/*.json`: ключ уже хранит ФИО и больничный
+  номер, расширять его незачем. Оставлены сознательно `StudyInstanceUID`,
+  `SeriesInstanceUID`, `StudyDate`, `SeriesDescription` — на них держатся
+  `study_hash` (дедупликация выгрузки и реестра), группировка сессий и
+  определение модальностей; причины записаны в самом конфиге.
+- **Проверка деперсонализации не читает конфиг анонимизации.**
+  `utils/deidentification.py` несёт свой список атрибутов по DICOM PS3.15.
+  Это не дублирование: тег, забытый в конфиге, иначе был бы невидим и для
+  анонимизатора, и для проверки — так и прожила незамеченной дата рождения.
+  Ноль проверенных файлов даёт `checked=false`, а не «проверка пройдена».
+- **Роли проверяются на сервере, а не только в интерфейсе.** Экспертные
+  эндпоинты (правка масок, открытие в Slicer, голосование валидации) зовут
+  `roles.require_expert(session_id)` первой строкой: 401 — сессии нет, 403 —
+  роль не та. Роль берётся по логину Kappa из `configs/roles.yaml`, у самой
+  Kappa понятия наших ролей нет (`userTypeId` — про её модель). Всё
+  непонятное — нет файла, битый YAML, опечатка в роли, незнакомый логин —
+  даёт `radiologist`, то есть наименьшие права. Файл читается на каждый
+  запрос, правка роли работает без перезапуска.
+- **Реестр пациентов — одна строка на (исследование, датасет Kappa).** Не на
+  исследование: один человек в двух датасетах — это две записи со своими
+  `kappa_entity_id` (KI-084). Искать сущность надо с датасетом
+  (`find_by_bids_id(key, {dataset_id})`), а `find_by_study_hash` возвращает
+  список.
 - Не поднимать workers в stage 04/05 без пересчёта RAM: контейнер 20g, иначе OOM хоста. См. комментарии в `pipeline_config.yaml` и KI-042.
 - Stage 02 на анонимизированных BIDS ломает смысл — теги уже сняты.
 - `skip_existing` + requeue шарят один `output_path`.

@@ -27,6 +27,20 @@ NO_SESSION: Dict[str, Any] = {"error": "no_session"}
 # nothing on disk to send.
 NOT_PROCESSED = "not_processed"
 
+# Терминальное состояние для прогона, у которого выгружать НЕЧЕГО: ни одна
+# сессия не дошла до выгрузки, либо каталог пуст.
+#
+# Отличать это от `needs_attention` важно, а не косметично. Плашка в истории
+# и сводка доставки считают `pending` и `needs_attention` — то есть то, с чем
+# оператор может что-то сделать. Прогон без данных в эту плашку попадать не
+# должен: очистить её он не может никаким действием, а число в ней растёт и
+# обесценивает сигнал. Причина при этом сохраняется в `detail.reason`, так
+# что разобраться постфактум можно.
+#
+# `name_clash` и `supersedes_kappa` остаются `needs_attention` сознательно:
+# там данные есть, и решение за человеком.
+NOTHING_TO_DELIVER = "not_applicable"
+
 # Per-session errors that retrying cannot fix.
 _BLOCKING = {
     "name_clash": "name_clash",
@@ -160,7 +174,7 @@ def classify(
     if sessions and len(not_processed) == len(sessions):
         # Every session was lost in processing: nothing was ever uploadable.
         return {
-            "status": "needs_attention",
+            "status": NOTHING_TO_DELIVER,
             "next_attempt": None,
             "detail": _detail(state, now, reason="missing_files", **counters),
         }
@@ -169,7 +183,7 @@ def classify(
         # A completed run that produced nothing to upload. Not transient —
         # retrying an empty directory forever tells the operator nothing.
         return {
-            "status": "needs_attention",
+            "status": NOTHING_TO_DELIVER,
             "next_attempt": None,
             "detail": _detail(state, now, reason="missing_files",
                               total=0, delivered=0),

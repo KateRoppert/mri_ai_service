@@ -68,6 +68,15 @@ class PipelineRun(Base):
     # session, and for runs started before this column existed.
     kappa_dataset_id = Column(Integer, nullable=True)
 
+    # The preprocessing config this run actually used, pinned at start
+    # (backend/numbering.py). Recomputing it at upload time read the LIVE
+    # config file, so a deferred delivery — an outage, offline mode, a
+    # backfill months later — labelled the data with today's settings instead
+    # of the ones it was processed with (KI-085). NULL means the run predates
+    # this column; KappaUploader then falls back to reading the file, the same
+    # way it falls back for kappa_dataset_id.
+    preprocessing_id = Column(String, nullable=True)
+
     # Остановка оператором: на каком этапе прервали и кто нажал кнопку.
     stopped_at_stage = Column(Integer, nullable=True)
     stopped_by = Column(String, nullable=True)
@@ -142,6 +151,7 @@ def create_pipeline_run(
     kappa_upload_status: Optional[str] = None,
     kappa_user_id: Optional[int] = None,
     reprocessed_sessions: Optional[str] = None,
+    preprocessing_id: Optional[str] = None,
 ) -> PipelineRun:
     """Создать новый запуск pipeline.
 
@@ -154,6 +164,10 @@ def create_pipeline_run(
     when the caller supplied a live Kappa session, None (the default) for
     CLI/orchestrator runs that never intended to upload. A None status keeps
     the run out of the deferred-delivery worker's queue permanently.
+
+    preprocessing_id is the config the run is about to use, pinned here
+    because by upload time the live config file may be a different one
+    (KI-085). None for paths that do not pass through the web UI.
     """
     run_id = run_id or str(uuid.uuid4())
 
@@ -169,6 +183,7 @@ def create_pipeline_run(
         kappa_upload_status=kappa_upload_status,
         kappa_user_id=kappa_user_id,
         reprocessed_sessions=reprocessed_sessions,
+        preprocessing_id=preprocessing_id,
     )
     
     db.add(run)
@@ -228,6 +243,68 @@ def update_pipeline_run(
     db.commit()
     db.refresh(run)
     return run
+
+
+#: Прогон в этих состояниях удалять нельзя: процесс ещё пишет в его строку.
+#: Это техническая невозможность, а не суждение о замысле оператора — всё
+#: остальное, включая недоставленное в Kappa, он решает сам (решение
+#: владельца 30.11.2026: статус виден в строке истории).
+_IN_FLIGHT_STATUSES = ("pending", "running")
+
+
+def delete_pipeline_runs(db: Session, run_ids: List[str]) -> dict:
+    """Удалить записи истории. Возвращает, что удалено и что отклонено.
+
+    Файлы результатов на диске НЕ трогаются (решение владельца 30.11.2026):
+    чистка диска остаётся ручной, здесь уходит только запись.
+
+    Что происходит с чужими ссылками на прогон. В схеме нет ни одной
+    декларации FOREIGN KEY, только индексы, поэтому SQLite не каскадирует и
+    не запретит — висящие ссылки надо убирать руками, иначе они останутся
+    молча:
+
+    * `stage_executions` принадлежат прогону и уходят вместе с ним;
+    * `patient_registry.pipeline_run_id` ОБНУЛЯЕТСЯ, а строка остаётся. В ней
+      лежит `kappa_entity_id` — единственное, что не даёт залить то же
+      исследование в Kappa повторно (KI-084). Удалить её значило бы получить
+      дубль пациента при следующей выгрузке;
+    * `parent_run_id` у детей обнуляется: цепочка возобновлений не должна
+      указывать в пустоту.
+
+    Всё одной транзакцией: `registry_models` работает на том же `engine`.
+    """
+    # Внутри функции, а не на уровне модуля: registry_models импортирует
+    # Base и engine отсюда, то есть импорт наверху замкнул бы цикл.
+    from registry_models import PatientRegistry
+
+    deleted: List[str] = []
+    refused: List[dict] = []
+
+    for run_id in run_ids:
+        run = get_pipeline_run(db, run_id)
+        if run is None:
+            refused.append({"run_id": run_id, "reason": "not_found"})
+            continue
+        if run.status in _IN_FLIGHT_STATUSES:
+            refused.append({"run_id": run_id, "reason": run.status})
+            continue
+
+        db.query(StageExecution).filter(
+            StageExecution.run_id == run_id).delete(synchronize_session=False)
+        db.query(PatientRegistry).filter(
+            PatientRegistry.pipeline_run_id == run_id
+        ).update({"pipeline_run_id": None}, synchronize_session=False)
+        db.query(PipelineRun).filter(
+            PipelineRun.parent_run_id == run_id
+        ).update({"parent_run_id": None}, synchronize_session=False)
+        db.delete(run)
+        deleted.append(run_id)
+
+    db.commit()
+    if deleted:
+        logger.info("Удалено записей истории: %s (%s)", len(deleted),
+                    ", ".join(r[:8] for r in deleted))
+    return {"deleted": deleted, "refused": refused}
 
 
 def update_pipeline_run_if_active(
@@ -353,6 +430,7 @@ def init_db():
     _migrate_add_kappa_delivery()
     _migrate_add_reprocessed_sessions()
     _migrate_add_queued_requeue()
+    _migrate_add_preprocessing_id()
 
 
 def _migrate_add_lesion_type():
@@ -421,6 +499,20 @@ def _migrate_add_queued_requeue():
         if 'queued_requeue_at' not in cols:
             conn.execute(sqlalchemy.text(
                 "ALTER TABLE pipeline_runs ADD COLUMN queued_requeue_at DATETIME"
+            ))
+            conn.commit()
+
+
+def _migrate_add_preprocessing_id():
+    """Add pipeline_runs.preprocessing_id if it is not there yet."""
+    import sqlalchemy
+    with engine.connect() as conn:
+        cols = [row[1] for row in conn.execute(
+            sqlalchemy.text("PRAGMA table_info(pipeline_runs)")
+        )]
+        if 'preprocessing_id' not in cols:
+            conn.execute(sqlalchemy.text(
+                "ALTER TABLE pipeline_runs ADD COLUMN preprocessing_id VARCHAR"
             ))
             conn.commit()
 

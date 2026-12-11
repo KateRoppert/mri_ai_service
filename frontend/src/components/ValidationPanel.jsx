@@ -1,6 +1,7 @@
 /**
  * Панель валидации — список сессий, доступных для проверки врачом-экспертом
  */
+import { formatDateTime } from '../utils/datetime';
 import { useState, useEffect, useRef } from 'react';
 import { Card, Table, Tag, Button, Alert, Spin, Space, Typography, Select } from 'antd';
 import { CheckCircleOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons';
@@ -257,7 +258,10 @@ const ValidationPanel = () => {
       title: 'Дата загрузки',
       dataIndex: 'createdOn',
       key: 'created',
-      render: (date) => (date ? new Date(date).toLocaleString('ru-RU') : '—'),
+      // createdOn приходит от Kappa, а не от нашего бэкенда, и пояс
+      // источника не проверен. Помощник уважает явное смещение, если Kappa
+      // его присылает; при отметке без смещения трактует её как UTC.
+      render: (date) => formatDateTime(date),
     },
     {
       title: 'Действия',

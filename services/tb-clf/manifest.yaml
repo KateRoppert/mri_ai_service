@@ -1,0 +1,31 @@
+# Service manifest for tb-clf (chest radiograph classification).
+# Served at GET /manifest. Stage 06 reads output.kind and does not expect a mask.
+
+service:
+  id: tb-clf
+  type: classification
+  version: "0.1.0"
+  description: "Tuberculosis classification on a chest radiograph (RAD-DINO + logistic head)"
+
+capabilities:
+  lesion_types: [tuberculosis]
+  modalities_required: [CXR]
+  output:
+    kind: binary_classification
+    classes:
+      0: normal
+      1: tuberculosis
+    # Decision boundary for class 1. The service reads this value; it is not
+    # hardcoded in the inference path. 0.5 is the threshold the head was checked with.
+    threshold: 0.5
+
+resources:
+  needs_gpu: false
+
+model:
+  encoder: microsoft/rad-dino
+  head: head_shenzhen_montgomery.pkl
+
+provenance:
+  training_dataset: "Shenzhen + Montgomery (NLM public sets)"
+  trainer_notes: "Frozen RAD-DINO embedding, logistic regression on the public sets"

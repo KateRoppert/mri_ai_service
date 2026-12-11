@@ -260,6 +260,9 @@ def process_one_mask(
 
 
 def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from utils.lesion_type_registry import known_lesion_types
+
     parser = argparse.ArgumentParser(
         description='Lobar localization of brain lesions'
     )
@@ -289,7 +292,7 @@ def main():
         "--lesion-type",
         type=str,
         default="glioblastoma",
-        choices=["glioblastoma", "multiple_sclerosis"],
+        choices=known_lesion_types(),
         help="Lesion type to process (determines output subfolder and inference service)"
     )
 

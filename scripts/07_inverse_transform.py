@@ -30,6 +30,7 @@ from preprocessing_steps.registration import inverse_transform_subject_masks
 # repository root; the other stages insert this themselves.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import known_lesion_types
 from utils.nifti_integrity import is_complete_nifti
 from utils.resource_planner import available_cpu_count
 from utils.task_timeline import (stage_finished, stage_started, task_done,
@@ -296,7 +297,7 @@ def main():
         "--lesion-type",
         type=str,
         default="glioblastoma",
-        choices=["glioblastoma", "multiple_sclerosis"],
+        choices=known_lesion_types(),
         help="Lesion type to process (determines output subfolder and inference service)"
     )
 

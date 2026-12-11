@@ -85,12 +85,12 @@ def _upload_intent(kappa_session_id: Optional[str]):
     """Delivery intent recorded at birth, same as the start endpoint: a run
     carrying a Kappa session owes an upload from the moment it exists."""
     if not kappa_session_id:
-        return None, None
+        return None, None, None
     from kappa_auth import get_session
     session = get_session(kappa_session_id)
     if not session:
-        return None, None
-    return "pending", session.get("user_id")
+        return None, None, None
+    return "pending", session.get("user_id"), session.get("user_name")
 
 
 async def start_requeue(
@@ -108,7 +108,19 @@ async def start_requeue(
     """
     lesion_type = original_run.lesion_type or "glioblastoma"
     reprocessed = _purge_and_record(original_run.output_path)
-    upload_status, upload_user_id = _upload_intent(kappa_session_id)
+    upload_status, upload_user_id, upload_user_name = _upload_intent(kappa_session_id)
+    # Same rule as the start endpoint: a disease with nothing to upload must
+    # not re-enter the delivery queue when the operator resumes it.
+    from utils.lesion_type_registry import uploads_to_kappa
+    if not uploads_to_kappa(lesion_type):
+        upload_status = "not_applicable"
+
+    # NOT inherited from the original run, unlike kappa_dataset_id: a requeue
+    # reprocesses with the config in force now, so it earns its own id.
+    # Resuming a stopped run is the exception — it continues with the snapshot
+    # taken at stop time (app.py), and that file is the honest source. Passing
+    # None falls back to the live config, which is what a plain requeue wants.
+    preprocessing_id = numbering.pin_preprocessing_id(preprocessing_snapshot)
 
     run = create_pipeline_run(
         db,
@@ -120,6 +132,7 @@ async def start_requeue(
         kappa_upload_status=upload_status,
         kappa_user_id=upload_user_id,
         reprocessed_sessions=reprocessed,
+        preprocessing_id=preprocessing_id,
     )
 
     # Imported here, not at module scope: app imports pipeline_monitor, which
@@ -147,6 +160,7 @@ async def start_requeue(
                 snapshot_runtime_config=snapshot_runtime_config,
                 preprocessing_snapshot=preprocessing_snapshot,
                 numbering_scope=scope,
+                kappa_user_name=upload_user_name,
             )
         finally:
             launch_db.close()
