@@ -551,11 +551,16 @@ def _write_sigma_events(
         sys.path.insert(0, backend)
     try:
         from sigma_period_stats import write_run_events
+        from sigma_event_log import existing_db
         path, unusable = write_run_events(
             config["general"]["root_output_dir"],
             config["general"].get("lesion_type") or "glioblastoma",
             finished_at=finished_at,
             kappa_user_name=config["general"].get("kappa_user_name"),
+            # Те же события — в журнал базы, откуда их читает сводная панель.
+            # Базу называет конфиг; искать её от корня проекта нельзя —
+            # так тесты находили рабочую базу и писали в неё.
+            db_path=existing_db(config["general"].get("database_path")),
         )
     except Exception as exc:
         logger.warning(f"SIGMA events were not written: {exc}")

@@ -208,3 +208,24 @@ services:
     volumes:
       - ./backend/data/sigma_emulator:/data
     profiles: ["full"]
+  # Сводная панель для СИГМЫ. Единственный сервис, который смотрит наружу
+  # контура НГУ, поэтому вынесен отдельно от web: в нём физически нет кода,
+  # отдающего изображения и персональные данные, а не выключенные маршруты.
+  # БД монтируется только на чтение; порт наружу не публикуется — обратный
+  # прокси ходит по имени sigma-dashboard внутри сети.
+  sigma-dashboard:
+    build:
+      # Контекст — корень репозитория: образу нужен backend/sigma_aggregate.py,
+      # общий с бэкендом модуль подсчёта. Дублировать правила подсчёта на две
+      # стороны нельзя — панель и документ в СИГМУ разойдутся в числах.
+      context: .
+      dockerfile: services/sigma-dashboard/Dockerfile
+    image: brain-lesion-sigma-dashboard:latest
+    environment:
+      - TZ=Asia/Novosibirsk
+      - SIGMA_DASHBOARD_DB=/data/brain_lesion.db
+      - SIGMA_DASHBOARD_DAYS=30
+    volumes:
+      - ./backend/data:/data:ro
+    restart: unless-stopped
+    profiles: ["full"]

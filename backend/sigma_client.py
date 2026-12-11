@@ -59,7 +59,14 @@ class SigmaClient:
         self._app_deadline = 0.0
 
     def user_token(self) -> str:
-        """Authorization Code + PKCE без браузера. state сверяется обязательно."""
+        """Authorization Code + PKCE без браузера. state сверяется обязательно.
+
+        Токен кешируется: за один запуск вход нужен один раз. Повторный
+        вход не просто расточителен — после первого у Keycloak остаётся
+        сессия, и второй запрос к /auth отдаёт код сразу, без формы входа.
+        """
+        if self._user_access:
+            return self._user_access
         if not self.user_email or not self.user_password:
             raise SigmaError("Для пользовательского токена нужны email и пароль")
         verifier = secrets.token_urlsafe(48)
@@ -69,6 +76,9 @@ class SigmaClient:
             .decode()
         )
         state = secrets.token_urlsafe(24)
+        # Редиректам не следуем: он ведёт на redirect_uri — адрес браузера
+        # пользователя, которого здесь нет. Пойти по нему значит упереться
+        # в localhost:3000 и потерять уже выданный код.
         page = self.session.get(
             f"{self._realm_url()}/protocol/openid-connect/auth",
             params={
@@ -80,25 +90,32 @@ class SigmaClient:
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
             },
-            timeout=self.timeout,
-        )
-        page.raise_for_status()
-        action = self._login_action(page.text)
-        sent = self.session.post(
-            action,
-            data={
-                "username": self.user_email,
-                "password": self.user_password,
-                "credentialId": "",
-            },
             allow_redirects=False,
             timeout=self.timeout,
         )
-        if sent.status_code != 302:
-            raise SigmaError(
-                f"Keycloak отклонил вход: HTTP {sent.status_code} {sent.text[:300]}"
+        if page.status_code in (302, 303):
+            # Сессия в Keycloak уже есть: код выдан сразу, форма не нужна.
+            location = page.headers.get("Location", "")
+        else:
+            page.raise_for_status()
+            action = self._login_action(page.text)
+            sent = self.session.post(
+                action,
+                data={
+                    "username": self.user_email,
+                    "password": self.user_password,
+                    "credentialId": "",
+                },
+                allow_redirects=False,
+                timeout=self.timeout,
             )
-        query = parse_qs(urlparse(sent.headers.get("Location", "")).query)
+            if sent.status_code != 302:
+                raise SigmaError(
+                    f"Keycloak отклонил вход: HTTP {sent.status_code} {sent.text[:300]}"
+                )
+            location = sent.headers.get("Location", "")
+
+        query = parse_qs(urlparse(location).query)
         if query.get("state", [None])[0] != state:
             raise SigmaError("state не совпал в ответе Keycloak")
         code = query.get("code", [None])[0]
@@ -175,9 +192,14 @@ class SigmaClient:
 
     def list_events(self, source_id, *, processed=False, limit=100) -> list:
         """Листинг. processed передаётся явно: false прячет обогащённые записи."""
+        # Реквизитов приложения у нас может не быть, а читать нужно: на этом
+        # листинге держится проверка дубликатов и подтверждение доставки.
+        # Боевой контур отдаёт список и под пользовательским токеном.
         headers = {}
         if self.app_id and self.app_secret:
             headers["Authorization"] = f"Bearer {self.app_token()}"
+        elif self.user_email and self.user_password:
+            headers["Authorization"] = f"Bearer {self.user_token()}"
         response = self.session.get(
             f"{self.endpoint}/events/sources/{source_id}/events/",
             params={"processed": "true" if processed else "false", "limit": limit},

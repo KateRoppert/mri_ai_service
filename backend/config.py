@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     sigma_secret_key: Optional[str] = None
     sigma_user_email: Optional[str] = None
     sigma_user_password: Optional[str] = None
+    # UUID учётной записи в СИГМЕ. Объявлен явно: лишние ключи в .env
+    # запрещены, и необъявленный ключ роняет бэкенд при старте.
+    sigma_user_id: Optional[str] = None
     
     # UI stage_number -> script number. Script 02 (metadata) is not a UI
     # row, so the seven StageExecution rows stay 1..7: 01→1, 03→2, 06→5.

@@ -39,17 +39,37 @@ STATS_SCHEMA = {
             },
             "required": ["start", "end"],
         },
+        # Базовая схема шлюза требует description и timestamp у любого
+        # сообщения, не только у события. Объявляем их и у себя.
+        "description": {"type": "string", "minLength": 1},
+        "timestamp": {"type": "string", "minLength": 1},
         "modality": {"type": "string"},
         "studies_total": {"type": "integer"},
         "detected_total": {"type": "integer"},
+        # Набор классов зависит от модальности: в документе про рентген нет
+        # глиобластомы, в документе про МРТ нет туберкулёза. Поэтому
+        # обязательна только норма — она бывает в любой модальности.
         "by_class": {
             "type": "object",
             "properties": {
                 "normal": {"type": "integer"},
                 "glioblastoma": {"type": "integer"},
                 "multiple_sclerosis": {"type": "integer"},
+                "tuberculosis": {"type": "integer"},
             },
-            "required": ["normal", "glioblastoma", "multiple_sclerosis"],
+            "required": ["normal"],
+        },
+        # Разбивка по медорганизациям. Новых сведений не раскрывает:
+        # организация и так едет в поле source каждого события.
+        "by_organization": {"type": "object"},
+        "processing": {
+            "type": "object",
+            "properties": {
+                "median_seconds": {"type": "integer"},
+                "max_seconds": {"type": "integer"},
+                "limit_seconds": {"type": "integer"},
+            },
+            "required": ["median_seconds", "max_seconds"],
         },
         "payload": {
             "type": "object",
@@ -57,7 +77,8 @@ STATS_SCHEMA = {
             "required": ["correlation_id"],
         },
     },
-    "required": ["period", "modality", "studies_total", "detected_total", "by_class"],
+    "required": ["period", "modality", "studies_total", "detected_total",
+                 "by_class", "description", "timestamp"],
 }
 
 SCHEMAS = {"events": EVENT_SCHEMA, "stats": STATS_SCHEMA}

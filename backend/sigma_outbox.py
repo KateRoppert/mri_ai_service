@@ -20,9 +20,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from sigma_aggregate import CLASSES_BY_MODALITY
+
 logger = logging.getLogger(__name__)
 
-ALLOWED_DESCRIPTIONS = ("normal", "glioblastoma", "multiple sclerosis")
+#: Описания событий. Туберкулёз диагностируется по рентгенограмме и
+#: приходит наравне с остальными — список не про модальность.
+ALLOWED_DESCRIPTIONS = ("normal", "glioblastoma", "multiple sclerosis",
+                        "tuberculosis")
 
 # Один замок на процесс. Очередь на машине одна, разные пути в тестах
 # всё равно не вывозятся одновременно из двух потоков одного файла.
@@ -90,14 +95,27 @@ def _validate_summary(msg: dict) -> Optional[str]:
     period = msg.get("period")
     if not isinstance(period, dict) or not period.get("start") or not period.get("end"):
         return "свод без границ периода"
-    if msg.get("modality") != "Mri":
-        return "modality свода должна быть Mri"
+
+    # Модальность больше не одна: рентген идёт своим документом, и требовать
+    # от него классы МРТ значило бы браковать каждый свод по туберкулёзу.
+    modality = msg.get("modality")
+    if modality not in CLASSES_BY_MODALITY:
+        known = ", ".join(sorted(CLASSES_BY_MODALITY))
+        return f"modality свода {modality!r} неизвестна (ожидается {known})"
+
     by_class = msg.get("by_class")
-    needed = ("normal", "glioblastoma", "multiple_sclerosis")
+    needed = CLASSES_BY_MODALITY[modality]
     if not isinstance(by_class, dict) or any(key not in by_class for key in needed):
-        return "свод без by_class по трём классам"
+        return f"свод без by_class по классам модальности {modality} ({', '.join(needed)})"
     if not isinstance(msg.get("studies_total"), int) or not isinstance(msg.get("detected_total"), int):
         return "свод без studies_total и detected_total"
+    # Шлюз проверяет базовую схему сверх нашей и требует эти поля у любого
+    # сообщения. Без них боевой контур отвечает 422, а эмулятор принимает:
+    # ловим у себя, чтобы не узнавать об этом от платформы.
+    for field in ("description", "timestamp"):
+        value = msg.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return f"свод без {field}: базовая схема шлюза требует это поле"
     return None
 
 
@@ -143,10 +161,14 @@ def flush(path, client, source_ids, *, contour: str) -> FlushResult:
 
 def _deliver_one(item, client, source_ids, contour, result):
     """Вернуть запись, если она остаётся в очереди, иначе None."""
-    if item.get("unusable"):
-        result.unusable += 1
-        return item
+    # Метка непригодности — кеш вердикта, а не приговор. Проверяем заново:
+    # непригодным документ делала и наша собственная ошибка в контракте
+    # (туберкулёз вне белого списка, свод без полей базовой схемы), и после
+    # починки такие записи иначе остались бы в очереди навсегда.
     reason = validate(item.get("msg") or {})
+    if not reason and item.get("unusable"):
+        logger.info("SIGMA document is usable again: %s", item.get("correlation_id"))
+        item.pop("unusable", None)
     if reason:
         item["unusable"] = reason
         result.unusable += 1

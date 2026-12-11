@@ -3753,7 +3753,10 @@ def sigma_period_stats(start: Optional[str] = None, end: Optional[str] = None):
 
     db = SessionLocal()
     try:
-        return build_period_stats(db, start_dt, end_dt)
+        # Документ на каждую модальность: МРТ и рентген в одном своде не
+        # уживаются. Завёрнуто в объект, а не отдано голым списком, чтобы
+        # ответ можно было расширить, не ломая клиентов.
+        return {"documents": build_period_stats(db, start_dt, end_dt)}
     finally:
         db.close()
 

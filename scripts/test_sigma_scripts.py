@@ -73,6 +73,34 @@ def _run_register(tmp_path, monkeypatch):
     assert sigma_register_sources.main([]) == 0
 
 
+def _seed_events(tmp_path, *, occurred="2026-12-01T10:00:00", modality="Mri",
+                 description="glioblastoma", run_folder="run-a"):
+    """Положить событие в журнал тестовой базы.
+
+    Свод считается по журналу `sigma_events`, а не по отчётам сегментации:
+    только так панель и документ на платформе дают одни и те же числа.
+    """
+    import sqlite3
+
+    connection = sqlite3.connect(tmp_path / "stats.db")
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS sigma_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+            event_id TEXT NOT NULL, modality TEXT NOT NULL,
+            occurred_at TEXT NOT NULL, occurred_utc TEXT NOT NULL,
+            source TEXT, description TEXT NOT NULL, recorded_at TEXT NOT NULL)
+    """)
+    connection.execute(
+        "INSERT INTO sigma_events (run_id, event_id, modality, occurred_at,"
+        " occurred_utc, source, description, recorded_at) VALUES"
+        " (?, 'hash', ?, ?, ?, 'Federal Center of Neurosurgery', ?, ?)",
+        (run_folder, modality, occurred + "+00:00", occurred, description,
+         "2026-12-08T00:00:00"),
+    )
+    connection.commit()
+    connection.close()
+
+
 def _run_send_stats(tmp_path, monkeypatch, start="2026-12-01", end="2026-12-02",
                     registered=True):
     _isolate(tmp_path, monkeypatch)
@@ -105,15 +133,34 @@ def test_register_keeps_min_length_on_the_organization(tmp_path, monkeypatch):
     assert seen["mri-diagnosis-events"]["properties"]["source"]["minLength"] == 1
 
 
-def test_send_stats_queues_one_document_with_period_correlation(tmp_path, monkeypatch):
+def test_send_stats_queues_a_document_per_modality(tmp_path, monkeypatch):
+    """Модальность входит в correlation_id: без неё документы неразличимы."""
+    _isolate(tmp_path, monkeypatch)
+    _seed_events(tmp_path)
+    _seed_events(tmp_path, modality="Cr", description="tuberculosis",
+                 run_folder="run-b")
     _run_send_stats(tmp_path, monkeypatch, start="2026-12-01", end="2026-12-02")
-    item = json.loads(_outbox(tmp_path).read_text())[0]
-    assert item["correlation_id"] == "2026-12-01T00:00:00Z:2026-12-02T00:00:00Z"
-    assert item["source"] == "stats"
+
+    items = json.loads(_outbox(tmp_path).read_text())
+    correlations = sorted(item["correlation_id"] for item in items)
+    assert correlations == [
+        "2026-12-01T00:00:00Z:2026-12-02T00:00:00Z:Cr",
+        "2026-12-01T00:00:00Z:2026-12-02T00:00:00Z:Mri",
+    ]
+    assert {item["source"] for item in items} == {"stats"}
+
+
+def test_a_period_without_events_queues_nothing(tmp_path, monkeypatch):
+    """Пустой документ утверждал бы, что исследований не было."""
+    assert _run_send_stats(tmp_path, monkeypatch,
+                           start="2026-12-01", end="2026-12-02") == 0
+    assert not _outbox(tmp_path).exists()
 
 
 def test_stats_delivery_trace_is_outside_any_run(tmp_path, monkeypatch):
     """Свод покрывает много прогонов, поэтому его след общий."""
+    _isolate(tmp_path, monkeypatch)
+    _seed_events(tmp_path)
     _run_send_stats(tmp_path, monkeypatch, start="2026-12-01", end="2026-12-02")
     trace = json.loads((tmp_path / "sigma_delivery_stats.json").read_text())
     assert trace["attempts"][0]["correlation_id"].startswith("2026-12-01")
@@ -122,6 +169,9 @@ def test_stats_delivery_trace_is_outside_any_run(tmp_path, monkeypatch):
 
 def test_two_periods_leave_two_entries(tmp_path, monkeypatch):
     """Шаг 4 таблицы 22: тренд виден по двум записям."""
+    _isolate(tmp_path, monkeypatch)
+    _seed_events(tmp_path)
+    _seed_events(tmp_path, occurred="2026-12-02T10:00:00", run_folder="run-b")
     _run_send_stats(tmp_path, monkeypatch, start="2026-12-01", end="2026-12-02")
     _run_send_stats(tmp_path, monkeypatch, start="2026-12-02", end="2026-12-03")
     trace = json.loads((tmp_path / "sigma_delivery_stats.json").read_text())

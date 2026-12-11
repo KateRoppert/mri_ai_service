@@ -37,17 +37,30 @@ def main(argv=None) -> int:
     start, end = parse_period(args.start, args.end)
     db = _open_db()
     try:
-        document = build_period_stats(db, start, end)
+        documents = build_period_stats(db, start, end)
     finally:
         db.close()
 
-    correlation = f"{document['period']['start']}:{document['period']['end']}"
-    enqueue([{
-        "kind": "stats",
-        "source": "stats",
-        "msg": document,
-        "correlation_id": correlation,
-    }], outbox_path())
+    if not documents:
+        print("За период событий нет, отправлять нечего")
+        return 0
+
+    # Документ на каждую модальность: `modality` в своде — одно скалярное
+    # поле, и МРТ с рентгеном в одном документе не уживаются. Модальность
+    # входит в correlation_id, иначе два документа за один период
+    # неразличимы.
+    items = []
+    for document in documents:
+        period = document["period"]
+        items.append({
+            "kind": "stats",
+            "source": "stats",
+            "msg": document,
+            "correlation_id":
+                f"{period['start']}:{period['end']}:{document['modality']}",
+        })
+    correlation = ", ".join(item["correlation_id"] for item in items)
+    enqueue(items, outbox_path())
 
     result = flush(
         outbox_path(), client_from_config(config), source_ids, contour=config.contour,

@@ -9,16 +9,30 @@ import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from collections import Counter
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
+import sqlalchemy
+import sqlalchemy.exc
+
 from database import PipelineRun
+from sigma_aggregate import by_modality, modality_of
 from sigma_identity import IdentityError, event_id
+from sigma_event_log import record_events
 
 logger = logging.getLogger(__name__)
 
-CLASS_KEYS = ("normal", "glioblastoma", "multiple_sclerosis")
+CLASS_KEYS = ("normal", "glioblastoma", "multiple_sclerosis", "tuberculosis")
+
+#: Значение `description` у документа свода. Событие несёт в этом
+#: поле класс, свод — свой род: это не класс поражения, и путать
+#: их на платформе нельзя.
+SUMMARY_DESCRIPTION = "period-stats"
+
+#: Норматив ПМИ на обработку одного исследования, секунды.
+PROCESSING_LIMIT_SECONDS = 300
 
 # Новосибирск, без летнего времени. Платформа показывает timestamp как
 # написано: суффикс Z — это UTC, и 15:34 местного уезжает как 08:34.
@@ -35,11 +49,28 @@ _DESCRIPTION = {
     "normal": "normal",
     "glioblastoma": "glioblastoma",
     "multiple_sclerosis": "multiple sclerosis",
+    "tuberculosis": "tuberculosis",
 }
+
+#: Модальность события зависит от типа поражения, а не прошита одним
+#: значением. Туберкулёз диагностируется по рентгенограмме грудной клетки,
+#: и отправить её под видом МРТ значит исказить отчётность: по модальности
+#: считают загрузку оборудования. Написание — по образцу "Mri" из примера
+#: СИГМЫ, а не DICOM-овское "CR"; значение ждёт подтверждения оператора.
+MODALITY_BY_LESION_TYPE = {
+    "glioblastoma": "Mri",
+    "multiple_sclerosis": "Mri",
+    "tuberculosis": "Cr",
+}
+
+DEFAULT_MODALITY = "Mri"
 
 _REPORT_GLOB = {
     "glioblastoma": "*_volume_report.json",
     "multiple_sclerosis": "*_lesion_stats_report.json",
+    # Туберкулёз — классификация, а не сегментация: вердикт лежит рядом с
+    # тем местом, где у других типов лежала бы маска.
+    "tuberculosis": "*_classification.json",
 }
 
 
@@ -85,6 +116,7 @@ def write_run_events(
     *,
     finished_at: datetime,
     kappa_user_name: Optional[str] = None,
+    db_path=None,
 ) -> Tuple[Optional[Path], List[dict]]:
     """Положить события исследований этого запуска в его logs/.
 
@@ -96,6 +128,10 @@ def write_run_events(
     `Id` — солёный хеш больничного номера, а не `sub-XXX`: см.
     `sigma_identity`. Организация берётся по логину того, кто стартовал
     прогон; неизвестный логин не получает чужой центр.
+
+    `db_path` — база сервиса, куда те же события уходят в журнал
+    `sigma_events`. None означает «журнала нет», а не ошибку: пайплайн
+    умеет работать и без веба.
 
     Ошибка записи не поднимается: прогон уже состоялся.
     """
@@ -134,7 +170,8 @@ def write_run_events(
             continue
         events.append({
             "Id": identifier,
-            "modality": "Mri",
+            "modality": MODALITY_BY_LESION_TYPE.get(
+                lesion_type, DEFAULT_MODALITY),
             "timestamp": stamp,
             "source": source,
             "description": _DESCRIPTION[classes[session_key]],
@@ -154,51 +191,116 @@ def write_run_events(
         logger.warning("События СИГМА не записаны в %s: %s", path, exc)
         return None, unusable
     logger.info("События СИГМА записаны: %s (%s)", path, len(events))
+
+    # Те же события — в журнал базы. Файл и таблица пишутся из одного списка
+    # и одним вызовом: разойтись им негде. Таблица нужна сводной панели,
+    # которой нельзя давать доступ к каталогам с исследованиями.
+    if db_path is not None:
+        record_events(db_path, run.run_id, events)
     return path, unusable
 
 
-def build_period_stats(db, start: datetime, end: datetime) -> dict:
-    """Документ свода. start и end — моменты; наивные считаются UTC.
+def build_period_stats(db, start: datetime, end: datetime) -> List[dict]:
+    """Документы свода за период — по одному на модальность.
 
-    Период полуоткрытый: начало входит, конец нет. Одна и та же сессия
-    внутри периода считается один раз, побеждает более поздний запуск.
+    Считается по журналу `sigma_events`, то есть по тому, что реально уехало
+    в СИГМУ, а не по отчётам заново. Так сводная панель и документ на
+    платформе показывают одни и те же числа по построению. Разбивка по
+    организациям иначе и невозможна: отчёты сегментации организацию не знают,
+    она есть только в поле `source` события.
+
+    Период полуоткрытый: начало входит, конец нет. Модальность без единого
+    события документа не порождает — см. `sigma_aggregate.by_modality`.
     """
     start_utc = _as_utc(start)
     end_utc = _as_utc(end)
 
-    runs = (
-        db.query(PipelineRun)
-        .filter(PipelineRun.status == "completed")
-        .filter(PipelineRun.completed_at.isnot(None))
-        .all()
+    rows = _events_between(db, start_utc, end_utc)
+    spans = _processing_by_modality(db, rows, start_utc, end_utc)
+
+    documents = []
+    for modality, numbers in sorted(by_modality(rows).items()):
+        document = {
+            # Шлюз СИГМЫ проверяет базовую схему СВЕРХ нашей data_schema и
+            # требует description, timestamp и payload у любого сообщения.
+            # У события они есть по смыслу, у свода их не было, и боевой
+            # контур отвечал 422 «'description' is a required property» —
+            # притом что эмулятор документ принимал. Пункт 2.5 инструкции
+            # читался двояко; теперь ясно, что обёртка жёсткая.
+            "description": SUMMARY_DESCRIPTION,
+            "timestamp": _iso_novosibirsk(datetime.now(timezone.utc)),
+            "period": {"start": _iso_z(start_utc), "end": _iso_z(end_utc)},
+            "modality": modality,
+            "studies_total": numbers["studies_total"],
+            "detected_total": numbers["detected_total"],
+            "by_class": numbers["by_class"],
+            "by_organization": numbers["by_organization"],
+        }
+        if modality in spans:
+            document["processing"] = spans[modality]
+        documents.append(document)
+    return documents
+
+
+def _events_between(db, start_utc: datetime, end_utc: datetime) -> List[dict]:
+    """События периода из журнала. Нет таблицы — значит событий ещё не было."""
+    query = sqlalchemy.text(
+        "SELECT run_id, modality, source, description FROM sigma_events "
+        "WHERE occurred_utc >= :start AND occurred_utc < :end"
     )
-    placed = []
-    for run in runs:
+    naive = lambda moment: moment.replace(tzinfo=None).isoformat()  # noqa: E731
+    try:
+        result = db.execute(query, {"start": naive(start_utc),
+                                    "end": naive(end_utc)})
+    except sqlalchemy.exc.SQLAlchemyError:
+        logger.warning("Свод СИГМА: журнала событий нет, свод пуст")
+        return []
+    return [dict(row._mapping) for row in result]
+
+
+def _processing_by_modality(db, rows, start_utc, end_utc) -> Dict[str, dict]:
+    """Время обработки одного исследования, по модальностям.
+
+    Событие помнит прогон по имени каталога выдачи, а `pipeline_runs.run_id`
+    — это UUID: связывать их напрямую нельзя, совпадений не будет никогда.
+    Ключ связи — каталог. Один каталог могут делить несколько прогонов
+    (повторная обработка, `skip_existing` + requeue); события в нём от
+    последнего, его время и берётся.
+    """
+    counts: Dict[str, Counter] = {}
+    for row in rows:
+        counts.setdefault(modality_of(row.get("modality")), Counter())[
+            row.get("run_id")] += 1
+
+    latest: Dict[str, tuple] = {}
+    for run in db.query(PipelineRun).filter(
+            PipelineRun.completed_at.isnot(None)).all():
         stamp = _as_utc(run.completed_at)
-        if start_utc <= stamp < end_utc:
-            placed.append(run)
-    placed.sort(key=lambda run: (_as_utc(run.completed_at), run.run_id))
+        if not (start_utc <= stamp < end_utc) or run.started_at is None:
+            continue
+        folder = PurePosixPath(run.output_path or "").name
+        if not folder:
+            continue
+        previous = latest.get(folder)
+        if previous is None or stamp > previous[0]:
+            latest[folder] = (stamp, (stamp - _as_utc(run.started_at)).total_seconds())
 
-    # Номер sub-XXX начинается заново в каждом датасете Kappa и в локальной
-    # нумерации по типу поражения. Повтор внутри того же диапазона — одна
-    # сессия, и побеждает более поздний запуск.
-    winners: Dict[str, str] = {}
-    for run in placed:
-        for session_key, outcome in _classes_for_run(run).items():
-            winners[_study_id(run, session_key)] = outcome
-
-    by_class = {key: 0 for key in CLASS_KEYS}
-    for outcome in winners.values():
-        by_class[outcome] += 1
-    studies_total = sum(by_class.values())
-    return {
-        "period": {"start": _iso_z(start_utc), "end": _iso_z(end_utc)},
-        "modality": "Mri",
-        "studies_total": studies_total,
-        "detected_total": studies_total - by_class["normal"],
-        "by_class": by_class,
-    }
-
+    spans: Dict[str, dict] = {}
+    for modality, per_folder in counts.items():
+        measured = []
+        for folder, studies in per_folder.items():
+            if folder in latest and studies:
+                # На исследование, а не на прогон: норматив про исследование.
+                measured.append(latest[folder][1] / studies)
+        if not measured:
+            continue
+        measured.sort()
+        spans[modality] = {
+            "median_seconds": round(measured[len(measured) // 2]),
+            "max_seconds": round(measured[-1]),
+            "limit_seconds": PROCESSING_LIMIT_SECONDS,
+        }
+    return spans
 
 def _classes_for_run(run) -> Dict[str, str]:
     pattern = _REPORT_GLOB.get(run.lesion_type)
@@ -272,6 +374,14 @@ def _class_from_report(lesion_type: str, path: Path) -> Optional[str]:
             return None
         return "normal" if count == 0 else "multiple_sclerosis"
 
+    if lesion_type == "tuberculosis":
+        # Класс берётся из готового вердикта, а не выводится из объёма:
+        # у рентгенограммы нет маски, из которой его можно было бы вывести.
+        label = data.get("label")
+        # Незнакомая метка сессию в свод не пускает. Записать её нормой
+        # значило бы занизить выявляемость, а это хуже пропуска.
+        return label if label in ("normal", "tuberculosis") else None
+
     return None
 
 
@@ -282,13 +392,6 @@ def _as_int(value) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return None
-
-
-def _study_id(run, session_key: str) -> str:
-    if run.kappa_dataset_id is not None:
-        return f"ds:{run.kappa_dataset_id}:{session_key}"
-    lesion_type = run.lesion_type or "unknown"
-    return f"local:{lesion_type}:{session_key}"
 
 
 def _session_key(path: Path) -> Optional[str]:

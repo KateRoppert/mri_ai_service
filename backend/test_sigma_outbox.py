@@ -102,6 +102,8 @@ def test_valid_message_passes():
 def test_period_document_is_not_judged_as_an_event():
     """Свод — другой документ. У него нет организации, и это не повод его браковать."""
     document = {
+        "description": "period-stats",
+        "timestamp": "2026-12-08T16:00:00+07:00",
         "period": {"start": "2026-12-01T00:00:00Z", "end": "2026-12-02T00:00:00Z"},
         "modality": "Mri",
         "studies_total": 1,
@@ -206,3 +208,109 @@ def test_unusable_document_stays_and_is_not_sent_again(tmp_path):
     assert first.unusable == 1 and first.sent == 0
     assert second.unusable == 1 and client.sent == []
     assert "организац" in json.loads(path.read_text())[0]["unusable"]
+
+
+def test_a_radiograph_event_passes_the_contract():
+    """Туберкулёз приходит наравне с остальными описаниями."""
+    from sigma_outbox import validate
+
+    assert validate({
+        "Id": "h", "modality": "Cr", "timestamp": "t",
+        "source": "НИИ туберкулёза", "description": "tuberculosis",
+    }) is None
+
+
+def test_a_radiograph_summary_is_not_judged_by_mri_classes():
+    """Требовать от рентгена глиобластому значило бы браковать каждый свод."""
+    from sigma_outbox import validate
+
+    assert validate({
+        "description": "period-stats",
+        "timestamp": "2026-12-08T16:00:00+07:00",
+        "period": {"start": "a", "end": "b"},
+        "modality": "Cr",
+        "studies_total": 2,
+        "detected_total": 1,
+        "by_class": {"normal": 1, "tuberculosis": 1},
+    }) is None
+
+
+def test_a_summary_of_an_unknown_modality_is_refused():
+    from sigma_outbox import validate
+
+    reason = validate({
+        "period": {"start": "a", "end": "b"},
+        "modality": "Ct",
+        "studies_total": 0, "detected_total": 0,
+        "by_class": {"normal": 0},
+    })
+
+    assert reason is not None and "неизвестна" in reason
+
+
+def test_an_mri_summary_still_needs_its_three_classes():
+    from sigma_outbox import validate
+
+    reason = validate({
+        "period": {"start": "a", "end": "b"},
+        "modality": "Mri",
+        "studies_total": 0, "detected_total": 0,
+        "by_class": {"normal": 0},
+    })
+
+    assert reason is not None and "by_class" in reason
+
+
+def test_a_summary_without_the_gateway_base_fields_is_refused():
+    """Шлюз проверяет базовую схему сверх нашей: без этих полей — 422.
+
+    Эмулятор такой документ принимал, боевой контур отвечал
+    «'description' is a required property». Ловим у себя.
+    """
+    from sigma_outbox import validate
+
+    reason = validate({
+        "period": {"start": "a", "end": "b"},
+        "modality": "Cr",
+        "studies_total": 1, "detected_total": 0,
+        "by_class": {"normal": 1, "tuberculosis": 0},
+    })
+
+    assert reason is not None and "description" in reason
+
+
+def test_a_document_marked_unusable_by_a_wrong_contract_is_retried(tmp_path):
+    """Непригодным документ делала и наша собственная ошибка в контракте.
+
+    Туберкулёз не был в белом списке описаний, и годные события осели в
+    очереди с меткой. Без перепроверки они остались бы там навсегда.
+    """
+    import json
+
+    from sigma_outbox import flush
+
+    path = tmp_path / "outbox.json"
+    path.write_text(json.dumps([{
+        "kind": "event", "source": "events",
+        "msg": {"Id": "x", "modality": "Cr", "timestamp": "t",
+                "source": "НИИ туберкулёза", "description": "tuberculosis",
+                "payload": {"correlation_id": "c"}},
+        "correlation_id": "c", "attempts": 0, "last_error": None,
+        "unusable": "description 'tuberculosis' вне контракта",
+    }]), encoding="utf-8")
+
+    sent = []
+
+    class _Client:
+        def list_events(self, source_id, **kwargs):
+            return []
+
+        def send_event(self, source_id, msg):
+            sent.append(msg)
+            return {"ok": True}
+
+    result = flush(path, _Client(), {"events": "S1"}, contour="emulator")
+
+    assert result.sent == 1 and result.unusable == 0
+    assert [m["description"] for m in sent] == ["tuberculosis"]
+    assert json.loads(path.read_text(encoding="utf-8")) == []
