@@ -14,8 +14,11 @@ LOGGER = logging.getLogger("test_dicom_file_ops")
 
 class TestModalityBidsSuffix:
     def test_known_modalities(self):
+        # cxr — рентгенограмма грудной клетки для туберкулёза: третий тип
+        # поражения диагностируется не по МРТ, и список не только про неё.
         assert MODALITY_BIDS_SUFFIX == {
             't1': 'T1w', 't1c': 'T1wCE', 't2': 'T2w', 't2fl': 'FLAIR',
+            'cxr': 'CXR',
         }
 
 
