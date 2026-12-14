@@ -1975,6 +1975,52 @@ def _resolve_longitudinal_records(
     return [r for r in all_records if r.get("lesion_type") == lesion_type]
 
 
+def _sessions_with_runs(records, db):
+    """Одна запись реестра на сессию — та, за которой есть локальные файлы.
+
+    Реестр хранит ОДНУ СТРОКУ НА (исследование, датасет Kappa) — это KI-084, а
+    не дубликаты. Один человек, обработанный в июле в датасет 158 и сегодня в
+    338, имеет две строки на каждую сессию, и у пришедшей из Kappa
+    `pipeline_run_id` пустой: локального прогона за ней нет, а значит нет и
+    выходных файлов, по которым считается динамика.
+
+    Прежняя дедупликация оставляла ПЕРВУЮ запись на `bids_id`, и ею
+    оказывалась как раз безпрогонная: прогон не находился, сессия
+    выбрасывалась. У пациента с тремя сессиями вкладка траекторий отвечала
+    «нет масок», а попарная молча отдавала пустой список пар.
+
+    Правило: на сессию берём запись, чей `pipeline_run_id` РАЗРЕШАЕТСЯ в
+    существующий прогон; при нескольких таких — самую свежую (сессию могли
+    пересчитать). Если ни одна не разрешается, возвращаем первую: решение
+    «пропустить» принимает вызывающий, которому нужно знать о сессии, чтобы
+    сказать «нет масок», а не делать вид, что сессии не было.
+
+    Возвращает записи в порядке `scan_date`.
+    """
+    by_session = {}
+    for record in records:
+        bids_id = record.get("bids_id") or ""
+        if not bids_id:
+            continue
+        by_session.setdefault(bids_id, []).append(record)
+
+    chosen = []
+    for bids_id, candidates in by_session.items():
+        with_run = [
+            r for r in candidates
+            if r.get("pipeline_run_id")
+            and get_pipeline_run(db, r.get("pipeline_run_id")) is not None
+        ]
+        if with_run:
+            with_run.sort(key=lambda r: str(r.get("created_at") or ""))
+            chosen.append(with_run[-1])
+        else:
+            chosen.append(candidates[0])
+
+    chosen.sort(key=lambda r: (str(r.get("scan_date") or ""), r.get("bids_id") or ""))
+    return chosen
+
+
 # Clinical classes of a glioblastoma volume report (stage 06), in the order
 # an operator reads them. `tumor_core` is CE+ plus CE−; edema is outside it.
 _GBM_VOLUME_CLASSES = (
@@ -2198,14 +2244,11 @@ async def get_longitudinal_diff(
     if not records:
         raise HTTPException(status_code=404, detail="No sessions found for this patient/lesion_type")
 
-    sortable = sorted(records, key=lambda r: r.get("scan_date") or "")
-    seen_bids_ids = set()
-    ordered = []
-    for r in sortable:
-        bid = r.get("bids_id", "")
-        if bid and bid not in seen_bids_ids:
-            seen_bids_ids.add(bid)
-            ordered.append(r)
+    # Одна запись на сессию — та, за которой есть локальные файлы.
+    # Прежняя дедупликация брала первую по bids_id, и у пациента, уже
+    # заведённого в реестре из Kappa, ею оказывалась строка без прогона: пары
+    # молча не считались вовсе (см. _sessions_with_runs).
+    ordered = _sessions_with_runs(records, db)
 
     if len(ordered) < 2:
         raise HTTPException(status_code=404, detail="Not enough sessions for diff analysis (need >= 2)")
@@ -2363,14 +2406,7 @@ async def get_longitudinal_tracks(
         raise HTTPException(
             status_code=404, detail="No sessions found for this patient/lesion_type")
 
-    sortable = sorted(records, key=lambda r: r.get("scan_date") or "")
-    seen_bids_ids = set()
-    ordered = []
-    for record in sortable:
-        bids_id = record.get("bids_id", "")
-        if bids_id and bids_id not in seen_bids_ids:
-            seen_bids_ids.add(bids_id)
-            ordered.append(record)
+    ordered = _sessions_with_runs(records, db)
 
     if len(ordered) < 2:
         raise HTTPException(
