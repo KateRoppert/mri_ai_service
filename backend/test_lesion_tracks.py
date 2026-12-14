@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 from lesion_tracks import (MIN_LESION_VOLUME_MM3, build_tracks,
+                          build_tracks_over_segments, cached_build_tracks,
                           load_component_map, overall_trend)
 from vendor.ms_lesion_tracking.lesion_tracking import MatchConfig
 
@@ -264,6 +265,59 @@ def test_overall_trend_is_derived_from_the_whole_history_not_the_last_pair():
     assert overall_trend([{"volume_mm3": 100.0}]) == "single"
 
 
+def test_tracks_do_not_cross_an_untrusted_boundary(tmp_path):
+    """Забракованная по со-регистрации пара разрывает историю.
+
+    Трек утверждает, что это ОДИН И ТОТ ЖЕ очаг. Перешагнув пару, которой мы
+    не доверяем, он утверждал бы тождество через границу, где снимки заведомо
+    не совмещены, — то есть выдавал бы догадку за наблюдение.
+    """
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    paths = [_save(tmp_path / f"{i}.nii.gz", grid) for i in range(3)]
+    segments = [
+        [("ses-001", paths[0]), ("ses-002", paths[1])],
+        [("ses-003", paths[2])],
+    ]
+
+    result = build_tracks_over_segments("sub-001", segments, config=MatchConfig())
+
+    # Очаг на месте во всех трёх сессиях, но трек оборван на границе отрезков.
+    assert result["sessions"] == ["ses-001", "ses-002", "ses-003"]
+    assert len(result["tracks"]) == 1
+    assert [p["session_id"] for p in result["tracks"][0]["points"]] == [
+        "ses-001", "ses-002"]
+
+
+def test_track_ids_stay_unique_across_segments(tmp_path):
+    """Каждый отрезок считается своим вызовом и нумеруется с единицы.
+
+    Без сквозной перенумерации два разных очага получили бы один
+    идентификатор, и вкладка показала бы их как одну строку.
+    """
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    paths = [_save(tmp_path / f"{i}.nii.gz", grid) for i in range(4)]
+    segments = [
+        [("ses-001", paths[0]), ("ses-002", paths[1])],
+        [("ses-003", paths[2]), ("ses-004", paths[3])],
+    ]
+
+    result = build_tracks_over_segments("sub-001", segments, config=MatchConfig())
+
+    ids = [t["track_id"] for t in result["tracks"]]
+    assert len(ids) == len(set(ids)) == 2
+
+
+def test_a_segment_too_short_to_compare_contributes_no_tracks(tmp_path):
+    """Отрезок из одной сессии сравнивать не с чем — как и всю историю из одной."""
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    segments = [[("ses-001", _save(tmp_path / "a.nii.gz", grid))]]
+
+    result = build_tracks_over_segments("sub-001", segments, config=MatchConfig())
+
+    assert result["tracks"] == []
+    assert result["sessions"] == ["ses-001"]
+
+
 def test_overall_trend_uses_the_same_and_rule_as_the_events():
     """Иначе тренд и события в одной строке противоречили бы друг другу."""
     # +20% при +43 мм³ — относительный порог не пройден, значит не рост.
@@ -305,3 +359,75 @@ def test_an_unremarkable_track_is_not_marked(tmp_path):
                           config=MatchConfig())
 
     assert result["tracks"][0]["needs_visual_check"] is False
+
+
+# ------------------------------------------------------------------- кэш
+
+def test_the_result_is_cached_and_reused(tmp_path):
+    """Расчёт детерминирован при тех же файлах и порогах, а стоит секунды.
+
+    Без кэша каждое открытие клинического отчёта пересчитывало бы всю историю
+    пациента заново.
+    """
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    segments = [[("ses-001", _save(tmp_path / "a.nii.gz", grid)),
+                 ("ses-002", _save(tmp_path / "b.nii.gz", grid))]]
+    cache = tmp_path / "cache"
+
+    first = cached_build_tracks("sub-001", segments, cache, config=MatchConfig())
+    files = list(cache.glob("*.json"))
+    second = cached_build_tracks("sub-001", segments, cache, config=MatchConfig())
+
+    assert len(files) == 1
+    assert first == second
+
+
+def test_an_edited_mask_invalidates_the_cache(tmp_path):
+    """Эксперт пересохранил маску в Slicer — вкладка обязана это увидеть.
+
+    Ключ включает mtime файлов, поэтому явная чистка кэша не нужна.
+    """
+    import os
+
+    first_path = _save(tmp_path / "a.nii.gz", _cube(_empty(), 1, (4, 4, 4), (4, 4, 4)))
+    second_path = _save(tmp_path / "b.nii.gz", _cube(_empty(), 1, (4, 4, 4), (4, 4, 4)))
+    segments = [[("ses-001", first_path), ("ses-002", second_path)]]
+    cache = tmp_path / "cache"
+
+    cached_build_tracks("sub-001", segments, cache, config=MatchConfig())
+    # Очаг вырос, маску пересохранили.
+    _save(second_path, _cube(_empty(), 1, (4, 4, 4), (6, 6, 6)))
+    os.utime(second_path, (0, 0))  # mtime заведомо другой
+    result = cached_build_tracks("sub-001", segments, cache, config=MatchConfig())
+
+    assert len(list(cache.glob("*.json"))) == 2
+    assert result["tracks"][0]["points"][-1]["event"] == "growing"
+
+
+def test_a_different_threshold_is_a_different_cache_entry(tmp_path):
+    """Порог — часть ключа: иначе правка конфига не доехала бы до вкладки."""
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    segments = [[("ses-001", _save(tmp_path / "a.nii.gz", grid)),
+                 ("ses-002", _save(tmp_path / "b.nii.gz", grid))]]
+    cache = tmp_path / "cache"
+
+    cached_build_tracks("sub-001", segments, cache, config=MatchConfig())
+    cached_build_tracks("sub-001", segments, cache,
+                        config=MatchConfig(relative_change_threshold=0.10))
+
+    assert len(list(cache.glob("*.json"))) == 2
+
+
+def test_a_corrupt_cache_entry_is_ignored_not_fatal(tmp_path):
+    """Битый файл кэша — повод пересчитать, а не уронить отчёт врачу."""
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    segments = [[("ses-001", _save(tmp_path / "a.nii.gz", grid)),
+                 ("ses-002", _save(tmp_path / "b.nii.gz", grid))]]
+    cache = tmp_path / "cache"
+    cached_build_tracks("sub-001", segments, cache, config=MatchConfig())
+    for entry in cache.glob("*.json"):
+        entry.write_text("{не json", encoding="utf-8")
+
+    result = cached_build_tracks("sub-001", segments, cache, config=MatchConfig())
+
+    assert result["tracks"]
