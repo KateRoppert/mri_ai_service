@@ -26,9 +26,17 @@
 #      an absolute path from the UI/config (e.g. /mnt/datastorage/ms60/...)
 #      resolves the same everywhere — no translation. Needed by ALL THREE
 #      services: stage 06 hands segmentation the file *paths* (path-based
-#      /predict contract; files read via the shared volume), so web, gbm-seg
-#      and ms-seg must all see the same location. Volume lists are merged by
-#      mount target, so this appends and the base mounts are preserved.
+#      /predict contract; files read via the shared volume), so web, gbm-seg,
+#      ms-seg and tb-clf must all see the same location. Volume lists are
+#      merged by mount target, so this appends and the base mounts are
+#      preserved.
+#
+# KEEP THIS FILE IN SYNC WITH NEW SERVICES. Every inference service added to
+# the base compose publishes a port on 0.0.0.0 and must be listed here, or
+# deploying to barguzin silently opens it to the network. service-tb-clf was
+# added later and was missing until 2026-12-14 — found while deploying the
+# lesion-tracking branch, when `docker compose --profile full config` showed
+# port 5002 without a host_ip.
 
 services:
   web:
@@ -56,6 +64,18 @@ services:
   service-ms-seg:
     ports: !override
       - "127.0.0.1:5001:5001"
+    restart: unless-stopped
+    volumes:
+      - /mnt/datastorage:/mnt/datastorage:rw
+
+  # Классификатор рентгенограмм (туберкулёз). Добавлен в базовый compose
+  # позже остальных и сюда не попал, то есть публиковался на 0.0.0.0.
+  # Основания те же, что у соседей выше: порт на петлю, подъём после
+  # перезагрузки и то же хранилище по тому же пути — stage 06 передаёт
+  # сервису пути, а не файлы.
+  service-tb-clf:
+    ports: !override
+      - "127.0.0.1:5002:5002"
     restart: unless-stopped
     volumes:
       - /mnt/datastorage:/mnt/datastorage:rw
