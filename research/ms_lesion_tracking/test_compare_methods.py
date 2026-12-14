@@ -128,3 +128,59 @@ def test_connectivity_report_counts_lesions_for_all_three_structures(tmp_path):
     assert report[26]["lesion_count"] == 1
     # Объём поражения от связности не зависит: маска одна, меняется разбиение.
     assert report[6]["total_volume_mm3"] == report[26]["total_volume_mm3"]
+
+
+# ================================================== устойчивость границы
+
+def test_a_nested_lesion_is_reported_as_boundary_redraw(tmp_path):
+    """Вложенность 1.0 означает «границу перерисовали», а не «очаг сместился».
+
+    Это главный диагностический признак: при сдвиге пересечение меньше
+    обоих объёмов, при перерисовке — равно меньшему.
+    """
+    from boundary_stability import matched_pairs
+
+    small = _cube(_empty(), 1, (6, 6, 6), (3, 3, 3))    # 27 мм³
+    big = _cube(_empty(), 1, (5, 5, 5), (5, 5, 5))      # 125 мм³, содержит малый
+    sessions = [("ses-001", _session(tmp_path, "r", "sub-001", "ses-001", small)),
+                ("ses-002", _session(tmp_path, "r", "sub-001", "ses-002", big))]
+
+    rows = matched_pairs("sub-001", sessions)
+
+    assert len(rows) == 1
+    assert rows[0]["containment"] == 1.0
+    assert rows[0]["dice"] < 0.5
+
+
+def test_a_displaced_lesion_is_not_reported_as_nested(tmp_path):
+    """Контроль: при сдвиге вложенность строго меньше единицы."""
+    from boundary_stability import matched_pairs
+
+    first = _cube(_empty(), 1, (6, 6, 6), (4, 4, 4))
+    second = _cube(_empty(), 1, (8, 6, 6), (4, 4, 4))   # сдвиг на 2 вокселя
+    sessions = [("ses-001", _session(tmp_path, "r", "sub-001", "ses-001", first)),
+                ("ses-002", _session(tmp_path, "r", "sub-001", "ses-002", second))]
+
+    rows = matched_pairs("sub-001", sessions)
+
+    assert rows and rows[0]["containment"] < 1.0
+
+
+def test_the_summary_separates_the_two_thresholds():
+    """Главный вопрос замера: что ограничивает — проценты или миллиметры."""
+    from boundary_stability import summarise
+
+    rows = [
+        # +350% но всего +28 мм³: проходит относительный, не проходит прежний
+        {"dice": 0.2, "containment": 1.0, "relative_change": 3.5,
+         "absolute_change_mm3": 28.0},
+        # +10% но +100 мм³: наоборот
+        {"dice": 0.9, "containment": 0.9, "relative_change": 0.1,
+         "absolute_change_mm3": 100.0},
+    ]
+
+    s = summarise(rows)
+
+    assert s["over_relative_25"] == 1
+    assert s["over_previous_floor"] == 1
+    assert s["over_both"] == 0
