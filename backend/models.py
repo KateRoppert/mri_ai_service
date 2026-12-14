@@ -767,3 +767,98 @@ class LongitudinalDiffResponse(BaseModel):
     """Диагностика очагов по всем парам соседних сессий пациента"""
     patient_id: str
     pairs: List[LongitudinalDiffPair]
+
+class LesionTrackPoint(BaseModel):
+    """Очаг одного трека в одной сессии"""
+    session_id: str
+    component_id: Optional[int] = Field(
+        None,
+        description="Номер очага в карте меток Этапа 08 — по нему же "
+                    "подтягиваются зоны McDonald. None у исчезнувшего очага: "
+                    "в этой сессии его нет",
+    )
+    volume_mm3: Optional[float] = Field(
+        None, description="None у исчезнувшего очага",
+    )
+    event: str = Field(
+        ...,
+        description="new / growing / shrinking / stable / disappeared. "
+                    "Считается относительно предыдущей сессии трека",
+    )
+
+
+class LesionTrack(BaseModel):
+    """Траектория одного очага по истории сессий пациента"""
+    track_id: str
+    points: List[LesionTrackPoint]
+    needs_visual_check: bool = Field(
+        False,
+        description="Сопоставление ненадёжно: далеко разъехались центроиды, "
+                    "нет перекрытия при заметном расстоянии между "
+                    "поверхностями, или объём изменился более чем втрое",
+    )
+    overall_trend: str = Field(
+        ...,
+        description="Тренд по всей истории очага: growing / shrinking / "
+                    "stable / resolved / single. Сравнивается первая точка с "
+                    "последней, а не соседние — иначе очаг, выросший и "
+                    "вернувшийся к исходному объёму, числился бы растущим",
+    )
+
+
+class MethodDivergenceEntry(BaseModel):
+    """Один очаг, по которому два метода сказали разное"""
+    component_id: int
+    track_id: Optional[str] = Field(
+        None, description="None — очаг виден только попарному дифу",
+    )
+    old_status: Optional[str] = Field(
+        None, description="None — попарный диф об этом очаге промолчал",
+    )
+    new_event: Optional[str] = Field(
+        None, description="None — трекинг об этом очаге промолчал",
+    )
+
+
+class MethodDivergence(BaseModel):
+    """Расхождение двух методов динамики по одной паре соседних сессий.
+
+    Счёта считают ОЧАГИ, а не записи: одно разногласие об одном очаге может
+    дать две записи (прежняя метка «исчезла», текущая «новая»), и они
+    схлопываются по треку.
+    """
+    from_session_id: str
+    to_session_id: str
+    conflict_count: int = Field(
+        0, description="Очаги, по которым методы прямо противоречат друг другу",
+    )
+    new_category_count: int = Field(
+        0,
+        description="Очаги, где новый метод уточняет старый, а не спорит с ним. "
+                    "Единственный случай — регресс: у попарного дифа категории "
+                    "«уменьшается» нет вовсе",
+    )
+    conflicts: List[MethodDivergenceEntry] = []
+    new_categories: List[MethodDivergenceEntry] = []
+
+
+class LongitudinalTracksResponse(BaseModel):
+    """Сквозные траектории очагов РС по всей истории пациента"""
+    patient_id: str
+    sessions: List[str]
+    tracks: List[LesionTrack]
+    comparison_mode: bool = Field(
+        False,
+        description="Включён режим явного сравнения с попарным дифом. "
+                    "Временный, закрывается решением врача",
+    )
+    divergence: List[MethodDivergence] = Field(
+        default_factory=list,
+        description="Пусто, если режим сравнения выключен",
+    )
+    unreliable_pairs: List[str] = Field(
+        default_factory=list,
+        description="Пары сессий, забракованные по со-регистрации: через них "
+                    "треки не проходят, потому что тождество очага нельзя "
+                    "утверждать через границу, где снимки не совмещены",
+    )

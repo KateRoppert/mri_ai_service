@@ -25,6 +25,8 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 
 from lesion_diff import cached_compare_labeled_masks, coregistration_dice
+from lesion_tracks import cached_build_tracks
+from track_divergence import compare_verdicts
 from patient_registry import find_by_patient_id, find_by_bids_id, find_by_bids_subject
 
 from config import applicable_stage_numbers, settings
@@ -32,6 +34,10 @@ from config import applicable_stage_numbers, settings
 # Persistent cache for longitudinal lesion diffs (see cached_compare_labeled_masks).
 # Lives under the mounted data dir so it survives container restarts.
 DIFF_CACHE_DIR = Path(__file__).parent / "data" / "diff_cache"
+
+# Кэш сквозных треков (см. cached_build_tracks). Отдельный от кэша дифа: это
+# другой метод с другими параметрами, и смешивать их ключи незачем.
+TRACKS_CACHE_DIR = Path(__file__).parent / "data" / "tracks_cache"
 
 # Below this brain-overlap Dice, two sessions are treated as not co-registered:
 # the lesion diff would be meaningless (lesions don't overlap, everything counts
@@ -87,6 +93,11 @@ from models import (
     KappaBlockedSession,
     ReplaceEntityResponse,
     KappaNotProcessedSession,
+    LesionTrack,
+    LesionTrackPoint,
+    LongitudinalTracksResponse,
+    MethodDivergence,
+    MethodDivergenceEntry,
 )
 from config_diff import diff_configs
 from database import (
@@ -2274,6 +2285,240 @@ async def get_longitudinal_diff(
         ))
 
     return LongitudinalDiffResponse(patient_id=patient_id, pairs=pairs)
+
+
+def load_tracking_config() -> dict:
+    """Конфиг трекинга, читаемый НА КАЖДЫЙ ЗАПРОС.
+
+    Не кэшируется намеренно: `enabled` — это откат, а `comparison_mode`
+    закрывается решением врача, и оба должны срабатывать без перезапуска
+    сервиса. `configs/` смонтирован в контейнер, поэтому правка файла
+    действует сразу. Тот же приём, что у `configs/roles.yaml`.
+
+    Нечитаемый или битый файл означает «функциональности нет»: вкладка
+    исчезает, существующая попарная динамика продолжает работать.
+    """
+    import yaml
+
+    path = Path(__file__).parent.parent / "configs" / "ms_tracking_config.yaml"
+    try:
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        logger.warning(f"Конфиг трекинга недоступен ({exc}) — вкладка выключена")
+        return {"enabled": False}
+    return config if isinstance(config, dict) else {"enabled": False}
+
+
+@app.get("/api/ms-tracking-config")
+async def get_ms_tracking_config():
+    """
+    Состояние вкладки траекторий: сколько вкладок показывать.
+
+    Интерфейс обязан знать это ДО запроса траекторий. Иначе
+    `comparison_mode: false` не схлопывал вкладки, а лишь убирал подпись под
+    таблицей — то есть оставлял врачу два расходящихся вывода БЕЗ объяснения,
+    ровно ту анти-цель, ради которой режим и вводился. А `enabled: false`
+    оставлял вкладку на месте с сообщением «нужно не меньше двух сессий»,
+    которое про данные пациента неправда.
+
+    Три состояния, каждое осмысленно:
+        enabled=false                        — только «Между сессиями» (откат)
+        enabled, comparison_mode=false       — только «Траектории очагов»
+        enabled, comparison_mode=true        — обе вкладки и подпись
+    """
+    config = load_tracking_config()
+    enabled = bool(config.get("enabled"))
+    return {
+        "enabled": enabled,
+        "comparison_mode": enabled and bool(config.get("comparison_mode")),
+    }
+
+
+@app.get("/api/longitudinal/{patient_id}/tracks",
+         response_model=LongitudinalTracksResponse)
+async def get_longitudinal_tracks(
+    patient_id: str,
+    lesion_type: str = "multiple_sclerosis",
+    run_id: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """
+    Сквозные траектории очагов РС по всей истории сессий пациента.
+
+    Второй метод динамики рядом с `/diff`, который НЕ ЗАМЕНЯЕТСЯ и продолжает
+    работать: алгоритм заимствован целиком (см. `lesion_tracks`). Два метода
+    дают разные вердикты на одних снимках, и при `comparison_mode` расхождение
+    считается и возвращается здесь же.
+
+    run_id (опционально) — см. `_resolve_longitudinal_records()`.
+    """
+    from vendor.ms_lesion_tracking.lesion_tracking import MatchConfig
+
+    config = load_tracking_config()
+    if not config.get("enabled"):
+        raise HTTPException(status_code=404, detail="Lesion tracking is disabled")
+
+    records = _resolve_longitudinal_records(patient_id, lesion_type, run_id, db)
+    if not records:
+        raise HTTPException(
+            status_code=404, detail="No sessions found for this patient/lesion_type")
+
+    sortable = sorted(records, key=lambda r: r.get("scan_date") or "")
+    seen_bids_ids = set()
+    ordered = []
+    for record in sortable:
+        bids_id = record.get("bids_id", "")
+        if bids_id and bids_id not in seen_bids_ids:
+            seen_bids_ids.add(bids_id)
+            ordered.append(record)
+
+    if len(ordered) < 2:
+        raise HTTPException(
+            status_code=404,
+            detail="Not enough sessions for lesion tracking (need >= 2)")
+
+    # Сессии с путями к картам меток Этапа 08.
+    sessions = []
+    for record in ordered:
+        run = get_pipeline_run(db, record.get("pipeline_run_id"))
+        if not run:
+            continue
+        subject, session = _split_bids_id(record.get("bids_id", ""))
+        label_path = pipeline_manager.get_segmask_label_path(
+            run.output_path, subject, session)
+        if not label_path:
+            logger.warning(
+                f"Трекинг {patient_id}: у {session} нет размеченной маски — "
+                f"сессия пропущена")
+            continue
+        sessions.append((session, label_path, run.output_path, subject))
+
+    if len(sessions) < 2:
+        raise HTTPException(
+            status_code=404,
+            detail="Not enough labeled masks for lesion tracking (need >= 2)")
+
+    # Защита по со-регистрации, та же, что у попарного дифа. Продублирована
+    # намеренно: без неё новая вкладка показывала бы цифры там, где старая
+    # показывает предупреждение, то есть выдавала бы рассогласование сессий за
+    # активность очагов.
+    #
+    # Забракованная пара РАЗРЕЗАЕТ историю, а не просто помечается: трек
+    # утверждает тождество очага, и перешагнув такую пару, он утверждал бы его
+    # через границу, где снимки заведомо не совмещены.
+    unreliable_pairs = []
+    segments = [[]]
+    for index, (session, label_path, output_path, subject) in enumerate(sessions):
+        if index > 0:
+            prev_session, _, prev_output, prev_subject = sessions[index - 1]
+            prev_ref = pipeline_manager.get_preprocessed_reference_path(
+                prev_output, prev_subject, prev_session)
+            curr_ref = pipeline_manager.get_preprocessed_reference_path(
+                output_path, subject, session)
+            coreg = (coregistration_dice(prev_ref, curr_ref)
+                     if (prev_ref and curr_ref) else None)
+            # None означает «оценить нечем» (нет файла), а не «плохо»: приняв
+            # это за брак, мы разорвали бы историю всем, у кого нет
+            # предобработанной опорной серии.
+            if coreg is not None and coreg < COREG_DICE_THRESHOLD:
+                logger.warning(
+                    f"Трекинг {patient_id}: пара {prev_session}→{session} "
+                    f"забракована, Dice={coreg:.3f} < {COREG_DICE_THRESHOLD}")
+                unreliable_pairs.append(f"{prev_session}→{session}")
+                segments.append([])
+        segments[-1].append((session, label_path))
+
+    # Разбор порогов — под тем же фейл-сейфом, что и чтение файла: опечатка в
+    # ключе под `match:` или `min_lesion_volume_mm3: null` иначе вылетали
+    # пятисоткой вместо обещанного «вкладки нет». Попарная динамика при этом
+    # продолжает работать, а правка конфига подхватится без перезапуска.
+    try:
+        match_config = MatchConfig(**(config.get("match") or {}))
+        min_volume = float(config.get("min_lesion_volume_mm3", 5.0))
+    except (TypeError, ValueError) as exc:
+        logger.warning(f"Конфиг трекинга не разбирается ({exc}) — вкладка выключена")
+        raise HTTPException(
+            status_code=404, detail="Lesion tracking config is invalid") from exc
+
+    # Расчёт упирается в CPU (полноразмерные маски плюс попарные расстояния по
+    # поверхностям), поэтому уводится в поток, чтобы не блокировать цикл
+    # событий, и кэшируется — иначе каждое открытие отчёта считало бы заново.
+    tracks = await asyncio.to_thread(
+        cached_build_tracks, patient_id, segments, TRACKS_CACHE_DIR,
+        config=match_config, min_lesion_volume_mm3=min_volume,
+    )
+
+    divergence = []
+    if config.get("comparison_mode"):
+        divergence = await asyncio.to_thread(
+            _tracks_divergence, patient_id, sessions, unreliable_pairs, tracks,
+            min_volume)
+
+    return LongitudinalTracksResponse(
+        patient_id=patient_id,
+        sessions=tracks.get("sessions", []),
+        tracks=[LesionTrack(
+            track_id=track["track_id"],
+            points=[LesionTrackPoint(**point) for point in track["points"]],
+            needs_visual_check=track.get("needs_visual_check", False),
+            overall_trend=track.get("overall_trend", "stable"),
+        ) for track in tracks.get("tracks", [])],
+        comparison_mode=bool(config.get("comparison_mode")),
+        divergence=divergence,
+        unreliable_pairs=unreliable_pairs,
+    )
+
+
+def _tracks_divergence(patient_id, sessions, unreliable_pairs, tracks,
+                       min_lesion_volume_mm3=5.0):
+    """Расхождение двух методов по каждой доверенной паре соседних сессий.
+
+    Забракованные пары пропускаются: там попарный диф сам не считает, и
+    сравнивать было бы не с чем.
+
+    Порог очага передаётся в диф явно: иначе он брал бы зашитые 5.0, пока
+    трекинг берёт значение из конфига, и счётчик расхождений сравнивал бы
+    РАЗНЫЕ наборы очагов. Спецификация прямо допускает прогон с нулевым
+    порогом «как в апстриме» — там расхождение раздулось бы на ровном месте.
+    """
+    diff_config_path = (Path(__file__).parent.parent / "configs"
+                        / "ms_longitudinal_config.yaml")
+    import yaml
+    with open(diff_config_path, "r") as handle:
+        diff_config = yaml.safe_load(handle)
+
+    result = []
+    for (prev_session, prev_path, _, _), (curr_session, curr_path, _, _) in zip(
+            sessions[:-1], sessions[1:]):
+        if f"{prev_session}→{curr_session}" in unreliable_pairs:
+            continue
+        try:
+            diff = cached_compare_labeled_masks(
+                prev_path, curr_path, DIFF_CACHE_DIR,
+                growth_threshold_relative=diff_config.get(
+                    "growth_threshold_relative", 0.20),
+                growth_threshold_absolute_cm3=diff_config.get(
+                    "growth_threshold_absolute_cm3", 0.03),
+                dilation_voxels=diff_config.get("dilation_voxels", 1),
+                min_lesion_volume_mm3=min_lesion_volume_mm3,
+            )
+        except ValueError as exc:
+            logger.warning(
+                f"Сравнение методов {prev_session}→{curr_session} для "
+                f"{patient_id} пропущено: {exc}")
+            continue
+
+        compared = compare_verdicts(diff, tracks, prev_session, curr_session)
+        result.append(MethodDivergence(
+            from_session_id=prev_session,
+            to_session_id=curr_session,
+            conflict_count=compared["conflict_count"],
+            new_category_count=compared["new_category_count"],
+            conflicts=[MethodDivergenceEntry(**e) for e in compared["conflicts"]],
+            new_categories=[MethodDivergenceEntry(**e)
+                            for e in compared["new_categories"]],
+        ))
+    return result
 
 
 @app.get("/api/lobar-atlas/{run_id}")
