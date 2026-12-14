@@ -1,0 +1,297 @@
+"""
+Сквозные траектории очагов РС по всей истории сессий пациента.
+
+Алгоритм заимствован целиком и не правится:
+`vendor/ms_lesion_tracking/lesion_tracking.py` (github.com/luumsk/
+longitudinal-lesion-tracking, коммит c67f19c9, MIT, автор Minh Sao Khue Luu,
+НГУ). Происхождение и правила обращения — PROVENANCE.md рядом с ним.
+Проектное решение — docs/superpowers/specs/2026-12-14-ms-lesion-tracking-design.md.
+
+Этот модуль — адаптер: он достаёт карты меток из выходов Этапа 08, отсеивает
+очаги ниже клинического порога, зовёт чужие функции и переводит их таблицы в
+JSON для API. Логика сопоставления здесь не дублируется и не подправляется.
+
+Отличие от соседнего `lesion_diff.py`, который НЕ ЗАМЕНЯЕТСЯ этим модулем и
+продолжает обслуживать свою вкладку:
+
+    lesion_diff  — попарно, дилатация по Чебышёву, один-ко-многим,
+                   статусы new/growing/stable/resolved, порог роста «ИЛИ»
+    lesion_tracks — сквозные треки, венгерское сопоставление по расстояниям
+                   в миллиметрах, один-к-одному, события
+                   new/growing/shrinking/stable/disappeared, порог роста «И»
+
+Два метода ДАЮТ РАЗНЫЕ ВЕРДИКТЫ на одних и тех же снимках — это ожидаемо и
+выносится врачу явно (см. `track_divergence.py` и режим `comparison_mode`).
+
+КОМПОНЕНТЫ НЕ ВЫДЕЛЯЮТСЯ ЗАНОВО. Этап 08 уже сохранил авторитетную карту
+меток (`*_segmask_labels.nii.gz`, та самая `labeled` из
+`scripts/lesion_stats.py`), и она идёт в чужой код напрямую. Апстримный
+`extract_connected_components` размечает 26-связностью, а `lesion_stats.py` —
+6-связностью (умолчание scipy у вызова без `structure`), и это РАЗНОЕ
+РАЗБИЕНИЕ на очаги, а не разная нумерация. Выделив компоненты заново, вкладка
+траекторий показывала бы иные очаги, чем зональный отчёт McDonald и подсказка
+в просмотрщике, которые читают ту же карту.
+
+MIN_LESION_VOLUME_MM3 намеренно дублирует значение в `scripts/lesion_stats.py`
+и `backend/lesion_diff.py`, а не импортирует его: backend/ и scripts/ —
+независимо разворачиваемые слои, и перекрёстных импортов между ними в проекте
+нет. Это один и тот же клинический шумовой порог; держать три литерала в
+согласии — за этим следят тесты.
+"""
+
+import logging
+import math
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import nibabel as nib
+import numpy as np
+
+from vendor.ms_lesion_tracking.lesion_tracking import (
+    MatchConfig, build_tracks_from_matches, get_component_properties,
+    match_consecutive_timepoints)
+
+logger = logging.getLogger(__name__)
+
+MIN_LESION_VOLUME_MM3 = 5.0
+
+# Версия ФОРМЫ вывода build_tracks, часть ключа кэша. Ключ включает параметры и
+# mtime масок, но не схему: без этой версии запись, сделанная до появления
+# нового поля, воспроизводилась бы без него, и потребитель получил бы ответ без
+# части данных — молча. Поднимать при любом изменении набора полей.
+# Основание то же, что у DIFF_SCHEMA_VERSION в lesion_diff.py.
+TRACKS_SCHEMA_VERSION = "1-tracks"
+
+#: События апстрима, означающие, что очага в этой сессии нет. `absent` —
+#: техническая набивка таблицы до появления очага и после его исчезновения;
+#: `disappeared` — содержательное событие и в траектории остаётся.
+_PADDING_EVENT = "absent"
+
+
+def load_component_map(
+    path: Path,
+    min_lesion_volume_mm3: float = MIN_LESION_VOLUME_MM3,
+) -> Tuple[np.ndarray, Tuple[float, float, float]]:
+    """Карта меток Этапа 08 с отсеянными по объёму очагами.
+
+    Метки ниже порога обнуляются, НОМЕРА ОСТАЛЬНЫХ НЕ МЕНЯЮТСЯ: по ним к треку
+    привязываются зоны McDonald и подсказка в просмотрщике, которые читают тот
+    же файл. Апстримный `get_component_ids` работает через `np.unique` и к
+    непрерывности номеров не привязан, поэтому дырки в нумерации безвредны.
+
+    Порог клинический и задан в мм³, поэтому объём считается через размер
+    вокселя, а не числом вокселей: на анизотропной сетке это разные вещи.
+
+    Returns:
+        (карта меток int32, размер вокселя в мм по трём осям)
+    """
+    img = nib.load(str(path))
+    data = np.asarray(img.dataobj)
+    zooms = tuple(float(z) for z in np.abs(np.diag(img.affine[:3, :3])))
+    voxel_volume_mm3 = float(np.prod(zooms))
+
+    component_map = data.astype(np.int32, copy=True)
+    labels = np.unique(component_map)
+    for label in labels:
+        if label == 0:
+            continue
+        mask = component_map == label
+        if int(mask.sum()) * voxel_volume_mm3 < min_lesion_volume_mm3:
+            component_map[mask] = 0
+
+    return component_map, zooms
+
+
+def overall_trend(points: Sequence[Dict]) -> str:
+    """Тренд очага по всей истории, а не по последней паре.
+
+    НАШЕ правило, не апстримное: `build_tracks_from_matches` выдаёт только
+    событие на сессию, а апстримный `overall_trend` живёт в
+    `lesion_profile.py`, который мы не вендорим.
+
+    Сравнивается первая точка с последней — иначе очаг, выросший и вернувшийся
+    к исходному объёму, числился бы растущим. Порог тот же «И», что у событий:
+    разойдясь, тренд и события противоречили бы друг другу в одной строке.
+    """
+    if len(points) < 2:
+        return "single"
+
+    volumes = [p.get("volume_mm3") for p in points]
+    first, last = volumes[0], volumes[-1]
+
+    # Очаг исчез: объёма у последней точки нет. Без этой ветки сравнение с NaN
+    # дало бы «stable», то есть «стабилен» у очага, которого больше нет.
+    if last is None or (isinstance(last, float) and math.isnan(last)):
+        return "resolved"
+    if first is None or (isinstance(first, float) and math.isnan(first)):
+        return "new"
+
+    absolute = last - first
+    relative = (absolute / first) if first > 0 else 0.0
+    config = MatchConfig()
+
+    if (absolute >= config.absolute_change_threshold_mm3
+            and relative > config.relative_change_threshold):
+        return "growing"
+    if (absolute <= -config.absolute_change_threshold_mm3
+            and relative < -config.relative_change_threshold):
+        return "shrinking"
+    return "stable"
+
+
+def build_tracks(
+    patient_id: str,
+    sessions: Sequence[Tuple[str, Path]],
+    *,
+    config: Optional[MatchConfig] = None,
+    min_lesion_volume_mm3: float = MIN_LESION_VOLUME_MM3,
+) -> Dict:
+    """Сквозные траектории очагов пациента.
+
+    Args:
+        patient_id: апстрим использует его только как префикс `track_id`.
+        sessions: (session_id, путь к `*_segmask_labels.nii.gz`),
+            ОТСОРТИРОВАННЫЕ по времени. Порядок определяет, что считается
+            предыдущей сессией, и здесь не пересортировывается: источник
+            правды о времени — `scan_date` в реестре, а не имя сессии.
+        config: пороги; по умолчанию апстримные.
+        min_lesion_volume_mm3: клинический шумовой порог.
+
+    Returns:
+        {"sessions": [session_id, ...], "tracks": [трек, ...]}, где трек —
+        {"track_id", "points": [{"session_id", "component_id", "volume_mm3",
+        "event"}], "needs_visual_check", "overall_trend"}.
+
+    Raises:
+        ValueError: сессии не на одной сетке. Проверка стоит ВПЕРЕДИ чужого
+            кода намеренно: апстрим сверяет только размер вокселя и считает
+            расстояния по индексам в обход affine, поэтому сессии разной формы
+            он сопоставил бы молча.
+    """
+    config = config or MatchConfig()
+    timepoints = [session_id for session_id, _ in sessions]
+
+    # Меньше двух сессий — траекторий нет вообще, и это не то же самое, что
+    # «очаг увиден однажды». Событие `new` значит «появился по сравнению с
+    # предыдущим снимком»; при единственном снимке оно сообщило бы врачу
+    # «N новых очагов» там, где верно «сравнивать не с чем».
+    if len(sessions) < 2:
+        return {"sessions": timepoints, "tracks": []}
+
+    component_maps: Dict[str, np.ndarray] = {}
+    props_by_timepoint = {}
+    reference: Optional[Tuple[str, Path, tuple, tuple]] = None
+
+    for session_id, path in sessions:
+        path = Path(path)
+        component_map, zooms = load_component_map(path, min_lesion_volume_mm3)
+
+        if reference is None:
+            reference = (session_id, path, component_map.shape, zooms)
+        else:
+            _, ref_path, ref_shape, ref_zooms = reference
+            if component_map.shape != ref_shape:
+                raise ValueError(
+                    f"Сессии не на одной сетке: {ref_path.name} {ref_shape} "
+                    f"против {path.name} {component_map.shape} — сопоставлять "
+                    f"очаги без регистрации нельзя."
+                )
+            if not np.allclose(zooms, ref_zooms):
+                raise ValueError(
+                    f"Разный размер вокселя: {ref_path.name} {ref_zooms} "
+                    f"против {path.name} {zooms} — пороги сопоставления заданы "
+                    f"в миллиметрах и стали бы несравнимыми."
+                )
+
+        component_maps[session_id] = component_map
+        props_by_timepoint[session_id] = get_component_properties(component_map, zooms)
+
+    spacing = reference[3] if reference else (1.0, 1.0, 1.0)
+
+    matches_by_pair = {}
+    flagged_nodes = set()
+    for (prev_id, _), (curr_id, _) in zip(sessions[:-1], sessions[1:]):
+        matches, _disappeared, _new = match_consecutive_timepoints(
+            patient_id,
+            prev_id,
+            curr_id,
+            component_maps[prev_id],
+            component_maps[curr_id],
+            spacing,
+            config,
+        )
+        matches_by_pair[(prev_id, curr_id)] = matches
+        flagged_nodes |= _flagged_nodes(matches, prev_id, curr_id)
+
+    _wide, long_table = build_tracks_from_matches(
+        patient_id, timepoints, component_maps, props_by_timepoint,
+        matches_by_pair, config,
+    )
+
+    return {
+        "sessions": timepoints,
+        "tracks": _tracks_from_long_table(long_table, flagged_nodes),
+    }
+
+
+def _flagged_nodes(matches, timepoint_a: str, timepoint_b: str) -> set:
+    """Узлы (сессия, очаг), попавшие в помеченное апстримом сопоставление.
+
+    Апстрим ставит `needs_visual_check` на СОПОСТАВЛЕНИЕ, а врач смотрит очаг:
+    во вкладке строка — это трек, а не пара сессий. Поэтому отметка
+    поднимается с пары на обе её стороны, иначе до интерфейса она не доедет.
+    """
+    if matches is None or getattr(matches, "empty", True):
+        return set()
+    if "needs_visual_check" not in matches.columns:
+        return set()
+
+    nodes = set()
+    for _, row in matches[matches["needs_visual_check"]].iterrows():
+        nodes.add((timepoint_a, int(row["component_id_a"])))
+        nodes.add((timepoint_b, int(row["component_id_b"])))
+    return nodes
+
+
+def _tracks_from_long_table(long_table, flagged_nodes: set) -> List[Dict]:
+    """Длинная таблица апстрима → список треков для API.
+
+    Строки с событием `absent` отбрасываются: это набивка таблицы до появления
+    очага и после его исчезновения, а не часть траектории. `disappeared`
+    остаётся — это содержательное событие, и у него объёма нет.
+    """
+    if long_table is None or getattr(long_table, "empty", True):
+        return []
+
+    tracks: Dict[str, List[Dict]] = {}
+    for _, row in long_table.iterrows():
+        if row["event"] == _PADDING_EVENT:
+            continue
+        tracks.setdefault(str(row["global_lesion_id"]), []).append({
+            "session_id": str(row["timepoint"]),
+            "component_id": (None if row["component_id"] is None
+                             or (isinstance(row["component_id"], float)
+                                 and math.isnan(row["component_id"]))
+                             else int(row["component_id"])),
+            "volume_mm3": (None if isinstance(row["volume_mm3"], float)
+                           and math.isnan(row["volume_mm3"])
+                           else round(float(row["volume_mm3"]), 2)),
+            "event": str(row["event"]),
+        })
+
+    result = []
+    for track_id, points in tracks.items():
+        needs_check = any(
+            (p["session_id"], p["component_id"]) in flagged_nodes
+            for p in points if p["component_id"] is not None
+        )
+        result.append({
+            "track_id": track_id,
+            "points": points,
+            "needs_visual_check": needs_check,
+            "overall_trend": overall_trend(
+                [{"volume_mm3": float("nan") if p["volume_mm3"] is None
+                  else p["volume_mm3"]} for p in points]
+            ),
+        })
+    return result
