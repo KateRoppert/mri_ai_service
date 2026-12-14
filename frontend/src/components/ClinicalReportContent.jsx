@@ -9,7 +9,7 @@
 import { useEffect, useState } from 'react';
 import { Table, Space, Spin, Alert, Tag, Tooltip, Row, Col, Statistic, Divider, Collapse, Tabs } from 'antd';
 import { MedicineBoxOutlined, ExperimentOutlined, EnvironmentOutlined } from '@ant-design/icons';
-import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap } from '../services/api';
+import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap, getMsTrackingConfig } from '../services/api';
 import LongitudinalTimeline from './LongitudinalTimeline';
 import LesionTrajectories from './LesionTrajectories';
 
@@ -150,10 +150,27 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
   const [lobarReports, setLobarReports] = useState([]);
   const [lesionStatsReports, setLesionStatsReports] = useState([]);
   const [mcdonaldReports, setMcdonaldReports] = useState([]);
+  // Сколько вкладок динамики показывать. Спрашивается у сервера, потому что
+  // решение принимается ДО запроса траекторий: гадать по ответу поздно.
+  // До ответа считаем, что траекторий нет — безопасное умолчание, при котором
+  // врач видит привычную вкладку, а не пустую новую.
+  const [trackingConfig, setTrackingConfig] = useState(
+    { enabled: false, comparison_mode: false });
   const [loaded, setLoaded] = useState(false);
   // Clinical-only: BIDS subject → real patient id (sub-001 → P000915). Never
   // populated in the Kappa/expert flow, keeping that view anonymous (variant A).
   const [patientMap, setPatientMap] = useState({});
+
+  useEffect(() => {
+    let cancelled = false;
+    getMsTrackingConfig()
+      .then((config) => { if (!cancelled) setTrackingConfig(config); })
+      // Сервер не ответил — остаёмся на попарной динамике. Показать пустую
+      // вкладку траекторий было бы хуже, чем не показать её вовсе.
+      .catch(() => { if (!cancelled) setTrackingConfig(
+        { enabled: false, comparison_mode: false }); });
+    return () => { cancelled = true; };
+  }, []);
 
   // Вкладки блока динамики.
   //
@@ -180,7 +197,8 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
         />
       ),
     };
-    if (type !== 'multiple_sclerosis') return [timeline];
+    // Траектории только для РС: у глио очаг один.
+    if (type !== 'multiple_sclerosis' || !trackingConfig.enabled) return [timeline];
 
     const zonesBySession = Object.fromEntries(
       mcdonaldReports
@@ -188,7 +206,7 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
         .map((r) => [r.session_id, r.lesion_zones_by_label || {}]),
     );
 
-    return [timeline, {
+    const trajectories = {
       key: 'tracks',
       label: 'Траектории очагов',
       children: (
@@ -199,7 +217,25 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
           zonesBySession={zonesBySession}
         />
       ),
-    }];
+    };
+
+    // Три состояния, и каждое осмысленно:
+    //   enabled=false                  — только «Между сессиями» (откат)
+    //   enabled, comparison_mode=false — только «Траектории очагов»
+    //   enabled, comparison_mode=true  — обе вкладки и подпись о расхождении
+    //
+    // Выключение режима сравнения ОБЯЗАНО убирать вкладку, а не только
+    // подпись: иначе врач остаётся с двумя расходящимися выводами и без
+    // единого указания на то, что методы разные.
+    return trackingConfig.comparison_mode ? [timeline, trajectories] : [trajectories];
+  };
+
+  // При единственной вкладке обёртка не нужна: заголовок над одной панелью
+  // ничего не разделяет.
+  const renderDynamics = (patientId, type) => {
+    const tabs = dynamicsTabs(patientId, type);
+    if (tabs.length === 1) return tabs[0].children;
+    return <Tabs size="small" items={tabs} />;
   };
 
   // Kappa source (validation): normalize dsEntityInfo into the same state
@@ -737,10 +773,7 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
             <Divider orientation="left" style={{ fontSize: 14 }}>
               <Space>📈 Динамика между сессиями</Space>
             </Divider>
-            <Tabs
-              size="small"
-              items={dynamicsTabs(patientId, 'multiple_sclerosis')}
-            />
+            {renderDynamics(patientId, 'multiple_sclerosis')}
           </div>
         ))}
       </>
@@ -959,7 +992,7 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
           <Divider orientation="left" style={{ fontSize: 14 }}>
             <Space>📈 Динамика между сессиями</Space>
           </Divider>
-          <Tabs size="small" items={dynamicsTabs(patientId, lesionType)} />
+          {renderDynamics(patientId, lesionType)}
         </div>
       ))}
     </>

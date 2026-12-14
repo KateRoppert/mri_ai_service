@@ -50,6 +50,7 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 import nibabel as nib
 import numpy as np
 
+from vendor.ms_lesion_tracking import lesion_tracking as vendor_lesion_tracking
 from vendor.ms_lesion_tracking.lesion_tracking import (
     MatchConfig, build_tracks_from_matches, get_component_properties,
     match_consecutive_timepoints)
@@ -63,7 +64,10 @@ MIN_LESION_VOLUME_MM3 = 5.0
 # нового поля, воспроизводилась бы без него, и потребитель получил бы ответ без
 # части данных — молча. Поднимать при любом изменении набора полей.
 # Основание то же, что у DIFF_SCHEMA_VERSION в lesion_diff.py.
-TRACKS_SCHEMA_VERSION = "1-tracks"
+TRACKS_SCHEMA_VERSION = "2-baseline"
+
+#: Кэш отпечатка вендоренного файла (см. _vendor_fingerprint).
+_VENDOR_FINGERPRINT: Optional[str] = None
 
 #: События апстрима, означающие, что очага в этой сессии нет. `absent` —
 #: техническая набивка таблицы до появления очага и после его исчезновения;
@@ -93,19 +97,29 @@ def load_component_map(
     zooms = tuple(float(z) for z in np.abs(np.diag(img.affine[:3, :3])))
     voxel_volume_mm3 = float(np.prod(zooms))
 
+    # Сравнение ровно как в `lesion_diff._volume_cm3`: округление до 1e-4 см³,
+    # затем сверка с порогом в см³. Обе вкладки обязаны видеть ОДИН И ТОТ ЖЕ
+    # набор очагов — на этом стоит всё решение о режиме сравнения. Фильтруя по
+    # сырым мм³, мы расходились с дифом в узкой полосе у самой границы: на
+    # вокселе 0.35 мм очаг в 116 вокселей (4.9735 мм³) диф оставлял, а трекинг
+    # выбрасывал, давая вдобавок одностороннюю запись в счётчике расхождений.
+    min_cm3 = min_lesion_volume_mm3 / 1000.0
+    voxel_volume_cm3 = voxel_volume_mm3 / 1000.0
+
     component_map = data.astype(np.int32, copy=True)
     labels = np.unique(component_map)
     for label in labels:
         if label == 0:
             continue
         mask = component_map == label
-        if int(mask.sum()) * voxel_volume_mm3 < min_lesion_volume_mm3:
+        if round(int(mask.sum()) * voxel_volume_cm3, 4) < min_cm3:
             component_map[mask] = 0
 
     return component_map, zooms
 
 
-def overall_trend(points: Sequence[Dict]) -> str:
+def overall_trend(points: Sequence[Dict],
+                  config: Optional[MatchConfig] = None) -> str:
     """Тренд очага по всей истории, а не по последней паре.
 
     НАШЕ правило, не апстримное: `build_tracks_from_matches` выдаёт только
@@ -113,8 +127,12 @@ def overall_trend(points: Sequence[Dict]) -> str:
     `lesion_profile.py`, который мы не вендорим.
 
     Сравнивается первая точка с последней — иначе очаг, выросший и вернувшийся
-    к исходному объёму, числился бы растущим. Порог тот же «И», что у событий:
-    разойдясь, тренд и события противоречили бы друг другу в одной строке.
+    к исходному объёму, числился бы растущим.
+
+    Порог ОБЯЗАН приходить тот же, что считал события: события берут его из
+    `configs/ms_tracking_config.yaml`, и жёстко зашитые здесь апстримные
+    умолчания расходились бы с ними при любой правке конфига — очаг показывался
+    бы «стабилен» в колонке сессии и «рост» в колонке «Итог», в одной строке.
     """
     if len(points) < 2:
         return "single"
@@ -131,7 +149,7 @@ def overall_trend(points: Sequence[Dict]) -> str:
 
     absolute = last - first
     relative = (absolute / first) if first > 0 else 0.0
-    config = MatchConfig()
+    config = config or MatchConfig()
 
     if (absolute >= config.absolute_change_threshold_mm3
             and relative > config.relative_change_threshold):
@@ -173,6 +191,19 @@ def build_tracks(
     """
     config = config or MatchConfig()
     timepoints = [session_id for session_id, _ in sessions]
+
+    # Один человек в двух датасетах Kappa — это два разных sub-XXX (KI-084), и
+    # оба могут дать `ses-001`. Карты меток хранятся по идентификатору сессии,
+    # поэтому вторая молча затёрла бы первую: колонка сессии задвоилась бы, а
+    # снимок сравнился сам с собой и дал ложный «стабилен». Падаем громко —
+    # разрешать такой вход нечем, выбор нужной сессии не наш.
+    duplicates = {s for s in timepoints if timepoints.count(s) > 1}
+    if duplicates:
+        raise ValueError(
+            f"Идентификаторы сессий повторяются: {sorted(duplicates)} — "
+            f"вероятно, один пациент в нескольких датасетах Kappa (KI-084). "
+            f"Траектории по такому входу были бы бессмысленны."
+        )
 
     # Меньше двух сессий — траекторий нет вообще, и это не то же самое, что
     # «очаг увиден однажды». Событие `new` значит «появился по сравнению с
@@ -233,7 +264,8 @@ def build_tracks(
 
     return {
         "sessions": timepoints,
-        "tracks": _tracks_from_long_table(long_table, flagged_nodes),
+        "tracks": _tracks_from_long_table(
+            long_table, flagged_nodes, config, baseline_session=timepoints[0]),
     }
 
 
@@ -256,12 +288,21 @@ def _flagged_nodes(matches, timepoint_a: str, timepoint_b: str) -> set:
     return nodes
 
 
-def _tracks_from_long_table(long_table, flagged_nodes: set) -> List[Dict]:
+def _tracks_from_long_table(long_table, flagged_nodes: set,
+                            config: Optional[MatchConfig] = None,
+                            baseline_session: Optional[str] = None) -> List[Dict]:
     """Длинная таблица апстрима → список треков для API.
 
     Строки с событием `absent` отбрасываются: это набивка таблицы до появления
     очага и после его исчезновения, а не часть траектории. `disappeared`
     остаётся — это содержательное событие, и у него объёма нет.
+
+    В ПЕРВОЙ сессии отрезка событие заменяется на `baseline`. Апстрим начинает
+    свой цикл с `previous_exists = False`, поэтому первая колонка у него всегда
+    сплошь `new` — но «новый» означает «появился по сравнению с предыдущим
+    снимком», а предыдущего в отрезке нет. Соседняя вкладка в этом месте честно
+    не показывает ничего, и красная метка у каждого очага самой ранней сессии
+    вводила бы врача в заблуждение на первом же взгляде.
     """
     if long_table is None or getattr(long_table, "empty", True):
         return []
@@ -270,8 +311,12 @@ def _tracks_from_long_table(long_table, flagged_nodes: set) -> List[Dict]:
     for _, row in long_table.iterrows():
         if row["event"] == _PADDING_EVENT:
             continue
+        session_id = str(row["timepoint"])
+        event = str(row["event"])
+        if session_id == baseline_session and event == "new":
+            event = "baseline"
         tracks.setdefault(str(row["global_lesion_id"]), []).append({
-            "session_id": str(row["timepoint"]),
+            "session_id": session_id,
             "component_id": (None if row["component_id"] is None
                              or (isinstance(row["component_id"], float)
                                  and math.isnan(row["component_id"]))
@@ -279,7 +324,7 @@ def _tracks_from_long_table(long_table, flagged_nodes: set) -> List[Dict]:
             "volume_mm3": (None if isinstance(row["volume_mm3"], float)
                            and math.isnan(row["volume_mm3"])
                            else round(float(row["volume_mm3"]), 2)),
-            "event": str(row["event"]),
+            "event": event,
         })
 
     result = []
@@ -294,7 +339,8 @@ def _tracks_from_long_table(long_table, flagged_nodes: set) -> List[Dict]:
             "needs_visual_check": needs_check,
             "overall_trend": overall_trend(
                 [{"volume_mm3": float("nan") if p["volume_mm3"] is None
-                  else p["volume_mm3"]} for p in points]
+                  else p["volume_mm3"]} for p in points],
+                config,
             ),
         })
     return result
@@ -338,6 +384,25 @@ def build_tracks_over_segments(
     return {"sessions": sessions, "tracks": tracks}
 
 
+def _vendor_fingerprint() -> str:
+    """Отпечаток вендоренного алгоритма — часть ключа кэша.
+
+    Версия схемы описывает только НАБОР ПОЛЕЙ, а обновление файла из апстрима
+    (PROVENANCE.md и CLAUDE.md считают его поддерживаемой операцией) меняет
+    результат, полей не трогая. Без отпечатка старые записи кэша отдавались бы
+    от другого алгоритма — молча.
+
+    Считается один раз за процесс: файл вендора в рантайме не меняется, а
+    хэшировать 30 КБ на каждый запрос незачем.
+    """
+    global _VENDOR_FINGERPRINT
+    if _VENDOR_FINGERPRINT is None:
+        source = Path(vendor_lesion_tracking.__file__)
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        _VENDOR_FINGERPRINT = digest[:16]
+    return _VENDOR_FINGERPRINT
+
+
 def _tracks_cache_key(
     patient_id: str,
     segments: Sequence[Sequence[Tuple[str, Path]]],
@@ -351,7 +416,7 @@ def _tracks_cache_key(
     забракованная пара меняет разбиение, а значит и сами треки.
     """
     parts = [f"patient={patient_id}", f"schema={TRACKS_SCHEMA_VERSION}",
-             f"min={min_lesion_volume_mm3}"]
+             f"vendor={_vendor_fingerprint()}", f"min={min_lesion_volume_mm3}"]
     for field in sorted(MatchConfig.__dataclass_fields__):
         parts.append(f"{field}={getattr(config, field)}")
     for index, segment in enumerate(segments):

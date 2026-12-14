@@ -22,6 +22,8 @@ const EVENT = {
   growing: { label: 'растёт', color: 'volcano' },
   shrinking: { label: 'уменьшается', color: 'green' },
   stable: { label: 'стабилен', color: 'default' },
+  // Первая сессия отрезка: сравнивать не с чем, «новый» был бы неправдой.
+  baseline: { label: 'исходный', color: 'default' },
   disappeared: { label: 'исчез', color: 'blue' },
 };
 
@@ -83,13 +85,41 @@ const LesionTrajectories = ({ patientId, lesionType = 'multiple_sclerosis',
 
   if (loading) return <Spin />;
   if (error) return <Alert type="error" showIcon message={error} />;
+
+  const unreliable = data?.unreliable_pairs || [];
+
+  // Предупреждение о несовмещённых снимках идёт ПЕРЕД пустым состоянием.
+  // Иначе у пациента с четырьмя размеченными сессиями, где все пары
+  // забракованы, врач читал бы «нужно не меньше двух сессий» — то есть «данных
+  // нет» вместо «ваши снимки не совмещены». Второе действенно (перепрогнать
+  // предобработку, проверить охват), первое нет.
+  const misalignment = unreliable.length > 0 && (
+    <Alert
+      type="warning"
+      showIcon
+      style={{ marginBottom: 12 }}
+      message={'Снимки соседних сессий не совмещены: '
+        + `${unreliable.join(', ')}. `
+        + 'Через такой перерыв траектория не прослеживается: очаг до и после '
+        + 'него показан как два разных, а если перерыв пришёлся на последнюю '
+        + 'сессию, её очаги в таблицу не попадут.'}
+    />
+  );
+
   if (!data || !(data.tracks || []).length) {
     return (
-      <Alert
-        type="info"
-        showIcon
-        message="Траекторий нет: для сравнения нужно не меньше двух сессий с готовой сегментацией."
-      />
+      <>
+        {misalignment}
+        <Alert
+          type="info"
+          showIcon
+          message={unreliable.length > 0
+            ? 'Траекторий нет: ни одну пару сессий не удалось сопоставить — '
+              + 'снимки не совмещены между собой.'
+            : 'Траекторий нет: для сравнения нужно не меньше двух сессий с '
+              + 'готовой сегментацией.'}
+        />
+      </>
     );
   }
 
@@ -167,17 +197,7 @@ const LesionTrajectories = ({ patientId, lesionType = 'multiple_sclerosis',
 
   return (
     <>
-      {(data.unreliable_pairs || []).length > 0 && (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message={'Снимки соседних сессий не совмещены: '
-            + `${data.unreliable_pairs.join(', ')}. `
-            + 'Через эти пары траектории не прослеживаются — очаг до и после '
-            + 'такого перерыва показан как два разных.'}
-        />
-      )}
+      {misalignment}
 
       <Table
         size="small"

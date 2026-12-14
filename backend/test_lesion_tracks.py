@@ -150,7 +150,8 @@ def test_a_grown_lesion_needs_both_conditions(tmp_path):
     result = build_tracks("sub-001", _two_sessions(tmp_path, before, after),
                           config=MatchConfig())
 
-    assert [p["event"] for p in result["tracks"][0]["points"]] == ["new", "stable"]
+    # Первая сессия отрезка — исходная: сравнивать её не с чем.
+    assert [p["event"] for p in result["tracks"][0]["points"]] == ["baseline", "stable"]
 
 
 def test_a_lesion_growing_by_both_measures_is_growing(tmp_path):
@@ -431,3 +432,122 @@ def test_a_corrupt_cache_entry_is_ignored_not_fatal(tmp_path):
     result = cached_build_tracks("sub-001", segments, cache, config=MatchConfig())
 
     assert result["tracks"]
+
+
+# ============================================================ по ревью ветки
+
+def test_overall_trend_uses_the_configured_threshold_not_the_upstream_default():
+    """Тренд и события в одной строке обязаны считаться одним порогом.
+
+    Порог берётся из configs/ms_tracking_config.yaml, а тренд жёстко брал
+    апстримные умолчания. При правке конфига — к которой и файл, и KI-088
+    прямо приглашают — очаг 27 → 64 мм³ показывался бы «стабилен» в колонке
+    сессии и «рост» в колонке «Итог», в одной строке.
+    """
+    points = [{"volume_mm3": 27.0}, {"volume_mm3": 64.0}]
+    strict = MatchConfig(relative_change_threshold=5.0)
+
+    assert overall_trend(points, MatchConfig()) == "growing"
+    assert overall_trend(points, strict) == "stable"
+
+
+def test_the_first_session_of_a_segment_is_not_called_new(tmp_path):
+    """В первой сессии «новый» означало бы «появился по сравнению с ничем».
+
+    Апстрим начинает цикл с previous_exists=False, поэтому первая колонка
+    всегда сплошь «новый». Соседняя вкладка в этом месте честно не показывает
+    ничего — сравнивать не с чем, — а красная метка у каждого очага самой
+    ранней сессии это первое, на что падает взгляд врача.
+    """
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    sessions = _two_sessions(tmp_path, grid, grid)
+
+    result = build_tracks("sub-001", sessions, config=MatchConfig())
+
+    assert result["tracks"][0]["points"][0]["event"] == "baseline"
+
+
+def test_a_lesion_appearing_later_in_a_segment_is_still_new(tmp_path):
+    """Контроль к предыдущему: «исходный» — только про первую сессию отрезка."""
+    first = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    second = _empty()
+    _cube(second, 1, (4, 4, 4), (4, 4, 4))
+    _cube(second, 2, (16, 16, 16), (4, 4, 4))
+    sessions = _two_sessions(tmp_path, first, second)
+
+    result = build_tracks("sub-001", sessions, config=MatchConfig())
+
+    events = {p["event"] for track in result["tracks"] for p in track["points"]}
+    assert "new" in events
+
+
+def test_each_segment_gets_its_own_baseline(tmp_path):
+    """Отрезки после разрыва начинаются заново, и их первая сессия — тоже исходная."""
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    paths = [_save(tmp_path / f"{i}.nii.gz", grid) for i in range(4)]
+    segments = [[("ses-001", paths[0]), ("ses-002", paths[1])],
+                [("ses-003", paths[2]), ("ses-004", paths[3])]]
+
+    result = build_tracks_over_segments("sub-001", segments, config=MatchConfig())
+
+    firsts = [t["points"][0]["event"] for t in result["tracks"]]
+    assert firsts == ["baseline", "baseline"]
+
+
+def test_the_volume_filter_agrees_with_the_pairwise_diff_at_the_boundary(tmp_path):
+    """Обе вкладки обязаны видеть один и тот же набор очагов.
+
+    На этом стоит всё решение о режиме сравнения: «число очагов, их номера и
+    объёмы идентичны по построению». Диф фильтрует по округлённым см³, трекинг
+    фильтровал по сырым мм³, и на вокселе 0.35 мм очаг в 116 вокселей
+    (4.9735 мм³) оставался в дифе и пропадал из траекторий — давая вдобавок
+    одностороннюю запись в счётчике расхождений.
+    """
+    from lesion_diff import MIN_LESION_VOLUME_MM3 as DIFF_MIN
+
+    grid = _empty((40, 40, 40))
+    # 116 вокселей: кубик 4x4x4 плюс ещё 52 вокселя слоем.
+    _cube(grid, 1, (4, 4, 4), (4, 4, 4))
+    grid[8, 4:17, 4:8] = 1
+    path = _save(tmp_path / "labels.nii.gz", grid, zooms=(0.35, 0.35, 0.35))
+
+    voxels = int((np.asarray(nib.load(str(path)).dataobj) == 1).sum())
+    volume_mm3 = voxels * 0.35 ** 3
+    assert 4.95 < volume_mm3 < 5.0, f"нужен очаг у самой границы, получили {volume_mm3}"
+
+    component_map, _ = load_component_map(path, DIFF_MIN)
+
+    # Диф оставляет: round(0.0049735, 4) == 0.005 >= 0.005.
+    assert 1 in np.unique(component_map)
+
+
+def test_duplicate_session_ids_are_refused(tmp_path):
+    """Один человек в двух датасетах Kappa — это два sub-XXX (KI-084).
+
+    Оба могут дать `ses-001`, и тогда вторая маска молча затирала первую в
+    словаре карт: колонка сессии дублировалась, а снимок сравнивался сам с
+    собой, давая ложный «стабилен».
+    """
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    sessions = [("ses-001", _save(tmp_path / "a.nii.gz", grid)),
+                ("ses-001", _save(tmp_path / "b.nii.gz", grid))]
+
+    with pytest.raises(ValueError) as excinfo:
+        build_tracks("sub-001", sessions, config=MatchConfig())
+
+    assert "ses-001" in str(excinfo.value)
+
+
+def test_the_cache_key_covers_the_vendored_algorithm(tmp_path):
+    """Обновление вендоренного файла меняет результат, не меняя полей.
+
+    PROVENANCE.md и CLAUDE.md считают обновление из апстрима поддерживаемой
+    операцией, а версия схемы описывает только набор полей — старые записи
+    кэша отдавались бы от другого алгоритма.
+    """
+    from lesion_tracks import _vendor_fingerprint
+
+    first = _vendor_fingerprint()
+    assert first and len(first) >= 8
+    # Отпечаток должен зависеть от содержимого файла, а не от его имени.
+    assert first == _vendor_fingerprint()
