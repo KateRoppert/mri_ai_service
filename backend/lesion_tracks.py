@@ -39,10 +39,13 @@ MIN_LESION_VOLUME_MM3 намеренно дублирует значение в 
 согласии — за этим следят тесты.
 """
 
+import hashlib
+import json
 import logging
 import math
+import os
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import nibabel as nib
 import numpy as np
@@ -294,4 +297,113 @@ def _tracks_from_long_table(long_table, flagged_nodes: set) -> List[Dict]:
                   else p["volume_mm3"]} for p in points]
             ),
         })
+    return result
+
+
+def build_tracks_over_segments(
+    patient_id: str,
+    segments: Sequence[Sequence[Tuple[str, Path]]],
+    *,
+    config: Optional[MatchConfig] = None,
+    min_lesion_volume_mm3: float = MIN_LESION_VOLUME_MM3,
+) -> Dict:
+    """Треки по истории, разрезанной на доверенные отрезки.
+
+    ЗАЧЕМ РЕЗАТЬ. Защита по со-регистрации бракует ОТДЕЛЬНУЮ ПАРУ сессий, а
+    трек тянется через всю историю и утверждает, что это один и тот же очаг.
+    Перешагнув забракованную пару, он утверждал бы тождество через границу,
+    где снимки заведомо не совмещены, то есть выдавал бы догадку за
+    наблюдение. Поэтому история разрезается по недоверенным парам, и треки
+    строятся внутри каждого отрезка отдельно.
+
+    Идентификаторы сквозные: каждый отрезок считается своим вызовом и
+    нумеруется с единицы, поэтому без перенумерации два разных очага получили
+    бы один идентификатор и слились бы во вкладке в одну строку.
+
+    Args:
+        segments: отрезки истории, внутри каждого сессии идут по времени.
+    """
+    tracks: List[Dict] = []
+    sessions: List[str] = []
+
+    for segment in segments:
+        result = build_tracks(patient_id, segment, config=config,
+                              min_lesion_volume_mm3=min_lesion_volume_mm3)
+        sessions.extend(result["sessions"])
+        tracks.extend(result["tracks"])
+
+    for index, track in enumerate(tracks, start=1):
+        track["track_id"] = f"{patient_id}_L{index:04d}"
+
+    return {"sessions": sessions, "tracks": tracks}
+
+
+def _tracks_cache_key(
+    patient_id: str,
+    segments: Sequence[Sequence[Tuple[str, Path]]],
+    config: MatchConfig,
+    min_lesion_volume_mm3: float,
+) -> str:
+    """Ключ кэша по файлам масок, границам отрезков и порогам.
+
+    Включает mtime каждой маски, поэтому пересохранение маски экспертом
+    обесценивает запись само, без явной чистки. Границы отрезков тоже в ключе:
+    забракованная пара меняет разбиение, а значит и сами треки.
+    """
+    parts = [f"patient={patient_id}", f"schema={TRACKS_SCHEMA_VERSION}",
+             f"min={min_lesion_volume_mm3}"]
+    for field in sorted(MatchConfig.__dataclass_fields__):
+        parts.append(f"{field}={getattr(config, field)}")
+    for index, segment in enumerate(segments):
+        parts.append(f"segment={index}")
+        for session_id, path in segment:
+            stat = Path(path).stat()
+            parts.append(f"{session_id}:{path}:{stat.st_mtime_ns}:{stat.st_size}")
+
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def cached_build_tracks(
+    patient_id: str,
+    segments: Sequence[Sequence[Tuple[str, Path]]],
+    cache_dir: Union[str, Path],
+    *,
+    config: Optional[MatchConfig] = None,
+    min_lesion_volume_mm3: float = MIN_LESION_VOLUME_MM3,
+) -> Dict:
+    """`build_tracks_over_segments` с постоянным JSON-кэшем.
+
+    Результат детерминирован при тех же файлах и порогах, а считается
+    секундами: загрузка полноразмерных масок плюс попарные расстояния по
+    поверхностям. Без кэша каждое открытие клинического отчёта пересчитывало
+    бы всю историю пациента заново.
+
+    Запись атомарна (временный файл плюс `os.replace`), поэтому
+    одновременный читатель никогда не видит половину файла. Битая запись
+    игнорируется с предупреждением: это повод пересчитать, а не уронить отчёт.
+    """
+    config = config or MatchConfig()
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    key = _tracks_cache_key(patient_id, segments, config, min_lesion_volume_mm3)
+    cache_file = cache_dir / f"{key}.json"
+
+    if cache_file.exists():
+        try:
+            return json.loads(cache_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning("Битая запись кэша треков %s: %s", cache_file.name, exc)
+
+    result = build_tracks_over_segments(
+        patient_id, segments, config=config,
+        min_lesion_volume_mm3=min_lesion_volume_mm3)
+
+    tmp_file = cache_file.with_suffix(".json.tmp")
+    try:
+        tmp_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_file, cache_file)
+    except OSError as exc:
+        # Сбой записи кэша не должен ломать запрос — только лог.
+        logger.warning("Не удалось записать кэш треков %s: %s", cache_file.name, exc)
     return result
