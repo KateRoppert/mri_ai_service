@@ -158,6 +158,15 @@ export const getValidationErrors = async (runId) => {
  * У глиобластомы очаг один, поэтому мерой изменения служит объём по
  * клиническим классам, а не сопоставление отдельных очагов, как у МС.
  */
+// Сквозные траектории очагов РС: строка на очаг, а не на пару сессий.
+// Второй метод динамики рядом с getLongitudinalDiff, который остаётся как был.
+export const getLesionTracks = async (patientId, lesionType = 'multiple_sclerosis', runId = null) => {
+  const response = await apiClient.get(`/longitudinal/${patientId}/tracks`, {
+    params: { lesion_type: lesionType, ...(runId ? { run_id: runId } : {}) },
+  });
+  return response.data;
+};
+
 export const getLongitudinalVolumeDiff = async (patientId, lesionType = 'glioblastoma', runId = null) => {
   const response = await apiClient.get(`/longitudinal/${patientId}/volume-diff`, {
     params: { lesion_type: lesionType, ...(runId ? { run_id: runId } : {}) },
@@ -598,6 +607,7 @@ export default {
   getLesionStatsReports,
   getLongitudinalReport,
   getLongitudinalDiff,
+  getLesionTracks,
   getNIfTIFiles,
   getNIfTIFileUrl,
   getLesionTypes,
