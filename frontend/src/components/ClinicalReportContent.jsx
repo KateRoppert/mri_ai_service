@@ -7,10 +7,11 @@
  * Секция 3: Анатомическая локализация по долям мозга
  */
 import { useEffect, useState } from 'react';
-import { Table, Space, Spin, Alert, Tag, Tooltip, Row, Col, Statistic, Divider, Collapse } from 'antd';
+import { Table, Space, Spin, Alert, Tag, Tooltip, Row, Col, Statistic, Divider, Collapse, Tabs } from 'antd';
 import { MedicineBoxOutlined, ExperimentOutlined, EnvironmentOutlined } from '@ant-design/icons';
 import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap } from '../services/api';
 import LongitudinalTimeline from './LongitudinalTimeline';
+import LesionTrajectories from './LesionTrajectories';
 
 // Sort report blocks by patient, then session (chronological — ses-001
 // is earliest). Critical for MS where session order carries meaning.
@@ -115,6 +116,9 @@ const normalizeKappaEntity = (info) => {
         session_id,
         total_lesion_count: info.mcdonald_report.total_lesion_count,
         zones: info.mcdonald_report.zones || {},
+        // Номер очага -> зона. По этому же номеру к очагу привязывается
+        // траектория: обе стороны читают карту меток Этапа 08.
+        lesion_zones_by_label: info.mcdonald_report.lesion_zones_by_label || {},
       }]
     : [];
 
@@ -150,6 +154,53 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
   // Clinical-only: BIDS subject → real patient id (sub-001 → P000915). Never
   // populated in the Kappa/expert flow, keeping that view anonymous (variant A).
   const [patientMap, setPatientMap] = useState({});
+
+  // Вкладки блока динамики.
+  //
+  // Старая таблица («Между сессиями») остаётся как была и считается прежним
+  // методом; вторая вкладка — сквозные траектории очагов по методу коллеги.
+  // Два метода сопоставляют очаги по-разному и местами расходятся в выводах;
+  // расхождение подписано внутри второй вкладки.
+  //
+  // Траектории только для РС: у глио очаг один, и динамика там измеряется
+  // объёмами по клиническим классам, а не сопоставлением отдельных очагов.
+  //
+  // Зоны McDonald передаются сюда по номеру очага. Соединение возможно только
+  // потому, что обе стороны читают одну карту меток Этапа 08 и очаги заново не
+  // размечают.
+  const dynamicsTabs = (patientId, type) => {
+    const timeline = {
+      key: 'pairs',
+      label: 'Между сессиями',
+      children: (
+        <LongitudinalTimeline
+          patientId={patientId}
+          lesionType={type}
+          runId={runId}
+        />
+      ),
+    };
+    if (type !== 'multiple_sclerosis') return [timeline];
+
+    const zonesBySession = Object.fromEntries(
+      mcdonaldReports
+        .filter((r) => r.patient_id === patientId)
+        .map((r) => [r.session_id, r.lesion_zones_by_label || {}]),
+    );
+
+    return [timeline, {
+      key: 'tracks',
+      label: 'Траектории очагов',
+      children: (
+        <LesionTrajectories
+          patientId={patientId}
+          lesionType={type}
+          runId={runId}
+          zonesBySession={zonesBySession}
+        />
+      ),
+    }];
+  };
 
   // Kappa source (validation): normalize dsEntityInfo into the same state
   // shapes the local API produces, then the shared render handles it.
@@ -686,7 +737,10 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
             <Divider orientation="left" style={{ fontSize: 14 }}>
               <Space>📈 Динамика между сессиями</Space>
             </Divider>
-            <LongitudinalTimeline patientId={patientId} lesionType="multiple_sclerosis" runId={runId} />
+            <Tabs
+              size="small"
+              items={dynamicsTabs(patientId, 'multiple_sclerosis')}
+            />
           </div>
         ))}
       </>
@@ -905,11 +959,7 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
           <Divider orientation="left" style={{ fontSize: 14 }}>
             <Space>📈 Динамика между сессиями</Space>
           </Divider>
-          <LongitudinalTimeline
-            patientId={patientId}
-            lesionType={lesionType}
-            runId={runId}
-          />
+          <Tabs size="small" items={dynamicsTabs(patientId, lesionType)} />
         </div>
       ))}
     </>
