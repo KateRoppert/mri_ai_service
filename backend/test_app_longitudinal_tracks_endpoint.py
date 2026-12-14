@@ -270,3 +270,81 @@ def test_a_shrinking_lesion_shows_up_as_a_new_category_not_a_conflict():
     assert divergence["new_category_count"] == 1
     assert divergence["conflict_count"] == 0
     assert divergence["new_categories"][0]["new_event"] == "shrinking"
+
+
+# ============================================================ по ревью ветки
+
+def test_a_broken_match_section_disables_the_tab_instead_of_500():
+    """Фейл-сейф обещан для всего конфига, а не только для битого YAML.
+
+    Опечатка в ключе под `match:` уходила в MatchConfig(**...) → TypeError, а
+    `min_lesion_volume_mm3: null` → float(None), и оба вылетали пятисоткой
+    вместо чистого «вкладки нет». Попарная динамика при этом работает.
+    """
+    broken = _config()
+    broken["match"]["centroid_treshold_mm"] = 3.0  # опечатка
+
+    assert _get(_two_records(), config=broken).status_code == 404
+
+
+def test_a_null_threshold_disables_the_tab_instead_of_500():
+    broken = _config()
+    broken["min_lesion_volume_mm3"] = None
+
+    assert _get(_two_records(), config=broken).status_code == 404
+
+
+def test_the_divergence_compares_like_with_like():
+    """Оба метода обязаны фильтровать очаги одним порогом.
+
+    Диф звался без min_lesion_volume_mm3 и всегда брал зашитые 5.0, тогда как
+    трекинг брал значение из конфига. Спецификация прямо допускает прогон «как
+    в апстриме» с нулевым порогом — и тогда счётчик расхождений раздулся бы,
+    сравнивая разные наборы очагов.
+    """
+    seen = {}
+
+    def _fake_diff(prev, curr, cache_dir, **kwargs):
+        seen.update(kwargs)
+        return {"new_count": 0, "growing_count": 0, "stable_count": 1,
+                "resolved_count": 0, "lesions": [{"label": 1, "status": "stable"}]}
+
+    config = _config()
+    config["min_lesion_volume_mm3"] = 0.0
+
+    stack = _patches(_two_records(), config=config)
+    stack = [p for p in stack if "cached_compare_labeled_masks" not in str(p)]
+    stack.append(patch("app.cached_compare_labeled_masks", side_effect=_fake_diff))
+    for p in stack:
+        p.start()
+    try:
+        response = client.get(URL)
+    finally:
+        for p in stack:
+            p.stop()
+
+    assert response.status_code == 200
+    assert seen.get("min_lesion_volume_mm3") == 0.0
+
+
+def test_the_config_endpoint_reports_both_keys():
+    """Фронт решает число вкладок до запроса траекторий.
+
+    Без этого `comparison_mode: false` не схлопывал вкладки, а лишь убирал
+    подпись — то есть оставлял врачу два расходящихся вывода БЕЗ объяснения,
+    ровно анти-цель спецификации. А `enabled: false` оставлял вкладку с
+    сообщением «нужно не меньше двух сессий», что про данные пациента неправда.
+    """
+    with patch("app.load_tracking_config",
+               return_value=_config(enabled=True, comparison_mode=False)):
+        body = client.get("/api/ms-tracking-config").json()
+
+    assert body == {"enabled": True, "comparison_mode": False}
+
+
+def test_the_config_endpoint_reports_disabled():
+    with patch("app.load_tracking_config", return_value={"enabled": False}):
+        body = client.get("/api/ms-tracking-config").json()
+
+    assert body["enabled"] is False
+    assert body["comparison_mode"] is False

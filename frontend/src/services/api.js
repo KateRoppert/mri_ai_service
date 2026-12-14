@@ -158,6 +158,14 @@ export const getValidationErrors = async (runId) => {
  * У глиобластомы очаг один, поэтому мерой изменения служит объём по
  * клиническим классам, а не сопоставление отдельных очагов, как у МС.
  */
+// Сколько вкладок динамики показывать. Интерфейс обязан знать это ДО запроса
+// траекторий: иначе выключение режима сравнения убирало бы только подпись,
+// оставляя врачу две расходящиеся вкладки без объяснения.
+export const getMsTrackingConfig = async () => {
+  const response = await apiClient.get('/ms-tracking-config');
+  return response.data;
+};
+
 // Сквозные траектории очагов РС: строка на очаг, а не на пару сессий.
 // Второй метод динамики рядом с getLongitudinalDiff, который остаётся как был.
 export const getLesionTracks = async (patientId, lesionType = 'multiple_sclerosis', runId = null) => {
@@ -608,6 +616,7 @@ export default {
   getLongitudinalReport,
   getLongitudinalDiff,
   getLesionTracks,
+  getMsTrackingConfig,
   getNIfTIFiles,
   getNIfTIFileUrl,
   getLesionTypes,

@@ -2309,6 +2309,31 @@ def load_tracking_config() -> dict:
     return config if isinstance(config, dict) else {"enabled": False}
 
 
+@app.get("/api/ms-tracking-config")
+async def get_ms_tracking_config():
+    """
+    Состояние вкладки траекторий: сколько вкладок показывать.
+
+    Интерфейс обязан знать это ДО запроса траекторий. Иначе
+    `comparison_mode: false` не схлопывал вкладки, а лишь убирал подпись под
+    таблицей — то есть оставлял врачу два расходящихся вывода БЕЗ объяснения,
+    ровно ту анти-цель, ради которой режим и вводился. А `enabled: false`
+    оставлял вкладку на месте с сообщением «нужно не меньше двух сессий»,
+    которое про данные пациента неправда.
+
+    Три состояния, каждое осмысленно:
+        enabled=false                        — только «Между сессиями» (откат)
+        enabled, comparison_mode=false       — только «Траектории очагов»
+        enabled, comparison_mode=true        — обе вкладки и подпись
+    """
+    config = load_tracking_config()
+    enabled = bool(config.get("enabled"))
+    return {
+        "enabled": enabled,
+        "comparison_mode": enabled and bool(config.get("comparison_mode")),
+    }
+
+
 @app.get("/api/longitudinal/{patient_id}/tracks",
          response_model=LongitudinalTracksResponse)
 async def get_longitudinal_tracks(
@@ -2403,8 +2428,17 @@ async def get_longitudinal_tracks(
                 segments.append([])
         segments[-1].append((session, label_path))
 
-    match_config = MatchConfig(**(config.get("match") or {}))
-    min_volume = float(config.get("min_lesion_volume_mm3", 5.0))
+    # Разбор порогов — под тем же фейл-сейфом, что и чтение файла: опечатка в
+    # ключе под `match:` или `min_lesion_volume_mm3: null` иначе вылетали
+    # пятисоткой вместо обещанного «вкладки нет». Попарная динамика при этом
+    # продолжает работать, а правка конфига подхватится без перезапуска.
+    try:
+        match_config = MatchConfig(**(config.get("match") or {}))
+        min_volume = float(config.get("min_lesion_volume_mm3", 5.0))
+    except (TypeError, ValueError) as exc:
+        logger.warning(f"Конфиг трекинга не разбирается ({exc}) — вкладка выключена")
+        raise HTTPException(
+            status_code=404, detail="Lesion tracking config is invalid") from exc
 
     # Расчёт упирается в CPU (полноразмерные маски плюс попарные расстояния по
     # поверхностям), поэтому уводится в поток, чтобы не блокировать цикл
@@ -2417,7 +2451,8 @@ async def get_longitudinal_tracks(
     divergence = []
     if config.get("comparison_mode"):
         divergence = await asyncio.to_thread(
-            _tracks_divergence, patient_id, sessions, unreliable_pairs, tracks)
+            _tracks_divergence, patient_id, sessions, unreliable_pairs, tracks,
+            min_volume)
 
     return LongitudinalTracksResponse(
         patient_id=patient_id,
@@ -2434,11 +2469,17 @@ async def get_longitudinal_tracks(
     )
 
 
-def _tracks_divergence(patient_id, sessions, unreliable_pairs, tracks):
+def _tracks_divergence(patient_id, sessions, unreliable_pairs, tracks,
+                       min_lesion_volume_mm3=5.0):
     """Расхождение двух методов по каждой доверенной паре соседних сессий.
 
     Забракованные пары пропускаются: там попарный диф сам не считает, и
     сравнивать было бы не с чем.
+
+    Порог очага передаётся в диф явно: иначе он брал бы зашитые 5.0, пока
+    трекинг берёт значение из конфига, и счётчик расхождений сравнивал бы
+    РАЗНЫЕ наборы очагов. Спецификация прямо допускает прогон с нулевым
+    порогом «как в апстриме» — там расхождение раздулось бы на ровном месте.
     """
     diff_config_path = (Path(__file__).parent.parent / "configs"
                         / "ms_longitudinal_config.yaml")
@@ -2459,6 +2500,7 @@ def _tracks_divergence(patient_id, sessions, unreliable_pairs, tracks):
                 growth_threshold_absolute_cm3=diff_config.get(
                     "growth_threshold_absolute_cm3", 0.03),
                 dilation_voxels=diff_config.get("dilation_voxels", 1),
+                min_lesion_volume_mm3=min_lesion_volume_mm3,
             )
         except ValueError as exc:
             logger.warning(
