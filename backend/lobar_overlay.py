@@ -7,7 +7,8 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
-from scipy.ndimage import affine_transform
+
+from scripts.atlas_resample import labels_on_grid, same_grid
 
 OUTSIDE_ATLAS_INDEX = 7
 
@@ -71,15 +72,17 @@ def _atlas_on_grid(atlas_path, _atlas_mtime, mapping_path, _mapping_mtime,
         image = nib.load(atlas_path)
         regions = np.asarray(image.dataobj)
         affine = np.reshape(affine_values, (4, 4))
-        if regions.shape != shape or not np.allclose(image.affine, affine):
-            transform = np.linalg.solve(image.affine, affine)
-            regions = affine_transform(
-                regions, transform[:3, :3], offset=transform[:3, 3],
-                output_shape=shape, order=0, mode="constant", cval=0,
-            )
+        if not same_grid(regions.shape, image.affine, shape, affine):
+            regions = labels_on_grid(regions, image.affine, shape, affine)
         labels = collapse_to_lobes(regions, load_lobe_mapping(mapping_path)["region_to_lobe"])
     labels.setflags(write=False)
     return labels
+
+
+def legacy_report_grid_is_compatible(atlas_path: Path, mask_path: Path) -> bool:
+    """Old reports resampled only on shape changes, not on equal-shape shifts."""
+    atlas, mask = nib.load(atlas_path), nib.load(mask_path)
+    return atlas.shape != mask.shape or same_grid(atlas.shape, atlas.affine, mask.shape, mask.affine)
 
 
 def nifti_bytes(labels: np.ndarray, affine: np.ndarray) -> bytes:

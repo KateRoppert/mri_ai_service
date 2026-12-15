@@ -17,6 +17,19 @@ from scipy.ndimage import affine_transform
 logger = logging.getLogger(__name__)
 
 
+def same_grid(shape, affine, target_shape, target_affine) -> bool:
+    return shape == target_shape and np.allclose(affine, target_affine)
+
+
+def labels_on_grid(labels, affine, target_shape, target_affine) -> np.ndarray:
+    # atlas_voxel = inv(atlas_affine) @ target_affine @ target_voxel
+    transform = np.linalg.inv(affine) @ target_affine
+    return affine_transform(
+        labels, transform[:3, :3], offset=transform[:3, 3],
+        output_shape=target_shape, order=0, mode="constant", cval=0,
+    )
+
+
 def resample_to_grid(
     atlas_path: Path,
     target_affine: np.ndarray,
@@ -36,22 +49,7 @@ def resample_to_grid(
     try:
         atlas_nii = nib.load(str(atlas_path))
         atlas_data = np.asarray(atlas_nii.dataobj).astype(np.float64)
-        atlas_affine = atlas_nii.affine
-
-        # Combined: atlas_voxel = inv(atlas_affine) @ target_affine @ target_voxel
-        transform = np.linalg.inv(atlas_affine) @ target_affine
-        matrix = transform[:3, :3]
-        offset = transform[:3, 3]
-
-        resampled = affine_transform(
-            atlas_data,
-            matrix,
-            offset=offset,
-            output_shape=target_shape,
-            order=0,  # nearest-neighbor
-            mode='constant',
-            cval=0,
-        )
+        resampled = labels_on_grid(atlas_data, atlas_nii.affine, target_shape, target_affine)
         return resampled.astype(int)
 
     except Exception as e:

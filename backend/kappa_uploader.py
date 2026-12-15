@@ -1077,6 +1077,10 @@ class KappaUploader:
                         for lobe_id, lobe_data in lr.get("lobes", {}).items()
                     },
                 }
+                if lr.get("atlas_grid_checked") is True:
+                    info["lobar_report"]["atlas_grid_checked"] = True
+                if lr.get("lesion_basis") == "tumor_core":
+                    info["lobar_report"]["lesion_basis"] = "tumor_core"
             except Exception as e:
                 logger.warning("Failed to read lobar report: %s", e)
 
