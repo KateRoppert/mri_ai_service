@@ -24,7 +24,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lobar_analysis import LobarAnalyzer, native_volume_mm3
+from compute_volumes import native_volume_scale
+from lobar_analysis import LobarAnalyzer
 
 
 def _save(path: Path, data: np.ndarray, zooms=(1.0, 1.0, 1.0)) -> Path:
@@ -78,18 +79,22 @@ def _native(mask_path: Path, voxels: int, modality="t1c") -> Path:
 # ------------------------------------------------- поиск нативной маски
 
 def test_the_native_mask_is_found_by_the_masks_own_modality(scene):
-    """Опорная модальность зашита в имя маски: ..._t1c_segmask.nii.gz."""
+    """Опорная модальность зашита в имя маски: ..._t1c_segmask.nii.gz.
+
+    Атласная маска здесь 200 вокселей, нативная t1c — 100, а подложенная
+    t2 — 999. Множитель 0.5 доказывает, что взята именно t1c.
+    """
     _, mask_path, _ = scene
     _native(mask_path, 100, "t1c")
     _native(mask_path, 999, "t2")        # чужая модальность — не она
 
-    assert native_volume_mm3(mask_path) == pytest.approx(100.0)
+    assert native_volume_scale(mask_path) == (pytest.approx(0.5), "native")
 
 
-def test_a_missing_native_mask_returns_none(scene):
+def test_a_missing_native_mask_leaves_the_scale_at_one(scene):
     _, mask_path, _ = scene
 
-    assert native_volume_mm3(mask_path) is None
+    assert native_volume_scale(mask_path) == (1.0, "atlas")
 
 
 # --------------------------------------------------------- пересчёт

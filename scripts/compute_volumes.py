@@ -54,6 +54,73 @@ LABEL_MAP = {
 # Core computation
 # ------------------------------------------------------------------
 
+def native_volume_scale(mask_path: Path) -> tuple:
+    """Во сколько раз атласные объёмы отличаются от настоящих, и откуда взято.
+
+    Анализ идёт в пространстве атласа — атлас живёт там. Но объём, измеренный
+    в этом пространстве, равен объёму опухоли пациента только пока
+    преобразование сохраняет объём. `Rigid` сохраняет (поворот и сдвиг),
+    `Affine` нет: на sub-238 он растянул мозг до 103% объёма шаблона, и
+    опухоль «выросла» с 32.9 до 47.1 см³ при неизменных 95-98 см³ в нативном
+    пространстве.
+
+    Множитель считается по ПОЛНОЙ маске в обоих пространствах: это свойство
+    преобразования, а не набора классов. Поделив ядро опухоли (без отёка) на
+    полный нативный объём, получили бы отношение «всё к ядру» — на живом
+    пациенте 3.06 вместо 0.97.
+
+    Опорная модальность зашита в имя маски (`..._t1c_segmask.nii.gz`), и
+    соседний `..._segmask_native_t1c.nii.gz` — она же в геометрии пациента.
+    Нативные маски других модальностей лежат на своих сетках и дали бы другой
+    объём.
+
+    Returns:
+        (множитель, "native") либо (1.0, "atlas") — когда нативной маски нет,
+        она не читается или пуста. Пустая означает сбой этапа 07, а не
+        нулевую опухоль: множитель 0 стёр бы объём из отчёта.
+    """
+    mask_path = Path(mask_path)
+    name = mask_path.name
+    if not name.endswith("_segmask.nii.gz"):
+        return 1.0, "atlas"
+    stem = name[: -len("_segmask.nii.gz")]
+    native = mask_path.parent / f"{stem}_segmask_native_{stem.rsplit('_', 1)[-1]}.nii.gz"
+    if not native.is_file():
+        return 1.0, "atlas"
+    try:
+        atlas_img = nib.load(str(mask_path))
+        atlas_mm3 = (float((np.asarray(atlas_img.dataobj) > 0).sum())
+                     * float(np.prod(atlas_img.header.get_zooms()[:3])))
+        native_img = nib.load(str(native))
+        native_mm3 = (float((np.asarray(native_img.dataobj) > 0).sum())
+                      * float(np.prod(native_img.header.get_zooms()[:3])))
+    except Exception as exc:  # noqa: BLE001 — отчёт важнее точной причины
+        logger.warning(f"Не удалось сверить объём с {native.name}: {exc}")
+        return 1.0, "atlas"
+    if atlas_mm3 <= 0 or native_mm3 <= 0:
+        return 1.0, "atlas"
+    return native_mm3 / atlas_mm3, "native"
+
+
+def rescale_volume_report(mask_path: Path) -> Optional[Path]:
+    """Переписать отчёт объёмов с поправкой на нативную маску.
+
+    Зовётся этапом 07 сразу после создания нативных масок: этап 06 считает
+    отчёт раньше, когда сверяться ещё не с чем. Без этого разделы «объёмы» и
+    «локализация» в интерфейсе показывают разные числа для одного и того же
+    поражения — лобарный отчёт поправку делает, а этот нет.
+
+    При множителе 1.0 (жёсткая регистрация, нет нативной маски) содержимое
+    не меняется, только появляются поля происхождения.
+    """
+    mask_path = Path(mask_path)
+    report_path = mask_path.parent / mask_path.name.replace(
+        "_segmask.nii.gz", "_volume_report.txt")
+    if not report_path.is_file():
+        return None
+    return compute_and_save_volume_report(mask_path, report_path)
+
+
 def compute_volumes(mask_path: Path) -> dict:
     """
     Compute per-class and total tumor volumes from a segmentation mask.
@@ -77,10 +144,17 @@ def compute_volumes(mask_path: Path) -> dict:
     pixdim = header.get_zooms()[:3]
     voxel_vol_mm3 = float(np.prod(pixdim))
 
+    # Объёмы приводятся к нативной маске, счётчики вокселей — нет: вокселей
+    # столько, сколько их в самой маске, и число обязано ей соответствовать.
+    volume_scale, volume_space = native_volume_scale(mask_path)
+    voxel_vol_mm3 *= volume_scale
+
     results = {
         "mask_file": mask_path.name,
         "voxel_size_mm": tuple(round(float(d), 4) for d in pixdim),
         "voxel_volume_mm3": round(voxel_vol_mm3, 6),
+        "volume_space": volume_space,
+        "volume_scale_factor": round(volume_scale, 4),
         "classes": {},
         "total_tumor": {},
     }
