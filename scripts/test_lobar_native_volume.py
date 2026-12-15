@@ -125,6 +125,23 @@ def test_percentages_do_not_change_with_rescaling(scene):
             == plain["lobes"]["frontal"]["percent_of_lesion"] == pytest.approx(75.0))
 
 
+def test_equal_dimensions_with_shifted_affine_still_use_world_coordinates(scene):
+    analyzer, mask_path, _ = scene
+    data = np.zeros((10, 10, 10), dtype=np.int16)
+    data[4, 4, 4] = 4
+    data[6, 4, 4] = 2
+    affine = np.eye(4)
+    affine[0, 3] = 1  # mask voxel x=4 is atlas voxel x=5, in the parietal lobe
+    nib.save(nib.Nifti1Image(data, affine), mask_path)
+
+    report = analyzer.analyze_mask(mask_path)
+
+    assert set(report["lobes"]) == {"parietal"}
+    assert report["lobes"]["parietal"]["percent_of_lesion"] == 100
+    assert report["atlas_grid_checked"] is True
+    assert report["lesion_basis"] == "tumor_core"
+
+
 def test_the_report_says_which_space_the_volumes_are_in(scene):
     """Молча подменять единицу измерения нельзя: отчёт читает врач."""
     analyzer, mask_path, _ = scene

@@ -26,8 +26,10 @@ from typing import Optional, List, Dict, Any, Literal
 
 from lesion_diff import cached_compare_labeled_masks, coregistration_dice
 from lesion_tracks import cached_build_tracks
-from lobar_overlay import OUTSIDE_ATLAS_INDEX, atlas_on_grid, load_lobe_mapping, nifti_bytes
-from preprocessing_version import get_version_config
+from lobar_overlay import (
+    OUTSIDE_ATLAS_INDEX, atlas_on_grid, legacy_report_grid_is_compatible, load_lobe_mapping, nifti_bytes,
+)
+from preprocessing_version import compute_preprocessing_id, get_version_config
 from track_divergence import compare_verdicts
 from patient_registry import find_by_patient_id, find_by_bids_id, find_by_bids_subject
 
@@ -1522,7 +1524,7 @@ async def get_nifti_files_list(
                 try:
                     report_data = json.loads(report_path.read_text(encoding="utf-8"))
                     if isinstance(report_data.get("lobes"), dict):
-                        lobar_report = {"lobes": report_data["lobes"]}
+                        lobar_report = _lobar_hover_report(run, mask_path, report_data)
                         break
                 except (OSError, ValueError, AttributeError) as exc:
                     logger.warning("Cannot read lobar report %s: %s", report_path.name, exc)
@@ -2586,11 +2588,21 @@ def _lobar_atlas_paths(run):
     root = settings.pipeline_root
     config, mapping = _lobar_config()
     # Historical runs should use the template pinned when they were processed.
-    prep = get_version_config(getattr(run, "preprocessing_id", None))
-    if prep is None:
-        with (root / "configs/preprocessing_config.yaml").open(encoding="utf-8") as handle:
-            prep = yaml.safe_load(handle)
-    template = prep.get("atlas", {}).get("name", "SRI24")
+    preprocessing_id = getattr(run, "preprocessing_id", None)
+    prep = get_version_config(preprocessing_id)
+    if prep is None and preprocessing_id and getattr(run, "run_id", None):
+        snapshot = preprocessing_snapshot_path(run.run_id)
+        try:
+            # A stop-time snapshot is useful only if it matches the run's start-time pin.
+            if snapshot.is_file() and compute_preprocessing_id(snapshot) == preprocessing_id:
+                prep = load_config_snapshot(str(snapshot))
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+            logger.warning("Cannot verify preprocessing snapshot for run %s: %s", run.run_id, exc)
+    template = (prep or {}).get("atlas", {}).get("name")
+    if not template:
+        raise HTTPException(
+            status_code=404, detail="Не удалось подтвердить, какой шаблон использовался в этом запуске",
+        )
     entry = config["templates"].get(template)
     if not entry:
         raise HTTPException(status_code=404, detail=f"No lobar atlas for template {template}")
@@ -2598,6 +2610,22 @@ def _lobar_atlas_paths(run):
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Lobar atlas file not found")
     return path, mapping
+
+
+def _lobar_hover_report(run, mask_path, report):
+    if report.get("atlas_grid_checked") is not True:
+        try:
+            atlas_path, _ = _lobar_atlas_paths(run)
+            if not legacy_report_grid_is_compatible(atlas_path, mask_path):
+                return None
+        except Exception as exc:
+            # A report compatibility check must never hide the scan or mask itself.
+            logger.warning("Cannot verify lobar report grid for %s: %s", mask_path.name, exc)
+            return None
+    result = {"lobes": report["lobes"]}
+    if report.get("lesion_basis") == "tumor_core":
+        result["lesion_basis"] = "tumor_core"
+    return result
 
 
 def _lobar_run(db, run_id):

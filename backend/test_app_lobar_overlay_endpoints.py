@@ -32,9 +32,10 @@ def overlay(tmp_path, monkeypatch):
         f"mapping_file: {mapping}\ntemplates: {{SRI24: {{file: atlas.nii.gz}}}}"
     )
     run = SimpleNamespace(run_id="run", output_path=str(root), current_stage=7,
-                          lesion_type="glioblastoma")
+                          lesion_type="glioblastoma", preprocessing_id="fixture")
     monkeypatch.setattr(service, "get_pipeline_run", lambda db, run_id: run if run_id == "run" else None)
     monkeypatch.setattr(service.settings, "pipeline_root", root)
+    monkeypatch.setattr(service, "get_version_config", {"fixture": {"atlas": {"name": "SRI24"}}}.get)
     monkeypatch.setitem(service.app.dependency_overrides, service.get_db, lambda: None)
     atlas = np.zeros((13, 13, 13), dtype=np.uint8)
     atlas[2:11, 2:11, 2:11] = 1
@@ -169,3 +170,50 @@ def test_lesion_lookup_does_not_fall_back_to_another_mask(overlay):
     _write_volume(root, "segmentation", np.ones((13, 13, 13), dtype=np.uint8), suffix="_segmask")
     assert client.get(LESION + f"&mask_filename={NAME}_different_segmask.nii.gz").status_code == 404
     assert client.get(LESION.replace(SES, "ses-002")).status_code == 404
+
+
+def test_unknown_template_never_falls_back_to_live_config(overlay, monkeypatch):
+    client, root = overlay
+    _prep(root)
+    monkeypatch.setattr(service, "get_version_config", lambda _: None)
+    monkeypatch.setattr(service, "preprocessing_snapshot_path", lambda _: root / "missing.yaml")
+    response = client.get("/api/lobar-atlas/run")
+    assert response.status_code == 404
+    assert "шаблон" in response.json()["detail"].lower()
+
+
+def test_saved_preprocessing_snapshot_can_resolve_a_missing_version(overlay, monkeypatch):
+    client, root = overlay
+    _prep(root)
+    snapshot = root / "snapshot.yaml"
+    snapshot.write_text("atlas: {name: SRI24}")
+    run = service.get_pipeline_run(None, "run")
+    run.preprocessing_id = service.compute_preprocessing_id(snapshot)
+    monkeypatch.setattr(service, "get_version_config", lambda _: None)
+    monkeypatch.setattr(service, "preprocessing_snapshot_path", lambda _: snapshot)
+    assert client.get("/api/lobar-atlas/run").status_code == 200
+    snapshot.write_text("atlas: {name: different}")
+    assert "подтвердить" in client.get("/api/lobar-atlas/run").json()["detail"]
+
+
+@pytest.mark.parametrize("recorded_grid_check", [False, True])
+def test_shifted_legacy_mask_report_is_not_used_for_hover(overlay, recorded_grid_check):
+    client, root = overlay
+    _prep(root)
+    affine = np.eye(4)
+    affine[0, 3] = 1
+    mask = _write_volume(root, "segmentation", np.zeros((13, 13, 13), dtype=np.uint8),
+                         affine=affine, suffix="_segmask")
+    report = {"lobes": {"frontal": {"total_volume_cm3": 3.125, "percent_of_lesion": 75}}}
+    if recorded_grid_check:
+        report.update(atlas_grid_checked=True, lesion_basis="tumor_core")
+    mask.with_name(f"{NAME}_lobar_report.json").write_text(json.dumps(report))
+
+    response = client.get("/api/nifti-files/run")
+    assert response.status_code == 200
+    hover = response.json()["files"][0]["lobar_report"]
+    if recorded_grid_check:
+        assert hover["lesion_basis"] == "tumor_core"
+        assert hover["lobes"] == report["lobes"]
+    else:
+        assert hover is None

@@ -174,6 +174,22 @@ def test_entity_info_carries_the_mask_classes(lesion, labels):
     assert up._build_entity_info("s", session)["labels"] == labels
 
 
+@pytest.mark.parametrize("metadata", [{}, {"atlas_grid_checked": True, "lesion_basis": "tumor_core"}])
+def test_kappa_report_transmits_only_recorded_lobar_metadata(tmp_path, metadata):
+    up = _uploader("glioblastoma")
+    up._compute_study_hash = lambda data: "h"
+    report_path = tmp_path / "lobar.json"
+    report_path.write_text(json.dumps({
+        "total_lesion_volume_cm3": 3.125, "lobes": {}, **metadata,
+    }))
+    session = {"preprocessed": [], "masks": [], "quality_reports": [], "volume_report": None,
+               "lobar_report": report_path, "lesion_stats_report": None, "mcdonald_report": None,
+               "lesion_labels_mask": None}
+
+    report = up._build_entity_info("s", session)["lobar_report"]
+    assert report == {"total_lesion_cm3": 3.125, "lobes": {}, **metadata}
+
+
 def test_kappa_labels_match_the_segmentation_manifests():
     """The web image has no services/, so lesion_types.yaml carries a copy of
     each service's mask classes. They must not drift apart."""
