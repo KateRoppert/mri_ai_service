@@ -333,6 +333,9 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   const loadNIfTI = async (file, mode = viewMode) => {
     lobarRequestRef.current++;
     lobarLayerRef.current = null;
+    labeledMaskActiveRef.current = false;
+    setHoverVolume(null);
+    setActiveMaskLabel(null);
     setLobarLayer(null);
     setLobarBusy(false);
     setHoverLobeIndex(0);
@@ -465,7 +468,6 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     const file = files.find(f => f.filename === value);
     if (file) {
       setSelectedFile(file);
-      setActiveMaskLabel(null);
       loadNIfTI(file);
       // For multi-patient runs the validationRef (entity_id for Slicer) must
       // track the selected patient. If the parent provided a callback and the
@@ -488,7 +490,6 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   const handleViewModeChange = (e) => {
     const mode = e.target.value;
     setViewMode(mode);
-    setActiveMaskLabel(null);
     if (selectedFile) {
       loadNIfTI(selectedFile, mode);
     }
@@ -637,15 +638,15 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     if (!nvRef.current || !versionInfo?.maskUrl) return;
 
     const nv = nvRef.current;
-    // Versioned masks are binary (no per-lesion label map) — disable hover lookup
-    // and drop any tooltip so it can't show a stale/misleading per-lesion volume.
-    labeledMaskActiveRef.current = false;
-    setHoverVolume(null);
     setLoading(true);
     setError(null);
 
     try {
       removeLobarLayer();
+      // Removing the recolored mask can restore the original label map.
+      // Disable its hover only after that restoration.
+      labeledMaskActiveRef.current = false;
+      setHoverVolume(null);
 
       // Удаляем текущую маску (index 1)
       if (nv.volumes && nv.volumes.length >= 2) {
@@ -947,7 +948,6 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   if (selectedFile) {
                     loadNIfTI(selectedFile);
                   }
-                  setActiveMaskLabel(null);
                 }}
                 onMaskVersionSelect={loadMaskVersion}
               />
