@@ -551,3 +551,50 @@ def test_the_cache_key_covers_the_vendored_algorithm(tmp_path):
     assert first and len(first) >= 8
     # Отпечаток должен зависеть от содержимого файла, а не от его имени.
     assert first == _vendor_fingerprint()
+
+
+def test_volumes_follow_the_native_mask_when_registration_scaled(tmp_path):
+    """Объём очага в мм³ должен быть объёмом у пациента, а не в растянутом мозге.
+
+    Аффинная регистрация масштабирует: атласные миллиметры перестают быть
+    настоящими. Это задевает не только отображение — порог очага и пороги
+    роста заданы в мм³ и применяются к этому же числу.
+    """
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))     # 64 вокселя
+    path = _save(tmp_path / "sub-001_ses-001_t1_segmask_labels.nii.gz", grid)
+    # Нативная маска вдвое меньше: пространство было растянуто вдвое.
+    native = _empty()
+    native.reshape(-1)[:32] = 1
+    _save(tmp_path / "sub-001_ses-001_t1_segmask_native_t1.nii.gz", native)
+
+    result = build_tracks("sub-001", [("ses-001", path), ("ses-002", path)],
+                          config=MatchConfig())
+
+    assert result["tracks"][0]["points"][0]["volume_mm3"] == 32.0
+
+
+def test_the_volume_filter_uses_the_native_volume(tmp_path):
+    """Порог 5 мм³ — клинический, и мерить его надо в настоящих миллиметрах.
+
+    Очаг в 8 атласных вокселей при сжатии вдвое — это 4 мм³, ниже порога.
+    """
+    grid = _cube(_empty(), 1, (4, 4, 4), (2, 2, 2))     # 8 вокселей
+    path = _save(tmp_path / "sub-001_ses-001_t1_segmask_labels.nii.gz", grid)
+    native = _empty()
+    native.reshape(-1)[:4] = 1
+    _save(tmp_path / "sub-001_ses-001_t1_segmask_native_t1.nii.gz", native)
+
+    component_map, _ = load_component_map(path, MIN_LESION_VOLUME_MM3)
+
+    assert not component_map.any()
+
+
+def test_without_a_native_mask_volumes_stay_as_before(tmp_path):
+    """Старые прогоны и жёсткая регистрация не должны ничего заметить."""
+    grid = _cube(_empty(), 1, (4, 4, 4), (4, 4, 4))
+    path = _save(tmp_path / "sub-001_ses-001_t1_segmask_labels.nii.gz", grid)
+
+    result = build_tracks("sub-001", [("ses-001", path), ("ses-002", path)],
+                          config=MatchConfig())
+
+    assert result["tracks"][0]["points"][0]["volume_mm3"] == 64.0

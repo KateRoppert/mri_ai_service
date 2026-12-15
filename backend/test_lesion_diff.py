@@ -410,3 +410,51 @@ def test_the_rule_uses_chebyshev_not_euclidean_distance(tmp_path):
     at2 = compare_labeled_masks(prev_path, curr_path, dilation_voxels=2)
     assert len(_only(at2, "new")) == 1
     assert _only(at2, "new")[0]["borderline"] is True, "|3 - 2| = 1 — на грани"
+
+
+def test_volumes_follow_the_native_mask_when_registration_scaled(tmp_path):
+    """Попарный диф обязан мерить объём там же, где вкладка траекторий.
+
+    Аффинная регистрация масштабирует, и атласные миллиметры перестают быть
+    объёмом очага у пациента. Пороги роста заданы в мм³ и применяются к
+    этому же числу, а две вкладки показывают один и тот же очаг.
+    """
+    import nibabel as nib
+    import numpy as np
+
+    def save(name, voxels, shape=(20, 20, 20)):
+        data = np.zeros(shape, dtype=np.int16)
+        data.reshape(-1)[:voxels] = 1
+        path = tmp_path / name
+        nib.save(nib.Nifti1Image(data, np.eye(4)), str(path))
+        return path
+
+    prev = save("sub-001_ses-001_t1_segmask_labels.nii.gz", 100)
+    curr = save("sub-001_ses-002_t1_segmask_labels.nii.gz", 100)
+    # Обе сессии сжаты вдвое — каждая своей нативной маской.
+    save("sub-001_ses-001_t1_segmask_native_t1.nii.gz", 50)
+    save("sub-001_ses-002_t1_segmask_native_t1.nii.gz", 50)
+
+    result = compare_labeled_masks(prev, curr, dilation_voxels=1)
+
+    assert result["lesions"][0]["volume_cm3"] == pytest.approx(0.05)
+
+
+def test_without_a_native_mask_the_diff_is_unchanged(tmp_path):
+    """Жёсткая регистрация и старые прогоны ничего не замечают."""
+    import nibabel as nib
+    import numpy as np
+
+    def save(name, voxels):
+        data = np.zeros((20, 20, 20), dtype=np.int16)
+        data.reshape(-1)[:voxels] = 1
+        path = tmp_path / name
+        nib.save(nib.Nifti1Image(data, np.eye(4)), str(path))
+        return path
+
+    prev = save("sub-001_ses-001_t1_segmask_labels.nii.gz", 100)
+    curr = save("sub-001_ses-002_t1_segmask_labels.nii.gz", 100)
+
+    result = compare_labeled_masks(prev, curr, dilation_voxels=1)
+
+    assert result["lesions"][0]["volume_cm3"] == pytest.approx(0.1)

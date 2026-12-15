@@ -50,6 +50,7 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 import nibabel as nib
 import numpy as np
 
+from native_volume import native_volume_scale
 from vendor.ms_lesion_tracking import lesion_tracking as vendor_lesion_tracking
 from vendor.ms_lesion_tracking.lesion_tracking import (
     MatchConfig, build_tracks_from_matches, get_component_properties,
@@ -95,7 +96,13 @@ def load_component_map(
     img = nib.load(str(path))
     data = np.asarray(img.dataobj)
     zooms = tuple(float(z) for z in np.abs(np.diag(img.affine[:3, :3])))
-    voxel_volume_mm3 = float(np.prod(zooms))
+    # Объём приводится к нативной маске этапа 07: аффинная регистрация
+    # масштабирует, и атласные миллиметры перестают быть настоящими. Порог
+    # очага клинический и задан в мм³ — мерить его надо в объёме пациента,
+    # иначе у человека с крупной головой отфильтруется не то, что у мелкой.
+    # Сетка (`zooms`) не трогается: геометрия сопоставления остаётся атласной.
+    volume_scale, _space = native_volume_scale(path)
+    voxel_volume_mm3 = float(np.prod(zooms)) * volume_scale
 
     # Сравнение ровно как в `lesion_diff._volume_cm3`: округление до 1e-4 см³,
     # затем сверка с порогом в см³. Обе вкладки обязаны видеть ОДИН И ТОТ ЖЕ
@@ -238,7 +245,21 @@ def build_tracks(
                 )
 
         component_maps[session_id] = component_map
-        props_by_timepoint[session_id] = get_component_properties(component_map, zooms)
+        props = get_component_properties(component_map, zooms)
+        # Объёмы приводятся к нативной маске ОТДЕЛЬНО ПО КАЖДОЙ СЕССИИ: каждая
+        # регистрировалась к шаблону сама, и при аффинной регистрации их
+        # множители разные. Делать это надо ДО `build_tracks_from_matches`:
+        # апстрим считает по этим объёмам события роста, а его порог задан в
+        # мм³ и на атласных миллиметрах означал бы не то.
+        #
+        # Сетка (`zooms`) не масштабируется намеренно: расстояния между
+        # центроидами и поверхностями — геометрия сопоставления, она живёт в
+        # атласном пространстве, и пороги кандидата заданы именно там.
+        scale, _space = native_volume_scale(path)
+        if scale != 1.0 and not props.empty and "volume_mm3" in props:
+            props = props.copy()
+            props["volume_mm3"] = props["volume_mm3"] * scale
+        props_by_timepoint[session_id] = props
 
     spacing = reference[3] if reference else (1.0, 1.0, 1.0)
 
