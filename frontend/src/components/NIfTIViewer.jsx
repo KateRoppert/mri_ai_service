@@ -11,8 +11,8 @@ import {
   QuestionCircleOutlined,
   EnvironmentOutlined 
 } from '@ant-design/icons';
-import { Niivue } from '@niivue/niivue';
-import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getEntityRunInfo, getActiveSegmentationModel, getPipelineStatus } from '../services/api';
+import { Niivue, NVImage } from '@niivue/niivue';
+import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getLobarPalette, getLesionByLobeUrl, getEntityRunInfo, getActiveSegmentationModel, getPipelineStatus } from '../services/api';
 import ValidationActions from './ValidationActions';
 import ClinicalReportContent from './ClinicalReportContent';
 import TbVerdict from './TbVerdict';
@@ -47,11 +47,62 @@ const createMsColormap = () => ({
   A: [0, 255],
 });
 
+function colorLobes(volume, palette) {
+  const map = { I: [0], R: [0], G: [0], B: [0], A: [0] };
+  for (const { index, color } of palette) {
+    map.I.push(index);
+    map.R.push(parseInt(color.slice(1, 3), 16));
+    map.G.push(parseInt(color.slice(3, 5), 16));
+    map.B.push(parseInt(color.slice(5, 7), 16));
+    map.A.push(255);
+  }
+  // Discrete LUT: even when a lobe is absent, its index keeps its own colour.
+  volume.setColormapLabel(map);
+}
+
+function presentLobes(volume, palette) {
+  const present = new Set();
+  for (const value of volume.img) {
+    if (value) present.add(value);
+  }
+  return palette.filter(({ index }) => present.has(index));
+}
+
+function LobeLegend({ entries }) {
+  return (
+    <Space wrap size={[12, 4]} style={{ fontSize: 13 }} aria-label="Легенда долей">
+      {entries.map(({ index, name_ru, color }) => (
+        <Space key={index} size={5}>
+          <span aria-hidden style={{ width: 12, height: 12, display: 'block', backgroundColor: color,
+            border: '1px solid rgba(0,0,0,0.1)', borderRadius: 2 }} />
+          {name_ru}
+        </Space>
+      ))}
+    </Space>
+  );
+}
+
+function lobeAtPointer(nv, volume, event) {
+  const canvas = event.currentTarget;
+  const rect = canvas.getBoundingClientRect();
+  const frac = nv.canvasPos2frac([
+    (event.clientX - rect.left) * canvas.width / rect.width,
+    (event.clientY - rect.top) * canvas.height / rect.height,
+  ]);
+  if (!frac.every((v) => v >= 0 && v <= 1)) return 0;
+  const voxel = volume.mm2vox(nv.frac2mm(frac, 0, true));
+  if (!voxel.every((v, axis) => v >= 0 && v < volume.dimsRAS[axis + 1])) return 0;
+  return volume.getValue(...voxel);
+}
+
 // Default niivue render scale — 3D volume tile kept in proportion with slices.
 const DEFAULT_VIEW_SCALE = 1.5;
 
 // Canonical modality order for display/sorting (not alphabetical).
 const MODALITY_ORDER = { T1: 0, T1C: 1, T2: 2, T2FL: 3 };
+
+// Special mask label, not a lobe and not part of the server's lobe palette.
+const OUTSIDE_ATLAS = { index: 7, key: 'outside', name_ru: 'Вне зон атласа', color: '#b5b5b5' };
 
 // Sort files by patient, then session (chronological — ses-001 is earliest),
 // then canonical modality order. Used so viewers and reports are consistent.
@@ -82,6 +133,8 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   const isClassification = lesionType === 'tuberculosis';
   const canvasRef = useRef(null);
   const nvRef = useRef(null);
+  const lobarLayerRef = useRef(null);
+  const lobarRequestRef = useRef(0);
   // Ref to the currently selected file — niivue callbacks close over the init
   // render, so they must read the latest value via a ref rather than state.
   const selectedFileRef = useRef(null);
@@ -95,9 +148,12 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   const [selectedFile, setSelectedFile] = useState(null);
   const [maskOpacity, setMaskOpacity] = useState(0.5);
   const [showMask, setShowMask] = useState(true);
-  const [showAtlas, setShowAtlas] = useState(false);
+  const [lobarLayer, setLobarLayer] = useState(null);
+  const [lobarBusy, setLobarBusy] = useState(false);
+  const [atlasOpacity, setAtlasOpacity] = useState(0.6);
+  const [hoverLobeIndex, setHoverLobeIndex] = useState(0);
   const [viewMode, setViewMode] = useState('atlas'); // 'atlas' or 'native'
-  const [resolvedRunId, setResolvedRunId] = useState(null);
+  const [entityRun, setEntityRun] = useState(null);
   const [activeMaskLabel, setActiveMaskLabel] = useState(null); // для отображения выбранной версии
   // Tooltip: per-lesion volume shown when cursor hovers a labeled voxel (MS only)
   const [hoverVolume, setHoverVolume] = useState(null); // { cm3: number } | null
@@ -106,6 +162,17 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   // region model merges necrosis with non-enhancing tumour into label 1.
   const [modelClasses, setModelClasses] = useState(null);
   const [classification, setClassification] = useState(null);
+  const entityId = validationRef?.entity_id;
+  const resolvedRunId = runId || (entityRun?.entityId === entityId ? entityRun?.runId : null);
+  const atlasRunId = resolvedRunId;
+  const canShowLobes = Boolean(atlasRunId && selectedFile && viewMode === 'atlas' && !isClassification);
+  const showAtlas = lobarLayer?.kind === 'outline';
+  const lesionByLobe = lobarLayer?.kind === 'lesion';
+  const hoveredLobe = lobarLayer?.entries.find(({ index }) => index === hoverLobeIndex);
+  const localLobe = selectedFile?.lobar_report?.lobes?.[hoveredLobe?.key];
+  const kappaLobe = kappaReport?.lobar_report?.lobes?.[hoveredLobe?.key];
+  const hoverLobeVolume = kappaReport ? kappaLobe?.cm3 : localLobe?.total_volume_cm3;
+  const hoverLobePercent = kappaReport ? kappaLobe?.percent : localLobe?.percent_of_lesion;
 
   // Keep the ref in sync so niivue's onLocationChange reads the latest file.
   useEffect(() => { selectedFileRef.current = selectedFile; }, [selectedFile]);
@@ -131,19 +198,18 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
    * иначе запрашиваем по entity_id из patient_registry
    */
   useEffect(() => {
-    if (runId) {
-      setResolvedRunId(runId);
-    } else if (visible && validationRef?.entity_id && !runId && !customFiles) {
-      getEntityRunInfo(validationRef.entity_id)
-        .then((info) => {
-          setResolvedRunId(info.run_id || null);
-        })
-        .catch((err) => {
-          console.warn('Не удалось получить run_id по entity_id:', err);
-          setResolvedRunId(null);
-        });
-    }
-  }, [runId, visible, validationRef, customFiles]);
+    if (runId || !visible || !entityId) return undefined;
+    let cancelled = false;
+    getEntityRunInfo(entityId)
+      .then((info) => {
+        if (!cancelled) setEntityRun({ entityId, runId: info.run_id || null });
+      })
+      .catch((err) => {
+        console.warn('Не удалось получить run_id по entity_id:', err);
+        if (!cancelled) setEntityRun({ entityId, runId: null });
+      });
+    return () => { cancelled = true; };
+  }, [runId, visible, entityId]);
 
 
   /**
@@ -265,7 +331,11 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
    * Загружаем NIfTI файлы в niivue
    */
   const loadNIfTI = async (file, mode = viewMode) => {
-    setShowAtlas(false);
+    lobarRequestRef.current++;
+    lobarLayerRef.current = null;
+    setLobarLayer(null);
+    setLobarBusy(false);
+    setHoverLobeIndex(0);
     if (!nvRef.current) {
       setError('Niivue не инициализирован');
       return;
@@ -362,7 +432,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
           url: maskVolumeUrl,
           name: file.mask_filename,
           colormap: 'seg_custom',
-          opacity: maskOpacity,
+          opacity: showMask ? maskOpacity : 0,
           cal_min: 0,
           cal_max: lesionType === 'multiple_sclerosis' ? 1 : 4,
         }
@@ -433,7 +503,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     }
     
     const newOpacity = showMask ? 0 : maskOpacity;
-    nvRef.current.setOpacity(1, newOpacity);  // Индекс 1 = маска
+    nvRef.current.setOpacity(showAtlas ? 2 : 1, newOpacity);
     setShowMask(!showMask);
   };
 
@@ -444,41 +514,101 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     setMaskOpacity(value);
     
     if (nvRef.current && nvRef.current.volumes && nvRef.current.volumes.length >= 2 && showMask) {
-      nvRef.current.setOpacity(1, value);
+      nvRef.current.setOpacity(showAtlas ? 2 : 1, value);
     }
   };
 
-  /**
-   * Переключение отображения лобарного атласа
-   */
-  const toggleAtlas = async () => {
-    if (!nvRef.current) return;
+  const removeLobarLayer = (invalidate = true) => {
     const nv = nvRef.current;
+    const layer = lobarLayerRef.current;
+    if (invalidate) {
+      lobarRequestRef.current++;
+      setLobarBusy(false);
+    }
+    if (nv && layer) {
+      nv.removeVolume(layer.volume);
+      if (layer.originalMask) {
+        layer.originalMask.opacity = showMask ? maskOpacity : 0;
+        nv.addVolume(layer.originalMask);
+        labeledMaskActiveRef.current = layer.wasLabeled;
+      }
+    }
+    lobarLayerRef.current = null;
+    setLobarLayer(null);
+    setHoverLobeIndex(0);
+  };
 
-    if (showAtlas) {
-      // Убираем атлас (третий volume)
-      if (nv.volumes && nv.volumes.length > 2) {
-        nv.removeVolumeByIndex(2);
-        nv.drawScene();
+  const toggleLobarLayer = async (kind) => {
+    const nv = nvRef.current;
+    if (!nv || !canShowLobes || loading || lobarBusy) return;
+    if (lobarLayerRef.current?.kind === kind) {
+      removeLobarLayer();
+      return;
+    }
+
+    const request = ++lobarRequestRef.current;
+    const isOutline = kind === 'outline';
+    const file = selectedFile;
+    setLobarBusy(true);
+    try {
+      const [lobes, volume, lookup] = await Promise.all([
+        getLobarPalette(),
+        NVImage.loadFromUrl({
+          url: isOutline
+            ? getLobarAtlasUrl(atlasRunId, 'outline', file.filename)
+            : getLesionByLobeUrl(atlasRunId, file.patient_id, file.session_id, file.mask_filename),
+          name: isOutline ? 'lobar_atlas_outline.nii.gz' : 'lesion_by_lobe.nii.gz',
+          opacity: isOutline ? atlasOpacity : (showMask ? maskOpacity : 0),
+        }),
+        // The contour has zero-valued interiors. Sample a filled atlas
+        // without adding it to the GPU scene so hover also works there.
+        isOutline && NVImage.loadFromUrl({
+          url: getLobarAtlasUrl(atlasRunId, 'fill', file.filename),
+          name: 'lobar_atlas_fill.nii.gz',
+        }),
+      ]);
+      if (request !== lobarRequestRef.current || nv !== nvRef.current) return;
+      const palette = isOutline ? lobes : [...lobes, OUTSIDE_ATLAS];
+      colorLobes(volume, palette);
+      if (lobarLayerRef.current) removeLobarLayer(false);
+
+      const layer = { kind, volume, lookup };
+      if (!isOutline) {
+        layer.originalMask = nv.volumes[1];
+        layer.wasLabeled = labeledMaskActiveRef.current;
+        labeledMaskActiveRef.current = false;
+        setHoverVolume(null);
+        nv.removeVolume(layer.originalMask);
       }
-      setShowAtlas(false);
-    } else {
-      // Добавляем атлас как третий слой
-      try {
-        // В режиме валидации runId не передаётся напрямую — берём resolvedRunId
-        const atlasUrl = getLobarAtlasUrl(runId || resolvedRunId);
-        await nv.addVolumeFromUrl({
-          url: atlasUrl,
-          colormap: 'freesurfer',
-          opacity: 0.3,
-          cal_min: 0.5,
-          cal_max: 48,
-        });
-        nv.drawScene();
-        setShowAtlas(true);
-      } catch (err) {
-        console.error('Ошибка загрузки лобарного атласа:', err);
+      nv.addVolume(volume);
+      if (isOutline) {
+        nv.setVolume(volume, 1); // The original segmentation is drawn above the outline.
       }
+      lobarLayerRef.current = layer;
+      setLobarLayer({ kind, entries: presentLobes(volume, palette) });
+    } catch (err) {
+      if (request === lobarRequestRef.current) {
+        console.error('Ошибка загрузки долей:', err);
+        message.error(isOutline ? 'Не удалось загрузить лобарный атлас' : 'Не удалось раскрасить поражение по долям');
+      }
+    } finally {
+      if (request === lobarRequestRef.current) setLobarBusy(false);
+    }
+  };
+
+  const handleAtlasOpacity = (value) => {
+    setAtlasOpacity(value);
+    const nv = nvRef.current;
+    const layer = lobarLayerRef.current;
+    if (nv && layer?.kind === 'outline') {
+      nv.setOpacity(nv.volumes.indexOf(layer.volume), value);
+    }
+  };
+
+  const handleLobeHover = (event) => {
+    const lookup = lobarLayerRef.current?.lookup;
+    if (lookup && nvRef.current && atlasOpacity > 0) {
+      setHoverLobeIndex(lobeAtPointer(nvRef.current, lookup, event));
     }
   };
 
@@ -515,11 +645,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     setError(null);
 
     try {
-      // Убираем атлас если показан
-      if (showAtlas && nv.volumes && nv.volumes.length > 2) {
-        nv.removeVolumeByIndex(2);
-        setShowAtlas(false);
-      }
+      removeLobarLayer();
 
       // Удаляем текущую маску (index 1)
       if (nv.volumes && nv.volumes.length >= 2) {
@@ -591,7 +717,10 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
         </Space>
       }
       open={visible}
-      onCancel={onClose}
+      onCancel={() => {
+        removeLobarLayer();
+        onClose();
+      }}
       width="95%"
       footer={null}
       style={{ top: 10 }}
@@ -636,7 +765,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
 
               {!isClassification && (<>
               {/* Переключатель пространства */}
-              <Col span={4}>
+              <Col flex="auto">
                 <Space direction="vertical" style={{ width: '100%' }} size="small">
                   <span style={{ fontSize: 12, color: '#999' }}>Пространство:</span>
                   <Radio.Group
@@ -654,6 +783,15 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                       Нативное
                     </Radio.Button>
                   </Radio.Group>
+                  {canShowLobes && (
+                    <Button size="small" type={lesionByLobe ? 'primary' : 'default'}
+                      aria-pressed={lesionByLobe}
+                      disabled={loading || lobarBusy || Boolean(activeMaskLabel)}
+                      title={activeMaskLabel ? 'Доступно для исходной маски сессии' : undefined}
+                      onClick={() => toggleLobarLayer('lesion')}>
+                      Поражение по долям
+                    </Button>
+                  )}
                 </Space>
               </Col>
 
@@ -667,16 +805,17 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                     step={0.1}
                     value={maskOpacity}
                     onChange={handleOpacityChange}
-                    disabled={!showMask}
+                    disabled={!showMask || lobarBusy}
                   />
                 </Space>
               </Col>
 
               {/* Кнопки */}
-              <Col span={9}>
-                <Space>
+              <Col flex="auto">
+                <Space wrap>
                   <Button
                     icon={showMask ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+                    disabled={lobarBusy}
                     onClick={toggleMask}
                   >
                     {showMask ? 'Скрыть' : 'Показать'}
@@ -694,7 +833,9 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   </Button>
                   <Button
                     icon={<EnvironmentOutlined />}
-                    onClick={toggleAtlas}
+                    onClick={() => toggleLobarLayer('outline')}
+                    disabled={!canShowLobes || loading}
+                    loading={lobarBusy}
                     type={showAtlas ? 'primary' : 'default'}
                   >
                     {showAtlas ? 'Скрыть доли' : 'Показать доли'}
@@ -704,6 +845,25 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
               </>)}
             </Row>
           </div>
+
+          {canShowLobes && (
+            <Space wrap size={16} style={{ marginBottom: 8 }}>
+              <div style={{ width: 180 }}>
+                <span style={{ fontSize: 12, color: '#666' }}>Прозрачность долей:</span>
+                <Slider ariaLabelForHandle="Прозрачность долей" min={0} max={1} step={0.1}
+                  value={atlasOpacity} onChange={handleAtlasOpacity} disabled={!showAtlas || lobarBusy} />
+              </div>
+              {showAtlas && <LobeLegend entries={lobarLayer.entries} />}
+              {lesionByLobe && showMask && (
+                <LobeLegend entries={lobarLayer.entries} />
+              )}
+              {lesionByLobe && lesionType === 'glioblastoma' && (
+                <span style={{ fontSize: 12, color: '#666' }}>
+                  Раскрашена вся маска, включая отёк; проценты в отчёте — для ядра опухоли.
+                </span>
+              )}
+            </Space>
+          )}
 
           {isClassification && (
             <TbVerdict classification={verdictsForFile(classification, selectedFile)} />
@@ -722,6 +882,9 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
           }}>
             <canvas
               ref={setCanvas}
+              onMouseMove={handleLobeHover}
+              onMouseLeave={() => setHoverLobeIndex(0)}
+              onWheel={() => setHoverLobeIndex(0)}
               style={{
                 width: '100%',
                 height: '100%',  // 100% от родительского div
@@ -737,6 +900,18 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 pointerEvents: 'none',
               }}>
                 Очаг: {hoverVolume.cm3.toFixed(3)} см³
+              </div>
+            )}
+            {hoveredLobe && atlasOpacity > 0 && (
+              <div role="status" style={{
+                position: 'absolute', top: hoverVolume ? 40 : 8, right: 8, zIndex: 5,
+                background: 'rgba(0,0,0,0.75)', color: '#fff',
+                padding: '4px 10px', borderRadius: 4, fontSize: 13,
+                pointerEvents: 'none',
+              }}>
+                {hoveredLobe.name_ru}
+                {!activeMaskLabel && hoverLobePercent > 0 && Number.isFinite(hoverLobeVolume)
+                  && `: ${hoverLobeVolume.toFixed(3)} см³ (${hoverLobePercent.toFixed(1)}%)`}
               </div>
             )}
           </div>
@@ -767,7 +942,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   }
                   onClose();
                 }}
-                onMaskUploaded={(result) => {
+                onMaskUploaded={() => {
                   // Автообновление: перезагружаем текущий файл чтобы показать новую маску
                   if (selectedFile) {
                     loadNIfTI(selectedFile);
@@ -808,7 +983,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 глио ещё и от активной модели: region-модель не разделяет некроз
                 и неусиливающуюся часть, они попадают в один (зелёный) класс,
                 поэтому жёлтый у неё — только отёк. */}
-            {!isClassification && <Space size="large" style={{ fontSize: 13 }}>
+            {!isClassification && !lesionByLobe && <Space size="large" style={{ fontSize: 13 }}>
               {(lesionType === 'multiple_sclerosis'
                 ? [
                     { color: 'rgb(255, 0, 0)', label: 'Очаги РС' },

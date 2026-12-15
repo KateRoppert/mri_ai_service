@@ -202,8 +202,23 @@ export const getNIfTIFileUrl = (url) => {
 /**
  * Получить URL лобарного атласа
  */
-export const getLobarAtlasUrl = (runId) => {
-  return `http://localhost:8000/api/lobar-atlas/${runId}`;
+export const getLobarAtlasUrl = (runId, style = 'outline', filename = null) => {
+  const params = new URLSearchParams({ style, ...(filename ? { filename } : {}) });
+  return getNIfTIFileUrl(`/api/lobar-atlas/${encodeURIComponent(runId)}?${params}`);
+};
+
+export const getLobarPalette = async () => {
+  const response = await apiClient.get('/lobar-atlas/palette');
+  return response.data;
+};
+
+export const getLesionByLobeUrl = (runId, subjectId, sessionId, maskFilename) => {
+  const params = new URLSearchParams({
+    subject_id: subjectId,
+    session_id: sessionId,
+    ...(maskFilename ? { mask_filename: maskFilename } : {}),
+  });
+  return getNIfTIFileUrl(`/api/lesion-by-lobe/${encodeURIComponent(runId)}?${params}`);
 };
 
 /**
