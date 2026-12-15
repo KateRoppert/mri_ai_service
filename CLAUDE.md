@@ -78,6 +78,7 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
 - `configs/roles.yaml` — логин Kappa → роль (`radiologist` / `expert`), ПМИ таблица 18
 - `configs/quality_config.yaml` — пороги оценки качества, откалиброваны по клинической выборке
 - `configs/ms_tracking_config.yaml` — вкладка траекторий очагов РС: `enabled` (откат) и `comparison_mode` (сравнение методов, закрывается врачом) — ключи раздельные
+- `data/templates/lobar_atlas/lobar_mapping.json` — общий источник названий, цветов и порядка долей для отчёта и API палитры; во фронтенде не дублируется.
 - `backend/schema.sql` — SQLite-схема (не Postgres/Mongo)
 - `backend/data/` — volume: `brain_lesion.db` создаётся при первом запуске
 - `docs/SPEC.md` — MAS-рефакторинг; актуальный статус — `ROADMAP.md`
