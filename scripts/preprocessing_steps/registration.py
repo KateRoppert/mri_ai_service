@@ -459,6 +459,43 @@ def register_modalities(
         }
 
 
+#: Умолчание для обеих регистраций, сохраняющее прежнее поведение.
+_DEFAULT_REGISTRATION_TYPE = "Rigid"
+
+
+def atlas_registration_type(params: dict) -> str:
+    """Тип регистрации ОПОРНОЙ МОДАЛЬНОСТИ К ШАБЛОНУ.
+
+    Разные люди, разные головы: мозг пациента занимает 67-89% объёма MNI152
+    (замерено на пяти наших субъектах), а `Rigid` масштаб не правит вовсе.
+    Отсюда систематический промах ленты коры на 3-10 мм при её собственной
+    толщине 2-4 мм — атлас стоит не на коре. `Affine` поднимает согласие с
+    шаблоном с 0.79-0.85 до 0.95 и стоит две секунды на субъекта.
+
+    Ключ `atlas_registration_type` задаётся отдельно от межмодального
+    намеренно — см. `modality_registration_type`. Без него берётся общий
+    `registration_type`, то есть прежнее поведение.
+    """
+    return params.get("atlas_registration_type",
+                      params.get("registration_type", _DEFAULT_REGISTRATION_TYPE))
+
+
+def modality_registration_type(params: dict) -> str:
+    """Тип регистрации ОСТАЛЬНЫХ МОДАЛЬНОСТЕЙ К ОПОРНОЙ.
+
+    Один человек, одна сессия, одна и та же голова: между сериями только
+    движение, и масштабу с сдвигом здесь взяться неоткуда. Разрешив их, мы
+    позволим растянуть одну модальность относительно другой — а сегментация
+    принимает модальности стопкой и держится на их взаимном соответствии.
+
+    Поэтому ключ свой: включение `Affine` к шаблону НЕ должно молча делать
+    аффинной и эту регистрацию. До разделения обе читали один
+    `registration_type`.
+    """
+    return params.get("modality_registration_type",
+                      params.get("registration_type", _DEFAULT_REGISTRATION_TYPE))
+
+
 def process_subject_registration(
     subject_dir: Path,
     output_dir: Path,
@@ -537,7 +574,7 @@ def process_subject_registration(
         atlas_path=atlas_path,
         output_path=ref_output,
         transform_path=ref_transform,
-        registration_type=params.get("registration_type", "Rigid"),
+        registration_type=atlas_registration_type(params),
         output_resolution=params.get("output_resolution", [1.0, 1.0, 1.0]),
         metric=params.get("metric", "MI"),
         number_of_iterations=params.get("number_of_iterations", 1000),
@@ -579,7 +616,7 @@ def process_subject_registration(
             moving_path=modal_file,
             output_path=modal_output_temp,
             transform_path=modal_transform,
-            registration_type=params.get("registration_type", "Rigid"),
+            registration_type=modality_registration_type(params),
             max_registration_spacing_mm=params.get("max_registration_spacing_mm", 1.0),
         )
         
