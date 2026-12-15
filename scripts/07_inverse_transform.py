@@ -219,6 +219,19 @@ def _process_one_mask(
             lesion_type=lesion_type,
         )
 
+        # Нативные маски только что созданы — значит впервые есть с чем
+        # сверить объём. Этап 06 считал отчёт раньше, когда сверяться было
+        # не с чем, и при аффинной регистрации его кубические сантиметры
+        # измерены в растянутом мозге. Без этого пересчёта разделы «объёмы»
+        # и «локализация» показывают разные числа для одного поражения.
+        if not result.get("error"):
+            try:
+                from compute_volumes import rescale_volume_report
+                rescale_volume_report(mask_path)
+            except Exception as exc:  # noqa: BLE001 — маски важнее отчёта
+                logger.warning(
+                    f"  Пересчёт отчёта объёмов для {mask_path.name} не удался: {exc}")
+
         # Early error return (no per-modality results)
         if "error" in result and "success" in result:
             return {

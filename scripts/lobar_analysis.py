@@ -13,43 +13,10 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from atlas_resample import resample_to_grid
+from compute_volumes import native_volume_scale
 from anatomical_analyzer_base import AnatomicalAnalyzerBase
 
 logger = logging.getLogger(__name__)
-
-
-def native_volume_mm3(mask_path: Path) -> Optional[float]:
-    """Объём поражения по НАТИВНОЙ маске этапа 07, мм³, или None.
-
-    Зачем: анализ локализации обязан идти в пространстве атласа — атлас живёт
-    там. Но объём, измеренный в этом же пространстве, верен только пока
-    преобразование сохраняет объём. Жёсткая регистрация его сохраняет
-    (поворот и сдвиг), аффинная — нет: на нашем пациенте переход Rigid →
-    Affine растянул мозг до 103% объёма шаблона, и опухоль в отчёте выросла
-    со 100.5 до 142.3 см³ при неизменных 95-98 см³ в нативном пространстве.
-
-    Опорная модальность зашита в имя маски (`..._t1c_segmask.nii.gz`), и
-    соседний файл `..._t1c_segmask_native_t1c.nii.gz` — она же в исходной
-    геометрии пациента. Берём именно его: нативные маски других модальностей
-    лежат на своих сетках и дали бы другой объём.
-    """
-    name = mask_path.name
-    if not name.endswith("_segmask.nii.gz"):
-        return None
-    stem = name[: -len("_segmask.nii.gz")]
-    modality = stem.rsplit("_", 1)[-1]
-    native = mask_path.parent / f"{stem}_segmask_native_{modality}.nii.gz"
-    if not native.is_file():
-        logger.info(f"  Нативной маски {native.name} нет — объём останется атласным")
-        return None
-    try:
-        img = nib.load(str(native))
-        voxels = int((np.asarray(img.dataobj) > 0).sum())
-        voxel_volume = float(np.prod(img.header.get_zooms()[:3]))
-    except Exception as exc:  # noqa: BLE001 — отчёт важнее точной причины
-        logger.warning(f"  Не удалось прочитать {native.name}: {exc}")
-        return None
-    return voxels * voxel_volume
 
 
 class LobarAnalyzer(AnatomicalAnalyzerBase):
@@ -160,15 +127,11 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
             # свойство преобразования, а не набора классов. Поделив ядро
             # (без отёка) на полный нативный объём, мы получили бы отношение
             # «всё к ядру» — на живом пациенте это дало 3.06 вместо 0.97.
-            native_mm3 = native_volume_mm3(mask_path)
-            atlas_all_mm3 = float((mask_data > 0).sum()) * mask_voxel_volume
+            # Общая функция с compute_volumes: два отчёта обязаны
+            # пересчитываться одним и тем же множителем, иначе в интерфейсе
+            # разделы «объёмы» и «локализация» разойдутся.
+            volume_scale, volume_space = native_volume_scale(mask_path)
             atlas_total_mm3 = total_lesion_voxels * mask_voxel_volume
-            if native_mm3 and atlas_all_mm3 > 0:
-                volume_scale = native_mm3 / atlas_all_mm3
-                volume_space = "native"
-            else:
-                volume_scale = 1.0
-                volume_space = "atlas"
 
             def _mm3(voxels: int) -> float:
                 return voxels * mask_voxel_volume * volume_scale
