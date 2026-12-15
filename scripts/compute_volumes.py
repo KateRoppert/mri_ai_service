@@ -54,6 +54,48 @@ LABEL_MAP = {
 # Core computation
 # ------------------------------------------------------------------
 
+def _transform_determinant(mask_path: Path):
+    """Масштаб объёма из самой трансформации этапа 05, или None.
+
+    ПОЧЕМУ ЭТО ЛУЧШЕ СРАВНЕНИЯ МАСОК. Определитель линейной части — точный
+    множитель объёма: ровно 1.0 для жёсткой регистрации и настоящий масштаб
+    для аффинной. Отношение объёмов атласной и нативной масок даёт то же
+    число лишь приблизительно, потому что несёт ещё и разницу интерполяции:
+    на ГБМ расхождение 0.2%, но на мелких очагах РС доходило до 3%. Поправка
+    в 3% там, где исправлять нечего, сдвинула бы все уже измеренные объёмы.
+
+    Имя файла идёт по ОПОРНОЙ модальности, а не по модальности маски: у ГБМ
+    маска `..._t1c_segmask.nii.gz`, а трансформация
+    `..._t1_to_atlas.mat`. Поэтому файл ищется, а не собирается из имени.
+    """
+    parts = mask_path.resolve().parts
+    try:
+        seg_index = len(parts) - 1 - parts[::-1].index("segmentation")
+    except ValueError:
+        return None
+    run_root = Path(*parts[:seg_index])
+    subject = next((p for p in parts if p.startswith("sub-")), None)
+    session = next((p for p in parts if p.startswith("ses-")), None)
+    if not subject or not session:
+        return None
+
+    found = sorted((run_root / "transformations" / subject / session / "anat")
+                   .glob("*_to_atlas.mat")) if run_root.is_dir() else []
+    if not found:
+        return None
+    try:
+        from scipy.io import loadmat
+
+        content = loadmat(str(found[0]))
+        key = next(k for k in content if k.startswith("AffineTransform"))
+        matrix = np.asarray(content[key]).ravel()[:9].reshape(3, 3)
+        determinant = abs(float(np.linalg.det(matrix)))
+    except Exception as exc:  # noqa: BLE001 — откат на сравнение масок
+        logger.warning("Не удалось прочитать %s: %s", found[0].name, exc)
+        return None
+    return determinant if determinant > 0 else None
+
+
 def native_volume_scale(mask_path: Path) -> tuple:
     """Во сколько раз атласные объёмы отличаются от настоящих, и откуда взято.
 
@@ -80,10 +122,22 @@ def native_volume_scale(mask_path: Path) -> tuple:
         нулевую опухоль: множитель 0 стёр бы объём из отчёта.
     """
     mask_path = Path(mask_path)
+
+    # Сначала — точный множитель из трансформации. Сравнение масок остаётся
+    # запасным путём: у данных, пришедших из Kappa, каталога трансформаций нет.
+    determinant = _transform_determinant(mask_path)
+    if determinant is not None:
+        return determinant, "transform"
+
     name = mask_path.name
-    if not name.endswith("_segmask.nii.gz"):
+    # `_segmask_labels` читает лонгитюд РС, `_segmask` — всё остальное;
+    # нативная маска у них общая, обе происходят из одной сегментации.
+    # Порядок важен: `_segmask.nii.gz` — суффикс обоих имён.
+    suffix = next((s for s in ("_segmask_labels.nii.gz", "_segmask.nii.gz")
+                   if name.endswith(s)), None)
+    if suffix is None:
         return 1.0, "atlas"
-    stem = name[: -len("_segmask.nii.gz")]
+    stem = name[: -len(suffix)]
     native = mask_path.parent / f"{stem}_segmask_native_{stem.rsplit('_', 1)[-1]}.nii.gz"
     if not native.is_file():
         return 1.0, "atlas"

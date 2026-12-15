@@ -37,6 +37,8 @@ import numpy as np
 from scipy.ndimage import (binary_dilation, distance_transform_cdt,
                           distance_transform_edt)
 
+from native_volume import native_volume_scale
+
 logger = logging.getLogger(__name__)
 
 MIN_LESION_VOLUME_MM3 = 5.0
@@ -69,12 +71,22 @@ def compare_labeled_masks(
             f"the same grid; cannot diff without registration."
         )
 
-    voxel_vol_cm3 = float(np.prod(np.abs(np.diag(curr_img.affine[:3, :3])))) / 1000.0
+    # Объёмы приводятся к нативным маскам этапа 07, КАЖДАЯ СЕССИЯ СВОИМ
+    # множителем: при аффинной регистрации каждая регистрировалась к шаблону
+    # сама. Без этого атласные миллиметры не равны объёму очага у пациента, а
+    # пороги роста и порог очага заданы в мм³ и применяются к этому числу.
+    # Геометрия (дилатация, расстояния) остаётся атласной — там она и живёт.
+    prev_scale, _ = native_volume_scale(prev_path)
+    curr_scale, _ = native_volume_scale(curr_path)
+    base_voxel_cm3 = float(np.prod(np.abs(np.diag(curr_img.affine[:3, :3])))) / 1000.0
+    voxel_vol_cm3 = base_voxel_cm3 * curr_scale
+    prev_voxel_vol_cm3 = base_voxel_cm3 * prev_scale
     min_cm3 = min_lesion_volume_mm3 / 1000.0
     structure = np.ones((3, 3, 3))
 
     def _volume_cm3(data: np.ndarray, label: int) -> float:
-        return round(int((data == label).sum()) * voxel_vol_cm3, 4)
+        scale = prev_voxel_vol_cm3 if data is prev_data else voxel_vol_cm3
+        return round(int((data == label).sum()) * scale, 4)
 
     prev_labels = sorted(
         int(l) for l in np.unique(prev_data) if l != 0 and _volume_cm3(prev_data, int(l)) >= min_cm3
