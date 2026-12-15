@@ -143,3 +143,29 @@ def test_nifti_files_carry_the_matching_session_report(overlay):
     response = client.get("/api/nifti-files/run")
     assert response.status_code == 200
     assert response.json()["files"][0]["lobar_report"]["lobes"] == lobes
+
+
+def test_historical_run_uses_its_pinned_template(overlay, monkeypatch):
+    client, root = overlay
+    _prep(root)
+    config_path = root / "configs/lobar_atlas_config.yaml"
+    config_path.write_text(config_path.read_text().replace(
+        "SRI24: {file: atlas.nii.gz}", "SRI24: {file: atlas.nii.gz}, other: {file: other.nii.gz}"
+    ))
+    alternate = np.full((13, 13, 13), 8, dtype=np.uint8)
+    nib.save(nib.Nifti1Image(alternate, np.eye(4)), root / "other.nii.gz")
+    run = service.get_pipeline_run(None, "run")
+    run.preprocessing_id = "pinned"
+    monkeypatch.setattr(service, "get_pipeline_run", lambda db, run_id: run)
+    versions = {"pinned": {"atlas": {"name": "other"}}}
+    monkeypatch.setattr(service, "get_version_config", versions.get)
+    labels, _ = _read_volume(client.get("/api/lobar-atlas/run?style=fill"), root)
+    assert np.unique(labels).tolist() == [2]
+
+
+def test_lesion_lookup_does_not_fall_back_to_another_mask(overlay):
+    client, root = overlay
+    _prep(root)
+    _write_volume(root, "segmentation", np.ones((13, 13, 13), dtype=np.uint8), suffix="_segmask")
+    assert client.get(LESION + f"&mask_filename={NAME}_different_segmask.nii.gz").status_code == 404
+    assert client.get(LESION.replace(SES, "ses-002")).status_code == 404
