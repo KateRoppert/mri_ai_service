@@ -22,10 +22,12 @@ import uvicorn
 import os
 import yaml
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 
 from lesion_diff import cached_compare_labeled_masks, coregistration_dice
 from lesion_tracks import cached_build_tracks
+from lobar_overlay import OUTSIDE_ATLAS_INDEX, atlas_on_grid, load_lobe_mapping, nifti_bytes
+from preprocessing_version import get_version_config
 from track_divergence import compare_verdicts
 from patient_registry import find_by_patient_id, find_by_bids_id, find_by_bids_subject
 
@@ -1512,6 +1514,18 @@ async def get_nifti_files_list(
             
             # Формируем префикс пациент+сессия
             prefix = f"{patient_id}_{session_id}_"
+            lobar_report = None
+            report_name = f"{base_name}_lobar_report.json"
+            # Stage 08 stores reports under anat/<lesion_type>; older runs
+            # may have them directly under anat.
+            for report_path in sorted((segmentation_dir / patient_id / session_id).rglob(report_name)):
+                try:
+                    report_data = json.loads(report_path.read_text(encoding="utf-8"))
+                    if isinstance(report_data.get("lobes"), dict):
+                        lobar_report = {"lobes": report_data["lobes"]}
+                        break
+                except (OSError, ValueError, AttributeError) as exc:
+                    logger.warning("Cannot read lobar report %s: %s", report_path.name, exc)
             
             # Ищем ВСЕ preprocessed файлы с этим префиксом
             for prep_base, prep_filename in preprocessed_files.items():
@@ -1565,6 +1579,7 @@ async def get_nifti_files_list(
                         native_mask_url=native_mask_url,
                         mask_labels_url=mask_labels_url,
                         lesion_volumes_by_label=volumes_by_label,
+                        lobar_report=lobar_report,
                     ))
                     
                     logger.info(f"Добавлен файл: {prep_filename} с маской {mask_filename}"
@@ -2557,98 +2572,108 @@ def _tracks_divergence(patient_id, sessions, unreliable_pairs, tracks,
     return result
 
 
-@app.get("/api/lobar-atlas/{run_id}")
-async def get_lobar_atlas(
-    run_id: str,
-    db: Session = Depends(get_db)
-):
-    """
-    Получить лобарный атлас, ресэмплированный под preprocessed данные запуска
-    """
-    import nibabel as nib_local
-    import numpy as np
-    from scipy.ndimage import affine_transform
-    import tempfile
-    
+def _lobar_config():
+    root = settings.pipeline_root
+    with (root / "configs/lobar_atlas_config.yaml").open(encoding="utf-8") as handle:
+        config = yaml.safe_load(handle)
+    mapping = root / config["mapping_file"]
+    if not mapping.is_file():
+        raise HTTPException(status_code=404, detail="Lobar mapping file not found")
+    return config, mapping
+
+
+def _lobar_atlas_paths(run):
+    root = settings.pipeline_root
+    config, mapping = _lobar_config()
+    # Historical runs should use the template pinned when they were processed.
+    prep = get_version_config(getattr(run, "preprocessing_id", None))
+    if prep is None:
+        with (root / "configs/preprocessing_config.yaml").open(encoding="utf-8") as handle:
+            prep = yaml.safe_load(handle)
+    template = prep.get("atlas", {}).get("name", "SRI24")
+    entry = config["templates"].get(template)
+    if not entry:
+        raise HTTPException(status_code=404, detail=f"No lobar atlas for template {template}")
+    path = root / entry["file"]
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Lobar atlas file not found")
+    return path, mapping
+
+
+def _lobar_run(db, run_id):
     run = get_pipeline_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Pipeline run not found")
-    
-    try:
-        # Find any preprocessed file as reference
-        prep_dir = Path(run.output_path) / "preprocessed"
-        ref_files = list(prep_dir.rglob("*.nii.gz"))
-        if not ref_files:
-            raise HTTPException(status_code=404, detail="No preprocessed files found")
-        
-        ref_nii = nib_local.load(str(ref_files[0]))
-        
-        # Determine which lobar atlas to use from preprocessing config
-        import yaml as yaml_local
-        preprocessing_config_path = settings.pipeline_root / "configs" / "preprocessing_config.yaml"
-        lobar_config_path = settings.pipeline_root / "configs" / "lobar_atlas_config.yaml"
-        
-        with open(preprocessing_config_path, 'r') as f:
-            prep_config = yaml_local.safe_load(f)
-        with open(lobar_config_path, 'r') as f:
-            lobar_config = yaml_local.safe_load(f)
-        
-        template_name = prep_config.get("atlas", {}).get("name", "SRI24")
-        templates = lobar_config.get("templates", {})
-        
-        if template_name not in templates:
-            raise HTTPException(status_code=404, detail=f"No lobar atlas for template {template_name}")
-        
-        atlas_rel = templates[template_name]["file"]
-        atlas_path = settings.pipeline_root / atlas_rel
-        
-        if not atlas_path.exists():
-            raise HTTPException(status_code=404, detail="Lobar atlas file not found")
-        
-        atlas_nii = nib_local.load(str(atlas_path))
-        atlas_data = np.asarray(atlas_nii.dataobj).astype(np.float64)
-        ref_data = np.squeeze(ref_nii.get_fdata())
-        
-        # Check if resampling needed
-        if atlas_nii.shape[:3] == ref_nii.shape[:3] and np.allclose(atlas_nii.affine, ref_nii.affine):
-            # Exact match — serve as-is
-            return FileResponse(
-                path=str(atlas_path),
-                media_type="application/gzip",
-                filename=atlas_path.name
-            )
-        
-        # Resample atlas to match preprocessed file
-        logger.info(f"Resampling lobar atlas {atlas_nii.shape} -> {ref_nii.shape[:3]}")
-        
-        transform = np.linalg.inv(atlas_nii.affine) @ ref_nii.affine
-        matrix = transform[:3, :3]
-        offset = transform[:3, 3]
-        
-        resampled = affine_transform(
-            atlas_data, matrix, offset=offset,
-            output_shape=ref_nii.shape[:3],
-            order=0, mode='constant', cval=0
-        ).astype(np.int16)
-        
-        # Save to temp file with preprocessed affine
-        tmp = tempfile.NamedTemporaryFile(suffix='.nii.gz', delete=False)
-        out_nii = nib_local.Nifti1Image(resampled, ref_nii.affine)
-        nib_local.save(out_nii, tmp.name)
-        
-        logger.info(f"Lobar atlas resampled: {resampled.shape}, non-zero: {(resampled > 0).sum()}")
-        
-        return FileResponse(
-            path=tmp.name,
-            media_type="application/gzip",
-            filename=f"lobar_atlas_{template_name}.nii.gz"
-        )
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Ошибка получения лобарного атласа: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return run
+
+
+def _preprocessed_reference(run, filename=None, prefix=""):
+    candidates = sorted((Path(run.output_path) / "preprocessed").rglob("*.nii.gz"))
+    for path in candidates:
+        if path.name.startswith(prefix) and (filename is None or path.name == filename):
+            return path
+    raise HTTPException(status_code=404, detail="No matching preprocessed files found")
+
+
+def _lobar_nifti_response(labels, reference, filename):
+    return Response(
+        content=nifti_bytes(labels, reference.affine),
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
+
+
+@app.get("/api/lobar-atlas/palette")
+def get_lobar_palette():
+    _, mapping = _lobar_config()
+    return load_lobe_mapping(mapping)["palette"]
+
+
+@app.get("/api/lobar-atlas/{run_id}")
+def get_lobar_atlas(
+    run_id: str,
+    style: Literal["outline", "fill"] = "outline",
+    filename: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """Lobe labels on the requested atlas-space image grid."""
+    import nibabel as nib
+
+    run = _lobar_run(db, run_id)
+    reference = nib.load(_preprocessed_reference(run, filename))
+    atlas, mapping = _lobar_atlas_paths(run)
+    labels = atlas_on_grid(atlas, mapping, reference, style)
+    return _lobar_nifti_response(labels, reference, f"lobar_atlas_{style}.nii.gz")
+
+
+@app.get("/api/lesion-by-lobe/{run_id}")
+def get_lesion_by_lobe(
+    run_id: str,
+    subject_id: str,
+    session_id: str,
+    mask_filename: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """Relabel the atlas-space mask, keeping lesions outside mapped regions."""
+    import nibabel as nib
+    import numpy as np
+
+    run = _lobar_run(db, run_id)
+    prefix = f"{subject_id}_{session_id}_"
+    _preprocessed_reference(run, prefix=prefix)
+    masks = (Path(run.output_path) / "segmentation").rglob("*_segmask.nii.gz")
+    mask_path = next((
+        path for path in sorted(masks) if path.name.startswith(prefix)
+        and (mask_filename is None or mask_filename == path.name)
+    ), None)
+    if mask_path is None:
+        raise HTTPException(status_code=404, detail="No atlas-space segmentation mask for this session")
+    mask = nib.load(mask_path)
+    atlas, mapping = _lobar_atlas_paths(run)
+    lobes = atlas_on_grid(atlas, mapping, mask, "fill")
+    labels = np.where(np.asarray(mask.dataobj) > 0,
+                      np.where(lobes > 0, lobes, OUTSIDE_ATLAS_INDEX), 0).astype(np.uint8)
+    return _lobar_nifti_response(labels, mask, "lesion_by_lobe.nii.gz")
 
 # ============================================
 # KAPPA CONFIG ENDPOINTS
