@@ -42,6 +42,7 @@ class NIfTIFile(BaseModel):
     mask_labels_url: Optional[str] = None
     # Map label→volume_cm3 for hover tooltip (one entry per lesion)
     lesion_volumes_by_label: Optional[Dict[str, float]] = None
+    lobar_report: Optional[Dict[str, Any]] = None
 
 class NIfTIFilesResponse(BaseModel):
     """Список доступных NIfTI файлов"""
