@@ -48,17 +48,19 @@ const createMsColormap = () => ({
   A: [0, 255],
 });
 
-// Цвет контуров всех долей, кроме подсвеченной.
+// Доли рисуются ЗАЛИВКОЙ бледного оттенка своего цвета, а опухоль остаётся
+// насыщенной. Так разделяются фигура и фон: насыщенность принадлежит
+// поражению, бледность — анатомическому контексту, и они не спорят за
+// внимание. Контуры эту задачу не решили — шесть разноцветных линий читались
+// как шум, а единый нейтральный каркас лишил доли опознаваемости.
 //
-// Доли НЕ кодируются оттенком. Шесть долей плюс четыре класса опухоли — это
-// десять категорий, претендующих на оттенок в одном кадре, и оттенка на всех
-// не хватает: валидатор категориальных палитр проваливает проверку всех пар
-// даже на четырёх слотах. Поэтому контуры — единый нейтральный каркас, а цвет
-// появляется только у доли под курсором (см. спеку, ревизия от 16.12.2026).
-//
-// Голубой выбран потому, что палитра поражения занимает красный, зелёный и
-// жёлтый, а на сером МРТ он не теряется, в отличие от белого.
-const LOBE_OUTLINE_NEUTRAL = '#29b6f6';
+// РАЗЛИЧИМОСТЬ БЛЕДНЫХ ЗАЛИВОК МЕЖДУ СОБОЙ НЕДОСТИЖИМА, и это осознанно.
+// Осветление монотонно сближает цвета: по всем парам ΔE падает с 16.0 у
+// насыщенных до 10.5 при этом коэффициенте и 7.2 при более сильном. Поэтому
+// опознание доли несут ЛЕГЕНДА (её свотчи насыщенные и различимы) и выбор
+// долей в ней, а не способность отличить бледно-голубой от бледно-сиреневого
+// на снимке.
+const LOBE_TINT = 0.35;
 
 const hexToRgb = (hex) => [
   parseInt(hex.slice(1, 3), 16),
@@ -66,20 +68,22 @@ const hexToRgb = (hex) => [
   parseInt(hex.slice(5, 7), 16),
 ];
 
+/** Бледный оттенок того же цвета: подмешать белого. */
+const tintRgb = (hex, amount = LOBE_TINT) =>
+  hexToRgb(hex).map((channel) => Math.round(channel + (255 - channel) * amount));
+
 /**
  * Таблица цветов для тома долей.
  *
  * @param {object} options
- *   neutral       — рисовать все доли нейтральным цветом (режим контуров)
- *   highlightIndex — доля под курсором: получает свой цвет из таблицы отчёта
- *   visibleIndices — какие доли вообще рисовать; null означает «все»
+ *   tint           — бледная заливка (наложение поверх снимка с опухолью)
+ *   visibleIndices — какие доли рисовать; null означает «все»
  */
 function colorLobes(volume, palette, options = {}) {
-  const { neutral = false, highlightIndex = 0, visibleIndices = null } = options;
+  const { tint = false, visibleIndices = null } = options;
   const map = { I: [0], R: [0], G: [0], B: [0], A: [0] };
   for (const { index, color } of palette) {
-    const own = index === highlightIndex;
-    const [r, g, b] = hexToRgb(neutral && !own ? LOBE_OUTLINE_NEUTRAL : color);
+    const [r, g, b] = tint ? tintRgb(color) : hexToRgb(color);
     map.I.push(index);
     map.R.push(r);
     map.G.push(g);
@@ -91,33 +95,16 @@ function colorLobes(volume, palette, options = {}) {
 }
 
 /**
- * Таблица для затемняющего слоя: видна только та часть поражения, что лежит
- * внутри подсвеченной доли, и только как полупрозрачная чернота.
+ * Какие доли рисовать: выбор в легенде главнее флажка «только затронутые».
  *
- * Затемняем, а не перекрашиваем: оттенок маски несёт КЛАСС поражения
- * (усиливающаяся опухоль, некроз, отёк), и подменить его принадлежностью доле
- * значило бы обменять клиническую информацию на навигационную.
+ * Выбор — это прямое указание врача, флажок — умолчание. Пустой выбор
+ * означает «я ничего не выбирал», а не «не показывать ничего».
  */
-function shadeLesionInLobe(volume, palette, highlightIndex) {
-  const map = { I: [0], R: [0], G: [0], B: [0], A: [0] };
-  for (const { index } of palette) {
-    map.I.push(index);
-    map.R.push(0);
-    map.G.push(0);
-    map.B.push(0);
-    map.A.push(index === highlightIndex ? 150 : 0);
-  }
-  volume.setColormapLabel(map);
+function visibleLobeIndices(layer, onlyAffected, selected) {
+  if (selected && selected.size) return selected;
+  return onlyAffected ? layer.affected : null;
 }
 
-/**
- * Доли, в которых есть поражение, по лобарному отчёту этого снимка.
- *
- * Именно отчёт, а не пересчёт по вокселям: числа в подсказке и в таблице
- * обязаны совпадать, а два источника одного знания неизбежно расходятся.
- * Отчёта нет (старый прогон, запись из Kappa) — показываем все доли, это
- * честнее, чем молча скрыть часть анатомии.
- */
 function affectedLobeIndices(file, palette) {
   const lobes = file?.lobar_report?.lobes;
   if (!lobes) return null;
@@ -145,19 +132,36 @@ async function loadLobarVolume({ url, ...options }) {
   return NVImage.loadFromUrl({ ...options, url: await response.arrayBuffer() });
 }
 
-function LobeLegend({ entries, highlightIndex = 0 }) {
-  // Свотчи повторяют то, что на снимке: нейтральный каркас и один цвет у
-  // доли под курсором. Легенда, показывающая шесть цветов там, где их нет,
-  // обманывала бы ровно так же, как раньше обманывала сама картинка.
+function LobeLegend({ entries, selected = new Set(), onToggle = null }) {
+  // Свотчи НАСЫЩЕННЫЕ, хотя на снимке заливка бледная: именно они несут
+  // опознание доли, потому что бледные оттенки между собой неразличимы.
+  // Бледная заливка — тот же оттенок, так что связь читается.
+  const anySelected = selected.size > 0;
   return (
     <Space wrap size={[12, 4]} style={{ fontSize: 13 }} aria-label="Легенда долей">
       {entries.map(({ index, name_ru, color }) => {
-        const active = index === highlightIndex;
+        const active = selected.has(index);
         return (
-          <Space key={index} size={5}>
+          <Space
+            key={index}
+            size={5}
+            role={onToggle ? 'checkbox' : undefined}
+            aria-checked={onToggle ? active : undefined}
+            tabIndex={onToggle ? 0 : undefined}
+            onClick={onToggle ? () => onToggle(index) : undefined}
+            onKeyDown={onToggle
+              ? (e) => { if (e.key === 'Enter' || e.key === ' ') onToggle(index); }
+              : undefined}
+            style={{
+              cursor: onToggle ? 'pointer' : 'default',
+              // Невыбранные гаснут только когда выбор вообще сделан: иначе
+              // пустой выбор выглядел бы как «всё выключено».
+              opacity: anySelected && !active ? 0.45 : 1,
+            }}
+          >
             <span aria-hidden style={{ width: 12, height: 12, display: 'block',
-              backgroundColor: active ? color : LOBE_OUTLINE_NEUTRAL,
-              border: '1px solid rgba(0,0,0,0.1)', borderRadius: 2 }} />
+              backgroundColor: color, border: active ? '2px solid #333' : '1px solid rgba(0,0,0,0.1)',
+              borderRadius: 2 }} />
             <span style={{ fontWeight: active ? 600 : 400 }}>{name_ru}</span>
           </Space>
         );
@@ -240,6 +244,9 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   // Меньше одновременных категорий — единственное, что реально помогает
   // читаемости, поэтому незатронутые доли по умолчанию не рисуются.
   const [onlyAffectedLobes, setOnlyAffectedLobes] = useState(true);
+  // Доли, выбранные кликом в легенде. Пусто — показываются все (с учётом
+  // флажка «только затронутые»).
+  const [selectedLobes, setSelectedLobes] = useState(() => new Set());
   const [viewMode, setViewMode] = useState('atlas'); // 'atlas' or 'native'
   const [entityRun, setEntityRun] = useState(null);
   const [activeMaskLabel, setActiveMaskLabel] = useState(null); // для отображения выбранной версии
@@ -582,7 +589,6 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     }
     if (nv && layer) {
       nv.removeVolume(layer.volume);
-      if (layer.shade) nv.removeVolume(layer.shade);
       if (layer.originalMask) {
         layer.originalMask.opacity = showMask ? maskOpacity : 0;
         nv.addVolume(layer.originalMask);
@@ -592,6 +598,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     lobarLayerRef.current = null;
     setLobarLayer(null);
     setHoverLobeIndex(0);
+    setSelectedLobes(new Set());
   };
 
   const toggleLobarLayer = async (kind) => {
@@ -607,29 +614,18 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     const file = selectedFile;
     setLobarBusy(true);
     try {
-      const [lobes, volume, lookup, shade, matchingReport] = await Promise.all([
+      const [lobes, volume, lookup, matchingReport] = await Promise.all([
         getLobarPalette(),
         loadLobarVolume({
           url: isOutline
-            ? getLobarAtlasUrl(atlasRunId, 'outline', file.filename)
+            ? getLobarAtlasUrl(atlasRunId, 'fill', file.filename)
             : getLesionByLobeUrl(atlasRunId, file.patient_id, file.session_id, file.mask_filename),
           name: isOutline ? 'lobar_atlas_outline.nii.gz' : 'lesion_by_lobe.nii.gz',
           opacity: isOutline ? atlasOpacity : (showMask ? maskOpacity : 0),
         }),
-        // The contour has zero-valued interiors. Sample a filled atlas
-        // without adding it to the GPU scene so hover also works there.
-        isOutline && loadLobarVolume({
-          url: getLobarAtlasUrl(atlasRunId, 'fill', file.filename),
-          name: 'lobar_atlas_fill.nii.gz',
-        }),
-        // Поражение, размеченное по долям: из него рисуется затемнение той
-        // части опухоли, что лежит внутри подсвеченной доли.
-        isOutline && loadLobarVolume({
-          url: getLesionByLobeUrl(atlasRunId, file.patient_id, file.session_id,
-                                  file.mask_filename),
-          name: 'lesion_shade.nii.gz',
-          opacity: 1,
-        }).catch(() => null),
+        // Отображаемый том теперь залит, поэтому отдельный том для чтения
+        // доли под курсором не нужен: читаем прямо из него.
+        null,
         // Legacy Kappa records did not carry grid metadata. Only show their
         // numbers when they agree with the locally verified report for this mask.
         isOutline && kappaLobarReport && kappaLobarReport.atlas_grid_checked !== true
@@ -642,12 +638,11 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
       const palette = isOutline ? lobes : [...lobes, OUTSIDE_ATLAS];
       const affected = isOutline ? affectedLobeIndices(file, lobes) : null;
       colorLobes(volume, palette, isOutline
-        ? { neutral: true, visibleIndices: onlyAffectedLobes ? affected : null }
+        ? { tint: true, visibleIndices: onlyAffectedLobes ? affected : null }
         : {});
-      if (shade) shadeLesionInLobe(shade, [...lobes, OUTSIDE_ATLAS], 0);
       if (lobarLayerRef.current) removeLobarLayer(false);
 
-      const layer = { kind, volume, lookup, shade, palette, affected };
+      const layer = { kind, volume, lookup: lookup || volume, palette, affected };
       if (!isOutline) {
         layer.originalMask = nv.volumes[1];
         layer.wasLabeled = labeledMaskActiveRef.current;
@@ -658,9 +653,6 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
       nv.addVolume(volume);
       if (isOutline) {
         nv.setVolume(volume, 1); // The original segmentation is drawn above the outline.
-        // Затемнение идёт ПОВЕРХ маски: оно гасит её светлоту, не трогая
-        // оттенок, поэтому обязано быть последним слоем.
-        if (shade) nv.addVolume(shade);
       }
       lobarLayerRef.current = layer;
       setLobarLayer({ kind, entries: presentLobes(volume, palette), matchingReport });
@@ -691,15 +683,11 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     const layer = lobarLayerRef.current;
     if (!nv || layer?.kind !== 'outline') return;
     colorLobes(layer.volume, layer.palette, {
-      neutral: true,
-      highlightIndex: hoverLobeIndex,
-      visibleIndices: onlyAffectedLobes ? layer.affected : null,
+      tint: true,
+      visibleIndices: visibleLobeIndices(layer, onlyAffectedLobes, selectedLobes),
     });
-    if (layer.shade) {
-      shadeLesionInLobe(layer.shade, [...layer.palette, OUTSIDE_ATLAS], hoverLobeIndex);
-    }
     nv.updateGLVolume();
-  }, [hoverLobeIndex, onlyAffectedLobes, lobarLayer]);
+  }, [onlyAffectedLobes, selectedLobes, lobarLayer]);
 
   const handleLobeHover = (event) => {
     const lookup = lobarLayerRef.current?.lookup;
@@ -957,7 +945,12 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   </Checkbox>
                   <LobeLegend
                     entries={lobarLayer.entries}
-                    highlightIndex={hoverLobeIndex}
+                    selected={selectedLobes}
+                    onToggle={(index) => setSelectedLobes((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(index)) next.delete(index); else next.add(index);
+                      return next;
+                    })}
                   />
                 </Space>
               )}
