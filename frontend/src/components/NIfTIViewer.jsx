@@ -13,7 +13,8 @@ import {
 } from '@ant-design/icons';
 import { Niivue, NVImage } from '@niivue/niivue';
 import {
-  affectedLobeIndices, lobeColormap, seedLobeSelection, toggleLobe,
+  affectedLobeIndices, canFilterByAffected, lobeColormap, seedLobeSelection,
+  toggleLobe,
 } from '../utils/lobeOverlay';
 import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getLobarPalette, getLesionByLobeUrl, getEntityRunInfo, getActiveSegmentationModel, getPipelineStatus } from '../services/api';
 import { replaceViewerVolumes } from '../services/viewerVolumes';
@@ -507,7 +508,9 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     }
     
     const newOpacity = showMask ? 0 : maskOpacity;
-    nvRef.current.setOpacity(showAtlas ? 2 : 1, newOpacity);
+    // Индекс берётся из самой сцены: раскладка томов не должна быть
+    // записана во втором месте — именно так уже ломался этот компонент.
+    nvRef.current.setOpacity(maskVolumeIndex(), newOpacity);
     setShowMask(!showMask);
   };
 
@@ -518,8 +521,19 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     setMaskOpacity(value);
     
     if (nvRef.current && nvRef.current.volumes && nvRef.current.volumes.length >= 2 && showMask) {
-      nvRef.current.setOpacity(showAtlas ? 2 : 1, value);
+      nvRef.current.setOpacity(maskVolumeIndex(), value);
     }
+  };
+
+  /** Где в сцене лежит маска: спрашиваем сцену, а не угадываем по режиму. */
+  const maskVolumeIndex = () => {
+    const nv = nvRef.current;
+    const layer = lobarLayerRef.current;
+    if (!nv) return 1;
+    const overlay = layer?.kind === 'outline' ? layer.volume : null;
+    const index = nv.volumes.findIndex((volume) => volume !== nv.volumes[0]
+      && volume !== overlay);
+    return index === -1 ? 1 : index;
   };
 
   const removeLobarLayer = (invalidate = true) => {
@@ -578,7 +592,12 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
       ]);
       if (request !== lobarRequestRef.current || nv !== nvRef.current) return;
       const palette = isOutline ? lobes : [...lobes, OUTSIDE_ATLAS];
-      const affected = isOutline ? affectedLobeIndices(file, lobes) : null;
+      // Отчёт приходит из двух мест: локальный прогон кладёт его в файл,
+      // экспертный просмотрщик (путь ПМИ) — в запись Каппы. Брать только
+      // первый значило оставлять затронутость неизвестной на всём пути
+      // Каппы и на каждом прогоне РС, где лобарного отчёта нет вовсе.
+      const report = file.lobar_report || kappaLobarReport || null;
+      const affected = isOutline ? affectedLobeIndices(report, lobes) : null;
       colorLobes(volume, palette, isOutline
         ? { tint: true, visibleIndices: onlyAffectedLobes ? affected : null }
         : {});
@@ -660,7 +679,10 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
 
   const handleLobeHover = (event) => {
     const lookup = lobarLayerRef.current?.lookup;
-    if (lookup && nvRef.current && atlasOpacity > 0) {
+    // В режиме «поражение по долям» ползунок прозрачности долей отключён,
+    // поэтому оставленный в нуле он навсегда гасил бы подсказку без видимой
+    // причины. Гасим только там, где ползунком можно воспользоваться.
+    if (lookup && nvRef.current && (lesionByLobe || atlasOpacity > 0)) {
       setHoverLobeIndex(lobeAtPointer(nvRef.current, lookup, event));
     }
   };
@@ -906,12 +928,17 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
               </div>
               {showAtlas && (
                 <Space wrap size={[12, 4]}>
-                  <Checkbox
-                    checked={onlyAffectedLobes}
-                    onChange={(e) => handleOnlyAffected(e.target.checked)}
-                  >
-                    Только затронутые
-                  </Checkbox>
+                  <Tooltip title={canFilterByAffected(lobarLayer) ? '' :
+                    'Для этого снимка нет отчёта о локализации, поэтому какие '
+                    + 'доли затронуты — неизвестно. Показаны все.'}>
+                    <Checkbox
+                      checked={canFilterByAffected(lobarLayer) && onlyAffectedLobes}
+                      disabled={!canFilterByAffected(lobarLayer)}
+                      onChange={(e) => handleOnlyAffected(e.target.checked)}
+                    >
+                      Только затронутые
+                    </Checkbox>
+                  </Tooltip>
                   <LobeLegend
                     entries={lobarLayer.entries}
                     selected={selectedLobes}
@@ -920,7 +947,13 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 </Space>
               )}
               {lesionByLobe && showMask && (
-                <LobeLegend entries={lobarLayer.entries} />
+                // В этом режиме нарисованы ВСЕ доли, и легенда обязана это
+                // показывать. По умолчанию выбор пуст, и все строки
+                // отрисовались бы погашенными — то есть ровно наоборот.
+                <LobeLegend
+                  entries={lobarLayer.entries}
+                  selected={new Set(lobarLayer.entries.map(({ index }) => index))}
+                />
               )}
               {lesionByLobe && lesionType === 'glioblastoma' && (
                 <span style={{ fontSize: 12, color: '#666' }}>
@@ -969,7 +1002,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 Очаг: {hoverVolume.cm3.toFixed(3)} см³
               </div>
             )}
-            {hoveredLobe && atlasOpacity > 0 && (
+            {hoveredLobe && (lesionByLobe || atlasOpacity > 0) && (
               <div role="status" style={{
                 position: 'absolute', top: hoverVolume ? 40 : 8, right: 8, zIndex: 5,
                 background: 'rgba(0,0,0,0.75)', color: '#fff',

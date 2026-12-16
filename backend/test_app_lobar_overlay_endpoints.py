@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import nibabel as nib
 import numpy as np
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -217,3 +218,20 @@ def test_shifted_legacy_mask_report_is_not_used_for_hover(overlay, recorded_grid
         assert hover["lobes"] == report["lobes"]
     else:
         assert hover is None
+
+
+def test_a_broken_atlas_config_is_404_not_500(tmp_path, monkeypatch):
+    """Отсутствующий или битый конфиг — «нет такого», а не «сломался сервер».
+
+    Соседняя строка той же функции уже отдаёт 404 на отсутствующий файл
+    соответствия; FileNotFoundError и KeyError пролетали мимо и становились
+    голыми пятисотками.
+    """
+    import app as app_module
+
+    monkeypatch.setattr(app_module.settings, "pipeline_root", tmp_path)
+
+    with pytest.raises(HTTPException) as excinfo:
+        app_module._lobar_config()
+
+    assert excinfo.value.status_code == 404

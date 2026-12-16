@@ -2575,10 +2575,22 @@ def _tracks_divergence(patient_id, sessions, unreliable_pairs, tracks,
 
 
 def _lobar_config():
+    """Конфиг лобарного атласа и путь к файлу соответствия.
+
+    Неприятности конфига — это 404, а не 500: соседняя строка уже так и
+    отвечает на отсутствующий файл соответствия, и расходиться им незачем.
+    Конфиг лежит в гите и смонтирован, так что случай редкий, но ответ
+    «сломался сервер» на «нет настройки» вводит в заблуждение.
+    """
     root = settings.pipeline_root
-    with (root / "configs/lobar_atlas_config.yaml").open(encoding="utf-8") as handle:
-        config = yaml.safe_load(handle)
-    mapping = root / config["mapping_file"]
+    try:
+        with (root / "configs/lobar_atlas_config.yaml").open(encoding="utf-8") as handle:
+            config = yaml.safe_load(handle) or {}
+        mapping = root / config["mapping_file"]
+    except (OSError, yaml.YAMLError, KeyError, TypeError) as exc:
+        logger.warning("Конфиг лобарного атласа недоступен: %s", exc)
+        raise HTTPException(
+            status_code=404, detail="Lobar atlas config is missing or invalid") from exc
     if not mapping.is_file():
         raise HTTPException(status_code=404, detail="Lobar mapping file not found")
     return config, mapping
