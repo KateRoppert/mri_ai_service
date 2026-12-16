@@ -148,3 +148,58 @@ def test_the_outline_is_one_voxel_thick():
     # Вдоль центральной линии: стенка, пусто внутри, стенка.
     line = shell[1:8, 4, 4].tolist()
     assert line == [1, 0, 0, 0, 0, 0, 1]
+
+
+# ------------------------------- цвета долей против палитры поражения
+
+#: Палитра маски во фронтенде (`createSegmentationColormap`, `createMsColormap`):
+#: зелёный некроз, жёлтый отёк, красная усиливающаяся опухоль. Здесь она
+#: продублирована осознанно — это контракт между просмотрщиком и атласом, и
+#: нарушить его можно только правкой одного из двух файлов.
+LESION_PALETTE = ("#00ff00", "#ffff00", "#ff0000")
+
+#: Порог различимости в OKLab ΔE ×100. Ниже — «трудно различить даже с полным
+#: цветовосприятием» по шкале валидатора категориальных палитр.
+MIN_DELTA_E = 15.0
+
+
+def _oklab(hex_color: str):
+    """sRGB → OKLab. Формула Björn Ottosson, та же, что в валидаторе палитр."""
+    import math
+
+    def to_linear(channel: float) -> float:
+        return (channel / 12.92 if channel <= 0.04045
+                else ((channel + 0.055) / 1.055) ** 2.4)
+
+    r, g, b = (to_linear(int(hex_color[i:i + 2], 16) / 255) for i in (1, 3, 5))
+    l = math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m = math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s = math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    return (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+
+
+def _delta_e(first: str, second: str) -> float:
+    a, b = _oklab(first), _oklab(second)
+    return 100 * sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
+def test_the_delta_e_helper_agrees_with_the_validator():
+    """Контроль самой меры: валидатор даёт 6.4 для этой пары."""
+    assert _delta_e("#e74c3c", "#ff0000") == pytest.approx(6.4, abs=0.3)
+
+
+@pytest.mark.parametrize("lesion_color", LESION_PALETTE)
+def test_no_lobe_colour_collides_with_the_lesion_palette(lesion_color):
+    """Доля и поражение не должны быть одного цвета.
+
+    Так было с лобной долей: `#e74c3c` против красной усиливающейся опухоли
+    `#ff0000` — ΔE 6.4 при нормальном зрении и 2.6 при дейтеранопии, то есть
+    один и тот же красный. На снимке контуры долей сливались с ободком
+    опухоли, и наложение было нечитаемым.
+    """
+    for entry in load_lobe_mapping(REAL_MAPPING)["palette"]:
+        distance = _delta_e(entry["color"], lesion_color)
+        assert distance >= MIN_DELTA_E, (
+            f"{entry['key']} {entry['color']} против {lesion_color}: ΔE {distance:.1f}")
