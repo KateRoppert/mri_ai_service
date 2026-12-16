@@ -6,32 +6,32 @@
     "frontal": {
       "name_en": "Frontal Lobe",
       "name_ru": "Лобная доля",
-      "color": "#5c6bc0"
+      "color": "#a93772"
     },
     "temporal": {
       "name_en": "Temporal Lobe",
       "name_ru": "Височная доля",
-      "color": "#2ecc71"
+      "color": "#137f1f"
     },
     "parietal": {
       "name_en": "Parietal Lobe",
       "name_ru": "Теменная доля",
-      "color": "#3498db"
+      "color": "#3069b2"
     },
     "occipital": {
       "name_en": "Occipital Lobe",
       "name_ru": "Затылочная доля",
-      "color": "#f39c12"
+      "color": "#b5820c"
     },
     "cingulate": {
       "name_en": "Cingulate Cortex",
       "name_ru": "Поясная извилина",
-      "color": "#9b59b6"
+      "color": "#9d77cc"
     },
     "insula": {
       "name_en": "Insular Cortex",
       "name_ru": "Островковая доля",
-      "color": "#1abc9c"
+      "color": "#00aa97"
     }
   },
   "regions": {
