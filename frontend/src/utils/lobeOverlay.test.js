@@ -12,6 +12,7 @@ import {
   affectedLobeIndices,
   lobeColormap,
   sameSet,
+  canFilterByAffected,
   seedLobeSelection,
   tintRgb,
   toggleLobe,
@@ -64,7 +65,7 @@ describe('lobeColormap', () => {
 });
 
 describe('affectedLobeIndices', () => {
-  const report = (lobes) => ({ lobar_report: { lobes } });
+  const report = (lobes) => ({ lobes });
 
   it('берёт доли с ненулевым объёмом поражения', () => {
     const file = report({
@@ -107,10 +108,42 @@ describe('seedLobeSelection', () => {
     expect(seedLobeSelection(layer([1, 2], []), true)).toEqual(new Set());
   });
 
-  it('поля affected нет вовсе — показываем все, а не пустоту', () => {
-    // Та самая ошибка: affected лежал в ref, а читался из состояния, и
-    // undefined молча уводил в эту ветку.
+  it('затронутость неизвестна — показываем все, но это НЕ фильтрация', () => {
+    // Прежде этот тест закреплял откат как правильное поведение, и из-за
+    // этого ревью нашло ошибку, которую сьюта поймать не могла: у прогонов
+    // РС и у записей из Каппы лобарного отчёта нет, affected был null, а
+    // флажок «только затронутые» стоял и показывал все шесть долей.
+    //
+    // Откат остаётся — скрыть анатомию хуже, чем показать лишнее, — но
+    // вызывающий обязан различать «нечего фильтровать» и «отфильтровано».
     expect(seedLobeSelection(layer([1, 2, 3]), true)).toEqual(new Set([1, 2, 3]));
+    expect(canFilterByAffected(layer([1, 2, 3]))).toBe(false);
+    expect(canFilterByAffected(layer([1, 2, 3], [2]))).toBe(true);
+    expect(canFilterByAffected(layer([1, 2, 3], []))).toBe(true);
+  });
+});
+
+describe('affectedLobeIndices: две формы отчёта', () => {
+  it('читает локальный отчёт по total_volume_cm3', () => {
+    const report = { lobes: { frontal: { total_volume_cm3: 1.2 } } };
+    expect(affectedLobeIndices(report, PALETTE)).toEqual(new Set([1]));
+  });
+
+  it('читает отчёт из Каппы по cm3', () => {
+    // Данные есть, но под другим ключом и в другом месте. Из-за этого
+    // экспертный просмотрщик — путь ПМИ — не фильтровал доли вовсе.
+    const report = { lobes: { temporal: { cm3: 0.4 } } };
+    expect(affectedLobeIndices(report, PALETTE)).toEqual(new Set([2]));
+  });
+
+  it('нулевой объём в любой из форм не считается затронутым', () => {
+    expect(affectedLobeIndices({ lobes: { frontal: { cm3: 0 } } }, PALETTE))
+      .toEqual(new Set());
+  });
+
+  it('отчёта нет — null, то есть «неизвестно», а не «пусто»', () => {
+    expect(affectedLobeIndices(null, PALETTE)).toBeNull();
+    expect(affectedLobeIndices({}, PALETTE)).toBeNull();
   });
 });
 
