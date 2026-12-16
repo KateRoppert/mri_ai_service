@@ -95,14 +95,19 @@ function colorLobes(volume, palette, options = {}) {
 }
 
 /**
- * Какие доли рисовать: выбор в легенде главнее флажка «только затронутые».
+ * Набор долей, который флажок «только затронутые» засевает в выбор.
  *
- * Выбор — это прямое указание врача, флажок — умолчание. Пустой выбор
- * означает «я ничего не выбирал», а не «не показывать ничего».
+ * Флажок и выбор в легенде — не два независимых механизма, а один: флажок
+ * задаёт начальный набор, легенда его правит, а рисуется ровно выбор. Иначе
+ * легенда показывала бы одно, а снимок другое — именно это и было видно,
+ * когда при включённом флажке все доли в легенде выглядели невыбранными.
  */
-function visibleLobeIndices(layer, onlyAffected, selected) {
-  if (selected && selected.size) return selected;
-  return onlyAffected ? layer.affected : null;
+function seedLobeSelection(layer, onlyAffected) {
+  const present = new Set((layer?.entries || []).map(({ index }) => index));
+  if (!onlyAffected || !layer?.affected) return present;
+  // Нет лобарного отчёта — «затронутые» неизвестны, показываем все.
+  const affected = new Set([...layer.affected].filter((index) => present.has(index)));
+  return affected.size ? affected : present;
 }
 
 function affectedLobeIndices(file, palette) {
@@ -136,7 +141,6 @@ function LobeLegend({ entries, selected = new Set(), onToggle = null }) {
   // Свотчи НАСЫЩЕННЫЕ, хотя на снимке заливка бледная: именно они несут
   // опознание доли, потому что бледные оттенки между собой неразличимы.
   // Бледная заливка — тот же оттенок, так что связь читается.
-  const anySelected = selected.size > 0;
   return (
     <Space wrap size={[12, 4]} style={{ fontSize: 13 }} aria-label="Легенда долей">
       {entries.map(({ index, name_ru, color }) => {
@@ -154,9 +158,11 @@ function LobeLegend({ entries, selected = new Set(), onToggle = null }) {
               : undefined}
             style={{
               cursor: onToggle ? 'pointer' : 'default',
-              // Невыбранные гаснут только когда выбор вообще сделан: иначе
-              // пустой выбор выглядел бы как «всё выключено».
-              opacity: anySelected && !active ? 0.45 : 1,
+              // Легенда показывает ровно то, что нарисовано: погасшая доля
+              // на снимке отсутствует. Выбор теперь всегда осмыслен — его
+              // засевает флажок «только затронутые», — поэтому и погасить
+              // можно без оговорок.
+              opacity: active ? 1 : 0.45,
             }}
           >
             <span aria-hidden style={{ width: 12, height: 12, display: 'block',
@@ -684,10 +690,18 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     if (!nv || layer?.kind !== 'outline') return;
     colorLobes(layer.volume, layer.palette, {
       tint: true,
-      visibleIndices: visibleLobeIndices(layer, onlyAffectedLobes, selectedLobes),
+      visibleIndices: selectedLobes,
     });
     nv.updateGLVolume();
-  }, [onlyAffectedLobes, selectedLobes, lobarLayer]);
+  }, [selectedLobes, lobarLayer]);
+
+  // Флажок засевает выбор: при его смене и при загрузке слоя набор
+  // пересобирается заново, поэтому ручные правки легенды намеренно сбрасываются
+  // — иначе «только затронутые» ничего бы не значило после первого же клика.
+  useEffect(() => {
+    if (lobarLayer?.kind !== 'outline') return;
+    setSelectedLobes(seedLobeSelection(lobarLayer, onlyAffectedLobes));
+  }, [lobarLayer, onlyAffectedLobes]);
 
   const handleLobeHover = (event) => {
     const lookup = lobarLayerRef.current?.lookup;
