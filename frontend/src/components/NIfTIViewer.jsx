@@ -12,6 +12,9 @@ import {
   EnvironmentOutlined 
 } from '@ant-design/icons';
 import { Niivue, NVImage } from '@niivue/niivue';
+import {
+  affectedLobeIndices, lobeColormap, seedLobeSelection, toggleLobe,
+} from '../utils/lobeOverlay';
 import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getLobarPalette, getLesionByLobeUrl, getEntityRunInfo, getActiveSegmentationModel, getPipelineStatus } from '../services/api';
 import { replaceViewerVolumes } from '../services/viewerVolumes';
 import ValidationActions from './ValidationActions';
@@ -48,74 +51,9 @@ const createMsColormap = () => ({
   A: [0, 255],
 });
 
-// Доли рисуются ЗАЛИВКОЙ бледного оттенка своего цвета, а опухоль остаётся
-// насыщенной. Так разделяются фигура и фон: насыщенность принадлежит
-// поражению, бледность — анатомическому контексту, и они не спорят за
-// внимание. Контуры эту задачу не решили — шесть разноцветных линий читались
-// как шум, а единый нейтральный каркас лишил доли опознаваемости.
-//
-// РАЗЛИЧИМОСТЬ БЛЕДНЫХ ЗАЛИВОК МЕЖДУ СОБОЙ НЕДОСТИЖИМА, и это осознанно.
-// Осветление монотонно сближает цвета: по всем парам ΔE падает с 16.0 у
-// насыщенных до 10.5 при этом коэффициенте и 7.2 при более сильном. Поэтому
-// опознание доли несут ЛЕГЕНДА (её свотчи насыщенные и различимы) и выбор
-// долей в ней, а не способность отличить бледно-голубой от бледно-сиреневого
-// на снимке.
-const LOBE_TINT = 0.35;
-
-const hexToRgb = (hex) => [
-  parseInt(hex.slice(1, 3), 16),
-  parseInt(hex.slice(3, 5), 16),
-  parseInt(hex.slice(5, 7), 16),
-];
-
-/** Бледный оттенок того же цвета: подмешать белого. */
-const tintRgb = (hex, amount = LOBE_TINT) =>
-  hexToRgb(hex).map((channel) => Math.round(channel + (255 - channel) * amount));
-
-/**
- * Таблица цветов для тома долей.
- *
- * @param {object} options
- *   tint           — бледная заливка (наложение поверх снимка с опухолью)
- *   visibleIndices — какие доли рисовать; null означает «все»
- */
-function colorLobes(volume, palette, options = {}) {
-  const { tint = false, visibleIndices = null } = options;
-  const map = { I: [0], R: [0], G: [0], B: [0], A: [0] };
-  for (const { index, color } of palette) {
-    const [r, g, b] = tint ? tintRgb(color) : hexToRgb(color);
-    map.I.push(index);
-    map.R.push(r);
-    map.G.push(g);
-    map.B.push(b);
-    map.A.push(visibleIndices && !visibleIndices.has(index) ? 0 : 255);
-  }
+function colorLobes(volume, palette, options) {
   // Discrete LUT: even when a lobe is absent, its index keeps its own colour.
-  volume.setColormapLabel(map);
-}
-
-/**
- * Набор долей, который флажок «только затронутые» засевает в выбор.
- *
- * Флажок и выбор в легенде — не два независимых механизма, а один: флажок
- * задаёт начальный набор, легенда его правит, а рисуется ровно выбор. Иначе
- * легенда показывала бы одно, а снимок другое — именно это и было видно,
- * когда при включённом флажке все доли в легенде выглядели невыбранными.
- */
-function seedLobeSelection(layer, onlyAffected) {
-  const present = new Set((layer?.entries || []).map(({ index }) => index));
-  if (!onlyAffected || !layer?.affected) return present;
-  return new Set([...layer.affected].filter((index) => present.has(index)));
-}
-
-function affectedLobeIndices(file, palette) {
-  const lobes = file?.lobar_report?.lobes;
-  if (!lobes) return null;
-  const affected = new Set();
-  for (const { index, key } of palette) {
-    if ((lobes[key]?.total_volume_cm3 ?? 0) > 0) affected.add(index);
-  }
-  return affected.size ? affected : null;
+  volume.setColormapLabel(lobeColormap(palette, options));
 }
 
 function presentLobes(volume, palette) {
@@ -665,7 +603,13 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
       // `affected` обязано лежать и в состоянии, а не только в ref: засев
       // выбора идёт от состояния, и без этого поля он молча показывал все
       // доли — флажок «только затронутые» не работал.
-      setLobarLayer({ kind, entries: presentLobes(volume, palette), matchingReport, affected });
+      const entries = presentLobes(volume, palette);
+      setLobarLayer({ kind, entries, matchingReport, affected });
+      // Засев здесь, а не в эффекте по смене флажка: ручное снятие доли
+      // снимает флажок, и эффект тут же пересобрал бы набор, затерев правку.
+      if (isOutline) {
+        setSelectedLobes(seedLobeSelection({ entries, affected }, onlyAffectedLobes));
+      }
     } catch (err) {
       if (request === lobarRequestRef.current) {
         console.error('Ошибка загрузки долей:', err);
@@ -699,13 +643,20 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     nv.updateGLVolume();
   }, [selectedLobes, lobarLayer]);
 
-  // Флажок засевает выбор: при его смене и при загрузке слоя набор
-  // пересобирается заново, поэтому ручные правки легенды намеренно сбрасываются
-  // — иначе «только затронутые» ничего бы не значило после первого же клика.
-  useEffect(() => {
-    if (lobarLayer?.kind !== 'outline') return;
-    setSelectedLobes(seedLobeSelection(lobarLayer, onlyAffectedLobes));
-  }, [lobarLayer, onlyAffectedLobes]);
+  // Флажок утверждает «показаны ровно затронутые доли». Как только выбор от
+  // этого набора отступил, утверждение перестало быть правдой, и флажок
+  // обязан сняться — иначе интерфейс говорит о себе неверно.
+  const handleToggleLobe = (index) => {
+    const seed = seedLobeSelection(lobarLayer, true);
+    const { selection, matchesSeed } = toggleLobe(selectedLobes, index, seed);
+    setSelectedLobes(selection);
+    setOnlyAffectedLobes(matchesSeed);
+  };
+
+  const handleOnlyAffected = (checked) => {
+    setOnlyAffectedLobes(checked);
+    setSelectedLobes(seedLobeSelection(lobarLayer, checked));
+  };
 
   const handleLobeHover = (event) => {
     const lookup = lobarLayerRef.current?.lookup;
@@ -957,18 +908,14 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 <Space wrap size={[12, 4]}>
                   <Checkbox
                     checked={onlyAffectedLobes}
-                    onChange={(e) => setOnlyAffectedLobes(e.target.checked)}
+                    onChange={(e) => handleOnlyAffected(e.target.checked)}
                   >
                     Только затронутые
                   </Checkbox>
                   <LobeLegend
                     entries={lobarLayer.entries}
                     selected={selectedLobes}
-                    onToggle={(index) => setSelectedLobes((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(index)) next.delete(index); else next.add(index);
-                      return next;
-                    })}
+                    onToggle={handleToggleLobe}
                   />
                 </Space>
               )}
