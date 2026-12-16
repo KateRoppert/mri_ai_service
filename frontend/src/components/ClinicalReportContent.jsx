@@ -9,7 +9,7 @@
 import { useEffect, useState } from 'react';
 import { Table, Space, Spin, Alert, Tag, Tooltip, Row, Col, Statistic, Divider, Collapse, Tabs } from 'antd';
 import { MedicineBoxOutlined, ExperimentOutlined, EnvironmentOutlined } from '@ant-design/icons';
-import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap, getMsTrackingConfig } from '../services/api';
+import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap, getMsTrackingConfig, getLobarPalette } from '../services/api';
 import LongitudinalTimeline from './LongitudinalTimeline';
 import LesionTrajectories from './LesionTrajectories';
 
@@ -156,10 +156,24 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
   // врач видит привычную вкладку, а не пустую новую.
   const [trackingConfig, setTrackingConfig] = useState(
     { enabled: false, comparison_mode: false });
+  // Живая палитра долей. Цвет ЗАПЕЧЁН в lobar_report.json при его создании,
+  // поэтому отчёты, сделанные до смены палитры, несут старые цвета и таблица
+  // расходится с просмотрщиком. Цвет — это оформление, а не данные: берём
+  // его из того же источника, что и просмотрщик, и для исторических отчётов
+  // тоже.
+  const [lobePalette, setLobePalette] = useState(null);
   const [loaded, setLoaded] = useState(false);
   // Clinical-only: BIDS subject → real patient id (sub-001 → P000915). Never
   // populated in the Kappa/expert flow, keeping that view anonymous (variant A).
   const [patientMap, setPatientMap] = useState({});
+
+  useEffect(() => {
+    let cancelled = false;
+    getLobarPalette()
+      .then((palette) => { if (!cancelled) setLobePalette(palette); })
+      .catch(() => {});   // нет палитры — остаётся цвет из отчёта
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -569,7 +583,10 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
 
   const getLobarTableData = (report) => {
     if (!report?.lobes) return [];
-    return Object.entries(report.lobes).map(([key, lobe]) => ({ key, ...lobe }));
+    const live = new Map((lobePalette || []).map((entry) => [entry.key, entry.color]));
+    return Object.entries(report.lobes).map(([key, lobe]) => ({
+      key, ...lobe, color: live.get(key) || lobe.color,
+    }));
   };
 
   const mcdonaldColumns = [
