@@ -26,6 +26,7 @@ python -m pytest scripts/ -q
 python -m pytest utils/ -q
 python -m pytest --import-mode=importlib $(git ls-files 'tests/*.py' | grep /test_) -q   # tracked tests/; resource/ clashes with stdlib without importlib
 cd frontend && npm run lint
+cd frontend && npm test          # vitest, чистые функции без браузера
 ```
 
 Локальный frontend-dev: `cd frontend && npm run dev` (Vite проксирует `/api` и `/ws` на `:8000`).
@@ -78,6 +79,7 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
 - `configs/roles.yaml` — логин Kappa → роль (`radiologist` / `expert`), ПМИ таблица 18
 - `configs/quality_config.yaml` — пороги оценки качества, откалиброваны по клинической выборке
 - `configs/ms_tracking_config.yaml` — вкладка траекторий очагов РС: `enabled` (откат) и `comparison_mode` (сравнение методов, закрывается врачом) — ключи раздельные
+- `data/templates/lobar_atlas/lobar_mapping.json` — общий источник названий, цветов и порядка долей для отчёта и API палитры; во фронтенде не дублируется.
 - `backend/schema.sql` — SQLite-схема (не Postgres/Mongo)
 - `backend/data/` — volume: `brain_lesion.db` создаётся при первом запуске
 - `docs/SPEC.md` — MAS-рефакторинг; актуальный статус — `ROADMAP.md`
@@ -190,6 +192,13 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
   ложью «подключено как есть» и закрывает путь к обновлению из апстрима. Вся
   адаптация в модуле рядом; что взято, под какой лицензией и какие функции
   использовать нельзя — в `PROVENANCE.md` рядом с кодом.
+- **Фронтовые тесты есть, но только на чистых функциях.** `npm test` —
+  vitest, без браузера и без NiiVue: логика наложения долей вынесена в
+  `frontend/src/utils/lobeOverlay.js` именно ради проверяемости. Заведены
+  после двух подряд ошибок, которых не видят ни линтер, ни сборка: поле
+  читалось не оттуда, где лежало, а защитный откат маскировал это под
+  правдоподобное поведение. Новую чистую логику просмотрщика класть туда же,
+  а не в компонент.
 - **`npm run lint` сейчас не зелёный гейт**: 17 унаследованных замечаний
   (10 ошибок) в старых компонентах. Сверять надо не «ноль», а «не стало
   больше» (KI-088).
