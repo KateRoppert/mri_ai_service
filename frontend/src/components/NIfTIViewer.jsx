@@ -105,9 +105,7 @@ function colorLobes(volume, palette, options = {}) {
 function seedLobeSelection(layer, onlyAffected) {
   const present = new Set((layer?.entries || []).map(({ index }) => index));
   if (!onlyAffected || !layer?.affected) return present;
-  // Нет лобарного отчёта — «затронутые» неизвестны, показываем все.
-  const affected = new Set([...layer.affected].filter((index) => present.has(index)));
-  return affected.size ? affected : present;
+  return new Set([...layer.affected].filter((index) => present.has(index)));
 }
 
 function affectedLobeIndices(file, palette) {
@@ -648,7 +646,10 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
         : {});
       if (lobarLayerRef.current) removeLobarLayer(false);
 
-      const layer = { kind, volume, lookup: lookup || volume, palette, affected };
+      // В ref — объекты сцены NiiVue, в состоянии — то, что рисует интерфейс.
+      // `affected` живёт только в состоянии: две копии одного знания неизбежно
+      // разойдутся, и именно так флажок «только затронутые» и сломался.
+      const layer = { kind, volume, lookup: lookup || volume, palette };
       if (!isOutline) {
         layer.originalMask = nv.volumes[1];
         layer.wasLabeled = labeledMaskActiveRef.current;
@@ -661,7 +662,10 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
         nv.setVolume(volume, 1); // The original segmentation is drawn above the outline.
       }
       lobarLayerRef.current = layer;
-      setLobarLayer({ kind, entries: presentLobes(volume, palette), matchingReport });
+      // `affected` обязано лежать и в состоянии, а не только в ref: засев
+      // выбора идёт от состояния, и без этого поля он молча показывал все
+      // доли — флажок «только затронутые» не работал.
+      setLobarLayer({ kind, entries: presentLobes(volume, palette), matchingReport, affected });
     } catch (err) {
       if (request === lobarRequestRef.current) {
         console.error('Ошибка загрузки долей:', err);
