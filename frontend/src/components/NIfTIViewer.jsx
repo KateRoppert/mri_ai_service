@@ -2,7 +2,7 @@
  * Компонент для 3D визуализации NIfTI файлов с niivue
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Modal, Select, Spin, Alert, Space, Button, Slider, Row, Col, Popover, Radio, Checkbox, message } from 'antd';
+import { Modal, Select, Spin, Alert, Space, Button, Slider, Row, Col, Popover, Radio, Checkbox, Tooltip, message } from 'antd';
 import { 
   EyeOutlined, 
   EyeInvisibleOutlined,
