@@ -59,6 +59,22 @@ async def test_missing_modality_is_reported(case):
 
 
 @pytest.mark.asyncio
+async def test_cuda_without_kernels_falls_back_to_cpu(monkeypatch, caplog):
+    service = MgmtClfService()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+
+    def unsupported(*args, **kwargs):
+        raise RuntimeError("no kernel image is available for execution on the device")
+
+    monkeypatch.setattr(torch, "ones", unsupported)
+    monkeypatch.setattr(service_server, "load_model", lambda checkpoint, device: device)
+    await service.load_model()
+    assert service.model.type == service.device.type == "cpu"
+    assert "CPU" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_wrong_grid_is_a_failed_job_not_an_http_500(case, monkeypatch):
     service = MgmtClfService()
     async def ready():

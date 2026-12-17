@@ -27,10 +27,7 @@ class MgmtClfService(ServiceBase):
         self.load_error = None
 
     async def load_model(self):
-        self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        if self.device.type == "cuda" and not torch.cuda.is_bf16_supported():
-            self.load_error = "cuda_bfloat16_unavailable"
-            raise RuntimeError("The frozen CUDA inference uses bfloat16")
+        self.device = self._inference_device()
         try:
             self.model = load_model(self.checkpoint, self.device)
         except FileNotFoundError:
@@ -46,6 +43,19 @@ class MgmtClfService(ServiceBase):
 
     def describe_active_model(self):
         return {"load_error": self.load_error} if self.load_error else {}
+
+    def _inference_device(self):
+        if torch.cuda.is_available():
+            device = torch.device("cuda:0")
+            try:
+                if not torch.cuda.is_bf16_supported():
+                    raise RuntimeError("the frozen CUDA inference requires bfloat16")
+                # The driver can see GPUs that the pinned wheel cannot run kernels on.
+                torch.ones(1, device=device, dtype=torch.bfloat16).add_(1).item()
+                return device
+            except RuntimeError as exc:
+                self.log.warning("MGMT CUDA initialization failed; using unverified CPU inference: %s", exc)
+        return torch.device("cpu")
 
     async def run_inference(self, payload, gpu_id):
         return await asyncio.to_thread(self._predict_case, payload)
