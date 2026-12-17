@@ -98,6 +98,7 @@ def build_command(
         'stage_06_segmentation',
         'stage_07_inverse_transform',
         'stage_08_anatomical_analysis',
+        'stage_09_mgmt_status',
     ):
         lesion_type = config['general'].get('lesion_type', 'glioblastoma')
         cmd.extend(['--lesion-type', lesion_type])

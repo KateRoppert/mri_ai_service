@@ -122,6 +122,8 @@ def _validate_stages_section(stages: Dict[str, Any], config_dir: Path) -> None:
                        'stage_03_convert', 'stage_04_quality',
                        'stage_05_preprocessing', 'stage_06_segmentation',
                        'stage_07_inverse_transform', 'stage_08_anatomical_analysis']
+    if 'stage_09_mgmt_status' in stages:  # Older configs and run snapshots omit it.
+        required_stages.append('stage_09_mgmt_status')
     
     for stage_name in required_stages:
         if stage_name not in stages:
@@ -235,6 +237,7 @@ def get_stage_input_dir(stage_name: str, config: Dict[str, Any]) -> Path:
         'stage_06_segmentation': root_output / segmentation_input,
         'stage_07_inverse_transform': root_output / output_struct['stage_06'],
         'stage_08_anatomical_analysis': root_output / output_struct['stage_06'],
+        'stage_09_mgmt_status': root_output / output_struct['stage_05_data'],
     }
 
     return input_mapping[stage_name]
@@ -264,6 +267,7 @@ def get_stage_output_dir(stage_name: str, config: Dict[str, Any]) -> Path:
         'stage_06_segmentation': root_output / output_struct['stage_06'],
         'stage_07_inverse_transform': root_output / output_struct['stage_07'],
         'stage_08_anatomical_analysis': root_output / output_struct['stage_08'],
+        'stage_09_mgmt_status': root_output / output_struct['stage_06'],
     }
     
     return output_mapping[stage_name]
@@ -287,10 +291,16 @@ def get_enabled_stages(config: Dict[str, Any]) -> List[str]:
         'stage_05_preprocessing',
         'stage_06_segmentation',
         'stage_07_inverse_transform',
-        'stage_08_anatomical_analysis'
+        'stage_08_anatomical_analysis',
+        'stage_09_mgmt_status',
     ]
 
-    return [stage for stage in all_stages if config['stages'][stage]['enabled']]
+    lesion = config.get('general', {}).get('lesion_type', 'glioblastoma')
+    return [
+        stage for stage in all_stages
+        if config['stages'].get(stage, {}).get('enabled')
+        and (stage != 'stage_09_mgmt_status' or lesion == 'glioblastoma')
+    ]
 
 
 def load_lesion_type_config(lesion_type: str) -> Dict[str, Any]:

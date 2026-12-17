@@ -572,6 +572,9 @@ class PipelineManager:
                     kappa_user_name=kappa_user_name,
                 )
             
+            if lesion_type == "glioblastoma":
+                self.pin_mgmt_layout(output_path, run_id, config_path)
+
             # Формируем команду запуска
             cmd = [
                 "python",
@@ -642,8 +645,13 @@ class PipelineManager:
         try:
             with open(log_path, 'r', encoding='utf-8') as f:
                 lines = f.readlines()
-            
+
+            mgmt_running = False
             for line in lines:
+                if f"[{MGMT_STAGE_KEY}] STARTED" in line:
+                    mgmt_running = True
+                elif f"[{MGMT_STAGE_KEY}] SUCCESS" in line or f"[{MGMT_STAGE_KEY}] FAILED" in line:
+                    mgmt_running = False
                 if "[stage_" in line and "STARTED" in line:
                     try:
                         stage_part = line.split("[stage_")[1].split("]")[0]
@@ -679,6 +687,9 @@ class PipelineManager:
             
             total_progress = sum(stage["progress"] for stage in stages_status.values())
             overall_progress = round(total_progress / TOTAL_STAGES, 2)
+            if mgmt_running:
+                # The seven persisted clinical stage rows do not include optional MGMT.
+                overall_progress = min(overall_progress, 99.0)
             
             current_stage = 0
             for stage_num in range(1, TOTAL_STAGES + 1):
@@ -873,6 +884,65 @@ class PipelineManager:
         
         logger.info(f"Успешно загружено {len(reports)} лобарных отчётов")
         return reports
+
+    @staticmethod
+    def pin_mgmt_layout(output_path: str, run_id: str, config_path: Path) -> None:
+        """Keep only MGMT's layout after the general runtime YAML is cleaned up."""
+        try:
+            config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            if not ((config.get("stages") or {}).get(MGMT_STAGE_KEY) or {}).get("enabled"):
+                return
+            structure = config.get("output_structure") or {}
+            layout = {"stage_05_data": structure.get("stage_05_data", "preprocessed"),
+                      "stage_06": structure.get("stage_06", "segmentation")}
+            path = Path(output_path) / ".mgmt" / f"{run_id}.json"
+            path.parent.mkdir(exist_ok=True)
+            write_json_atomic(path, json.dumps(layout))
+        except (OSError, ValueError, yaml.YAMLError):
+            logger.warning("Cannot record MGMT output layout for run %s", run_id)
+
+    @staticmethod
+    def get_mgmt_layout(output_path: str, run_id: str) -> dict:
+        try:
+            path = Path(output_path) / ".mgmt" / f"{run_id}.json"
+            layout = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(layout, dict) and all(isinstance(layout.get(key), str)
+                                                for key in ("stage_05_data", "stage_06")):
+                return layout
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def get_mgmt_reports(self, output_path: str, layout: dict) -> list[MgmtReport]:
+        """Only return complete, session-matched MGMT reports; prefer the current layout."""
+        root = Path(output_path) / layout.get("stage_06", "segmentation")
+        input_dir = Path(output_path) / layout.get("stage_05_data", "preprocessed")
+        modalities = load_lesion_type_config("glioblastoma")["required_modalities"]
+        reports = {}
+        for pattern in (
+            f"sub-*/ses-*/anat/glioblastoma/*{REPORT_SUFFIX}",
+            f"sub-*/ses-*/anat/*{REPORT_SUFFIX}",
+        ):
+            for path in sorted(root.glob(pattern)):
+                patient, session, *_ = path.relative_to(root).parts
+                if (patient, session) in reports:
+                    continue
+                try:
+                    report = MgmtReport.model_validate_json(path.read_text(encoding="utf-8"))
+                    if (report.patient_id, report.session_id) != (patient, session):
+                        raise ValueError("Report identifiers do not match its directory")
+                    case = f"{patient}_{session}"
+                    anat = input_dir / patient / session / "anat"
+                    mask = path.with_name(path.name.removesuffix(REPORT_SUFFIX) + MASK_SUFFIX)
+                    if path.parent.name == "anat" and (path.parent / "glioblastoma" / mask.name).is_file():
+                        continue  # The legacy mask is no longer the active mask.
+                    brain_mask = brain_mask_path(input_dir, anat, case)
+                    if report.input_fingerprint != input_fingerprint(anat, case, modalities, mask, brain_mask):
+                        raise ValueError("Report inputs changed since inference")
+                    reports[patient, session] = report
+                except (OSError, ValueError):
+                    logger.warning("Skipping invalid MGMT report: %s", path.name)
+        return [reports[key] for key in sorted(reports)]
 
     def get_mcdonald_reports(self, output_path: str) -> Optional[List[Dict[str, Any]]]:
         """
