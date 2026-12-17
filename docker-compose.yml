@@ -199,6 +199,35 @@ services:
     memswap_limit: 4g
     profiles: ["full"]
 
+  # Research-only MGMT classification; stage 09 is opt-in in the pipeline.
+  service-mgmt-clf:
+    build:
+      context: ./services
+      dockerfile: mgmt-clf/Dockerfile
+      network: host
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        http_proxy: ${HTTP_PROXY:-}
+        https_proxy: ${HTTPS_PROXY:-}
+    image: brain-lesion-mgmt-clf:demo
+    ports:
+      - "5003:5003"
+    environment:
+      - TZ=Asia/Novosibirsk
+    volumes:
+      - ./demo_workspace:/workspace:ro
+      - /home:/home:ro
+      - ./services/mgmt-clf/weights:/app/weights:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    profiles: ["full"]
+
   # Точка приёма СИГМА для демонстрации. Порт наружу не публикуется:
   # веб ходит по имени sigma-emulator, а открытый порт выглядел бы как
   # настоящая платформа. docker-compose.barguzin.yml не трогаем.

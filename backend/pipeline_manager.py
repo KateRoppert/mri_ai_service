@@ -38,6 +38,10 @@ DATABASE_FILE = settings.database_url.split("sqlite:///", 1)[-1] or ""
 
 from utils.config_loader import load_lesion_type_config
 from utils.lesion_type_registry import pipeline_stages
+from utils.mgmt_report import (
+    MASK_SUFFIX, REPORT_SUFFIX, STAGE_KEY as MGMT_STAGE_KEY, MgmtReport, brain_mask_path, input_fingerprint,
+    write_json_atomic,
+)
 from utils.stage_reports import STAGE_REPORT_FILES
 from scripts.metadata_extractor import MetadataExtractor
 
@@ -55,6 +59,7 @@ _STAGE_KEY_BY_SCRIPT = {
     6: "stage_06_segmentation",
     7: "stage_07_inverse_transform",
     8: "stage_08_anatomical_analysis",
+    9: MGMT_STAGE_KEY,
 }
 
 
@@ -64,7 +69,8 @@ def _apply_lesion_stage_set(config: dict, lesion_type: str) -> None:
     pipeline_config.yaml is per-machine and uncommitted, so it cannot be the
     switch that turns preprocessing off for a chest radiograph. The same list
     is applied on resume: a stopped run's snapshot must not bring back a
-    stage this disease does not have.
+    stage this disease does not have. MGMT is optional even for glioblastoma:
+    preserve the explicit opt-in from the template (or the stopped snapshot).
     """
     enabled = {
         _STAGE_KEY_BY_SCRIPT[int(number)]
@@ -72,7 +78,9 @@ def _apply_lesion_stage_set(config: dict, lesion_type: str) -> None:
     }
     for name, stage in (config.get("stages") or {}).items():
         if isinstance(stage, dict):
-            stage["enabled"] = name in enabled
+            stage["enabled"] = name in enabled and (
+                name != MGMT_STAGE_KEY or stage.get("enabled") is True
+            )
 
 # run_id -> Popen of the orchestrator driving that run.
 #
