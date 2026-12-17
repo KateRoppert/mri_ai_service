@@ -74,6 +74,11 @@ export const getLobarReports = async (runId) => {
   return response.data;
 };
 
+export const getMgmtReports = async (runId) => {
+  const response = await apiClient.get(`/mgmt-report/${runId}`);
+  return { ...response.data, pending: response.status === 202 };
+};
+
 /**
  * Локализация очагов МС по McDonald-зонам (periventricular/juxtacortical/infratentorial)
  */
@@ -626,6 +631,7 @@ export default {
   getQualityReport,
   getVolumeReports,
   getLobarReports,
+  getMgmtReports,
   getMcdonaldReports,
   getLesionStatsReports,
   getLongitudinalReport,

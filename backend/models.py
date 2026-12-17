@@ -7,6 +7,8 @@ from typing import Any, Optional, List, Dict, Union
 from datetime import datetime
 from enum import Enum
 
+from utils.mgmt_report import MgmtReport
+
 
 class PipelineStatus(str, Enum):
     """Статусы выполнения pipeline"""
@@ -106,6 +108,12 @@ class LobarReportListResponse(BaseModel):
     """Список лобарных отчётов"""
     total: int = Field(..., description="Количество отчётов")
     reports: List[LobarReportResponse] = Field(..., description="Список отчётов")
+
+
+class MgmtReportListResponse(BaseModel):
+    total: int
+    reports: list[MgmtReport]
+
 
 class McDonaldZoneResult(BaseModel):
     """Результат классификации очагов МС по одной McDonald-зоне"""

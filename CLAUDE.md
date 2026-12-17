@@ -37,7 +37,7 @@ cd frontend && npm test          # vitest, чистые функции без б
 orchestrator.py          # CLI-запуск этапов из pipeline_config.yaml
 backend/                 # FastAPI: запуски, реестр пациентов, Kappa, маски, WS
 frontend/                # React 19 + Ant Design + NiiVue, axios в src/services/api.js
-scripts/01..08_*.py      # этапы пайплайна (+ preprocessing_steps/, quality_metrics/)
+scripts/01..09_*.py      # этапы пайплайна (+ preprocessing_steps/, quality_metrics/)
 services/gbm-seg         # nnUNet v1, Quart, порт 5000, lesion_type=glioblastoma
 services/ms-seg          # nnUNet v2 + CATMIL, порт 5001, lesion_type=multiple_sclerosis
 services/common/         # ServiceBase, контракт /predict (JSON с путями, shared volume)
@@ -63,8 +63,10 @@ Docker: 3 образа (`web`, `service-gbm-seg`, `service-ms-seg`). `web` ог�
 | 06 | `06_segmentation.py` | `segmentation` | диспетчер по `configs/services.yaml` |
 | 07 | `07_inverse_transform.py` | `segmentation` | маска в native space |
 | 08 | `08_lobar_localization.py` | `segmentation` | GBM: lobar/volume; MS: McDonald zones |
+| 09 | `09_mgmt_status.py` | `segmentation` | Только GBM, исследовательский отчёт MGMT; по умолчанию выключен |
 
-UI в `backend/config.py` нумерует этапы 1–7, пропуская выключенный metadata — не путать с номерами скриптов 01–08.
+UI в `backend/config.py` нумерует основные этапы 1–7, пропуская metadata.
+Опциональный этап 09 виден в журнале прогона и по результату в клиническом отчёте.
 
 Запуск можно остановить из UI и затем возобновить. Остановка мгновенная (убийство process-group). При возобновлении настройки предобработки сравниваются со снимком остановленного запуска.
 
@@ -74,7 +76,8 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
 
 - `pipeline_config.yaml` — мастер-конфиг (пути, workers, enable этапов)
 - `configs/lesion_types.yaml` — required modalities + reference + reports
-- `configs/services.yaml` — URL сегментационных сервисов (docker DNS)
+- `configs/services.yaml` — `services` выбирает сервис по типу поражения,
+  `analysis_services` — по идентификатору анализа (`mgmt` для этапа 09)
 - `configs/kappa_datasets.yaml` — Kappa dataset id по lesion_type
 - `configs/roles.yaml` — логин Kappa → роль (`radiologist` / `expert`), ПМИ таблица 18
 - `configs/quality_config.yaml` — пороги оценки качества, откалиброваны по клинической выборке
@@ -192,6 +195,14 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
   ложью «подключено как есть» и закрывает путь к обновлению из апстрима. Вся
   адаптация в модуле рядом; что взято, под какой лицензией и какие функции
   использовать нельзя — в `PROVENANCE.md` рядом с кодом.
+- **`services/mgmt-clf/vendor/` тоже не правится.** Порядок каналов, размер
+  тензора и порог заданы авторским кодом. Веса `best_auc.ckpt` не коммитятся:
+  разместить в `services/mgmt-clf/weights/`, хэш проверяется при старте.
+  `stages.stage_09_mgmt_status.enabled: true` включает MGMT только для
+  глиобластомы с предобработкой на FSL MNI152 1 мм. Для CLI на хосте задать
+  `service-url: http://localhost:5003`, если сервис слушает на этом хосте.
+  Исследовательская пометка и качество модели идут вместе с вероятностью
+  (KI-089).
 - **Неимпортированный компонент в JSX роняет весь экран в белое**, и ни
   сборка Vite, ни тесты этого не видят: Vite JSX-идентификаторы не
   разрешает. Ловит только `react/jsx-no-undef` в `eslint.config.js` — не

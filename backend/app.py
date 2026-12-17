@@ -69,6 +69,7 @@ from models import (
     NIfTIFilesResponse,
     VolumeReportListResponse,
     LobarReportListResponse,
+    MgmtReportListResponse,
     McDonaldReportListResponse,
     LesionStatsReport,
     LesionStatsListResponse,
@@ -1663,6 +1664,24 @@ async def get_lobar_reports(
         total=len(reports),
         reports=reports
     )
+
+@app.get("/api/mgmt-report/{run_id}", response_model=MgmtReportListResponse,
+         responses={202: {"model": MgmtReportListResponse, "description": "MGMT run in progress"}})
+async def get_mgmt_report(run_id: str, response: Response, db: Session = Depends(get_db)):
+    """Return research-only, session-level MGMT results with their provenance."""
+    run = get_pipeline_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    if run.lesion_type != "glioblastoma":
+        raise HTTPException(status_code=404, detail="MGMT reports are only available for glioblastoma")
+    layout = pipeline_manager.get_mgmt_layout(run.output_path, run_id)
+    reports = pipeline_manager.get_mgmt_reports(run.output_path, layout)
+    if layout and run.status in (PipelineStatus.PENDING.value, PipelineStatus.RUNNING.value):
+        response.status_code = 202  # Partial/empty results will be refreshed by the open report.
+    elif not reports:
+        raise HTTPException(status_code=404, detail="MGMT reports not found")
+    return MgmtReportListResponse(total=len(reports), reports=reports)
+
 
 @app.get("/api/mcdonald-reports/{run_id}", response_model=McDonaldReportListResponse)
 async def get_mcdonald_reports(
