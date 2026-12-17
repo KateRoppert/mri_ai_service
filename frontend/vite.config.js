@@ -21,5 +21,12 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-  }
+  },
+  test: {
+    // Чистые функции идут в node, рендер — в jsdom: окружение помечается
+    // в самом файле строкой `@vitest-environment jsdom`, чтобы быстрые
+    // тесты не платили за поднятие DOM.
+    environment: 'node',
+    setupFiles: ['./src/test/setup.js'],
+  },
 })
