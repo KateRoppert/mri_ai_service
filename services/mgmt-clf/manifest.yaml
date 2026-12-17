@@ -72,5 +72,5 @@ performance:
 # ответе сервиса, а не остаются в документации.
 deviations_from_author_pipeline:
   - "registration: ANTs (rigid, affine since 2026-12-15) instead of FSL FLIRT"
-  - "brain mask: one HD-BET mask shared by all four modalities instead of one per modality"
+  - "brain mask: one shared brain mask instead of separate HD-BET masks per modality"
   - "tumour segmentation: our own nnU-Net GBM service instead of the author's frozen workflow"
