@@ -97,6 +97,12 @@ vi.mock('../services/viewerVolumes', () => ({
 }));
 
 const api = await import('../services/api');
+
+/** Сцена догружена, когда кнопки панели перестали быть выключенными. */
+const whenReady = async (name) => {
+  await waitFor(() => expect(screen.getByRole('button', { name }).disabled).toBe(false));
+  return screen.getByRole('button', { name });
+};
 const { default: NIfTIViewer } = await import('./NIfTIViewer');
 
 const FILE = {
@@ -161,9 +167,9 @@ describe('NIfTIViewer: монтирование и панель долей', () 
   it('привязывает кнопку MGMT к пациенту и сессии выбранного снимка', async () => {
     render(<NIfTIViewer visible runId="run-1" lesionType="glioblastoma" />);
 
-    // Ждём именно кнопку, а не список файлов: сцена догружается позже, а до
-    // неё выбранного снимка нет и привязывать результат не к чему.
-    await userEvent.click(await screen.findByRole('button', { name: /MGMT статус/ }));
+    // Ждём, пока кнопка оживёт: до загрузки сцены выбранного снимка нет и
+    // привязывать результат не к чему, поэтому она намеренно выключена.
+    await userEvent.click(await whenReady(/MGMT статус/));
 
     expect(api.runMgmtReport).toHaveBeenCalledWith('run-1', 'sub-001', 'ses-001');
   });
@@ -172,7 +178,7 @@ describe('NIfTIViewer: монтирование и панель долей', () 
     // Состояние поднято в просмотрщик и передано в отчёт пропом. Второй
     // запрос означал бы два независимых состояния, которые разойдутся.
     render(<NIfTIViewer visible runId="run-1" lesionType="glioblastoma" />);
-    await screen.findByRole('button', { name: /MGMT статус/ });
+    await whenReady(/MGMT статус/);
 
     expect(api.getMgmtReports).toHaveBeenCalledTimes(1);
   });
@@ -187,15 +193,40 @@ describe('NIfTIViewer: монтирование и панель долей', () 
 
   it('раскрывает панель долей по кнопке — путь, на котором дважды уезжал белый экран', async () => {
     render(<NIfTIViewer visible runId="run-1" lesionType="glioblastoma" />);
-    // «Поражение по долям» появляется только с выбранным снимком — ждём её
-    // как признак догруженной сцены: до этого «Показать доли» заблокирована,
-    // и клик по ней ничего бы не открыл.
-    await screen.findByRole('button', { name: /Поражение по долям/ });
-
-    await userEvent.click(screen.getByRole('button', { name: /Показать доли/ }));
+    // До загрузки сцены «Показать доли» заблокирована, и клик по ней ничего
+    // бы не открыл — ждём, пока она оживёт.
+    await userEvent.click(await whenReady(/Показать доли/));
 
     expect(await screen.findByText('Только затронутые')).toBeTruthy();
     expect(screen.getByText('Височная доля')).toBeTruthy();
+  });
+
+  it('раскладывает панель по смысловым группам, а не по колонкам', async () => {
+    // Порядок — это и есть разметка: что смотрим, что показываем, что
+    // делаем. До 18.12.2026 панель была Row из колонок с двумя `flex="auto"`,
+    // и добавленная кнопка перетягивала ширину — слайдер уезжал к правому
+    // краю, кнопки сваливались на вторую строку.
+    render(<NIfTIViewer visible runId="run-1" lesionType="glioblastoma" />);
+    await whenReady(/MGMT статус/);
+
+    const titles = ['Снимок', 'Маска поражения', 'Доли мозга', 'Анализ', 'Вид'];
+    const rendered = [...document.querySelectorAll('span')]
+      .map((node) => node.textContent.trim())
+      .filter((text) => titles.includes(text));
+
+    expect(rendered).toEqual(titles);
+  });
+
+  it('не держит на экране выключенный слайдер прозрачности долей', async () => {
+    // Вторая строка панели появляется только когда доли нарисованы: раньше
+    // она висела всегда с намертво выключенным слайдером.
+    render(<NIfTIViewer visible runId="run-1" lesionType="glioblastoma" />);
+    const lobes = await whenReady(/Показать доли/);
+    expect(screen.queryByText('Прозрачность долей:')).toBeNull();
+
+    await userEvent.click(lobes);
+
+    expect(await screen.findByText('Прозрачность долей:')).toBeTruthy();
   });
 
   // ПОЧЕМУ ЭТОТ ТЕСТ ВСЁ-ТАКИ ЗДЕСЬ.

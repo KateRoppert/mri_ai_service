@@ -56,6 +56,15 @@ describe('MgmtStatus', () => {
     expect(button.textContent).toMatch(/Классификация/);
   });
 
+  it('говорит, сколько ждать, пока идёт расчёт', () => {
+    // 103 с на сессию, из них 102 — коррекция поля N4 в авторском
+    // препроцессинге. Ускорить нельзя, а молчать на две минуты нельзя тем
+    // более: ожидание без срока читается как зависание.
+    render(<MgmtStatus onRun={vi.fn()} job={{ state: 'running', error: null }} />);
+
+    expect(screen.getByText(/около 2 минут/)).toBeTruthy();
+  });
+
   it('показывает одну строку со звёздочкой, когда отчёт готов', () => {
     render(<MgmtStatus onRun={vi.fn()} report={REPORT} />);
 

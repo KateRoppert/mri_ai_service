@@ -33,17 +33,27 @@ const MgmtStatus = ({ report = null, job = null, onRun, disabledReason = null })
   const running = job?.state === 'running';
   return (
     <Space wrap size="small">
+      {/* Обёртка в span обязательна: заблокированная кнопка не отдаёт
+          события мыши, и подсказка на ней не всплыла бы. */}
       <Tooltip title={disabledReason || ''}>
-        <Button
-          size="small"
-          icon={<ExperimentOutlined />}
-          loading={running}
-          disabled={running || Boolean(disabledReason)}
-          onClick={onRun}
-        >
-          {running ? 'Классификация…' : 'MGMT статус'}
-        </Button>
+        <span>
+          <Button
+            size="small"
+            icon={<ExperimentOutlined />}
+            loading={running}
+            disabled={running || Boolean(disabledReason)}
+            onClick={onRun}
+          >
+            {running ? 'Классификация…' : 'MGMT статус'}
+          </Button>
+        </span>
       </Tooltip>
+      {running && (
+        // Больше полутора минут уходит на коррекцию поля N4 в авторском
+        // препроцессинге, и ускорить это нечем. Ожидание без названного
+        // срока читается как зависший интерфейс — а это мы уже проходили.
+        <span style={{ fontSize: 12, color: '#999' }}>около 2 минут</span>
+      )}
       {job?.state === 'failed' && (
         <span style={{ fontSize: 12, color: '#cf1322' }}>
           Не удалось: {job.error}
