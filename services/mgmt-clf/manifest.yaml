@@ -1,5 +1,6 @@
 # Service manifest for mgmt-clf (MGMT promoter methylation classification).
-# Served at GET /manifest. Stage 09 reads output.kind and does not expect a mask.
+# Served at GET /manifest. The backend reads output.kind and expects no mask
+# back: MGMT is a classification run on the doctor's request, not a stage.
 
 service:
   id: mgmt-clf
