@@ -23,9 +23,8 @@ def test_tuberculosis_runs_three_stages():
 
 
 @pytest.mark.parametrize("lesion_type", ["glioblastoma", "multiple_sclerosis"])
-def test_mri_types_keep_the_full_pipeline_and_only_gbm_supports_mgmt(lesion_type):
-    optional_stages = [9] if lesion_type == "glioblastoma" else []
-    assert pipeline_stages(lesion_type) == FULL_MRI_PIPELINE + optional_stages
+def test_mri_types_keep_the_full_pipeline(lesion_type):
+    assert pipeline_stages(lesion_type) == FULL_MRI_PIPELINE
 
 
 def test_modality_map_only_for_tuberculosis():

@@ -139,13 +139,6 @@ stages:
       benchmark: false
       results_dir: /media/ssd/roppert/UPENN-GBM_preprocessed_4/benchmark_results/stage_08
 
-  stage_09_mgmt_status:
-    enabled: false  # Research only; glioblastoma with MNI152 1 mm preprocessing.
-    script: scripts/09_mgmt_status.py
-    args:
-      skip-existing: true
-      service-url: null  # Defaults to the Compose registry; use localhost:5003 for host CLI.
-
 # ============================================
 # НАСТРОЙКИ ОТЧЕТНОСТИ
 # ============================================

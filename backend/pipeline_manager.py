@@ -39,8 +39,7 @@ DATABASE_FILE = settings.database_url.split("sqlite:///", 1)[-1] or ""
 from utils.config_loader import load_lesion_type_config
 from utils.lesion_type_registry import pipeline_stages
 from utils.mgmt_report import (
-    MASK_SUFFIX, REPORT_SUFFIX, STAGE_KEY as MGMT_STAGE_KEY, MgmtReport, brain_mask_path, input_fingerprint,
-    write_json_atomic,
+    MASK_SUFFIX, REPORT_SUFFIX, MgmtReport, brain_mask_path, input_fingerprint, write_json_atomic,
 )
 from utils.stage_reports import STAGE_REPORT_FILES
 from scripts.metadata_extractor import MetadataExtractor
@@ -59,7 +58,6 @@ _STAGE_KEY_BY_SCRIPT = {
     6: "stage_06_segmentation",
     7: "stage_07_inverse_transform",
     8: "stage_08_anatomical_analysis",
-    9: MGMT_STAGE_KEY,
 }
 
 
@@ -69,8 +67,7 @@ def _apply_lesion_stage_set(config: dict, lesion_type: str) -> None:
     pipeline_config.yaml is per-machine and uncommitted, so it cannot be the
     switch that turns preprocessing off for a chest radiograph. The same list
     is applied on resume: a stopped run's snapshot must not bring back a
-    stage this disease does not have. MGMT is optional even for glioblastoma:
-    preserve the explicit opt-in from the template (or the stopped snapshot).
+    stage this disease does not have.
     """
     enabled = {
         _STAGE_KEY_BY_SCRIPT[int(number)]
@@ -78,9 +75,7 @@ def _apply_lesion_stage_set(config: dict, lesion_type: str) -> None:
     }
     for name, stage in (config.get("stages") or {}).items():
         if isinstance(stage, dict):
-            stage["enabled"] = name in enabled and (
-                name != MGMT_STAGE_KEY or stage.get("enabled") is True
-            )
+            stage["enabled"] = name in enabled
 
 # run_id -> Popen of the orchestrator driving that run.
 #
@@ -646,12 +641,7 @@ class PipelineManager:
             with open(log_path, 'r', encoding='utf-8') as f:
                 lines = f.readlines()
 
-            mgmt_running = False
             for line in lines:
-                if f"[{MGMT_STAGE_KEY}] STARTED" in line:
-                    mgmt_running = True
-                elif f"[{MGMT_STAGE_KEY}] SUCCESS" in line or f"[{MGMT_STAGE_KEY}] FAILED" in line:
-                    mgmt_running = False
                 if "[stage_" in line and "STARTED" in line:
                     try:
                         stage_part = line.split("[stage_")[1].split("]")[0]
@@ -687,9 +677,6 @@ class PipelineManager:
             
             total_progress = sum(stage["progress"] for stage in stages_status.values())
             overall_progress = round(total_progress / TOTAL_STAGES, 2)
-            if mgmt_running:
-                # The seven persisted clinical stage rows do not include optional MGMT.
-                overall_progress = min(overall_progress, 99.0)
             
             current_stage = 0
             for stage_num in range(1, TOTAL_STAGES + 1):
@@ -887,11 +874,14 @@ class PipelineManager:
 
     @staticmethod
     def pin_mgmt_layout(output_path: str, run_id: str, config_path: Path) -> None:
-        """Keep only MGMT's layout after the general runtime YAML is cleaned up."""
+        """Keep only MGMT's layout after the general runtime YAML is cleaned up.
+
+        Written for every glioblastoma run, because the doctor can ask for the
+        analysis days later, when the runtime YAML is long gone and the live
+        config describes different directories.
+        """
         try:
             config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-            if not ((config.get("stages") or {}).get(MGMT_STAGE_KEY) or {}).get("enabled"):
-                return
             structure = config.get("output_structure") or {}
             layout = {"stage_05_data": structure.get("stage_05_data", "preprocessed"),
                       "stage_06": structure.get("stage_06", "segmentation")}

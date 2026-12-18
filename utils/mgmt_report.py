@@ -10,7 +10,6 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Probability = Annotated[float, Field(ge=0, le=1, strict=True)]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
-STAGE_KEY = "stage_09_mgmt_status"
 MASK_SUFFIX = "_segmask.nii.gz"
 REPORT_SUFFIX = "_mgmt_report.json"
 

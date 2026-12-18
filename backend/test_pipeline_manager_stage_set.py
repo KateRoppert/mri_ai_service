@@ -9,7 +9,6 @@ run's snapshot.
 import sys
 from pathlib import Path
 
-import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -88,22 +87,3 @@ def test_glioblastoma_stage_set_is_unchanged(tmp_path):
 def test_snapshot_path_applies_the_same_set(tmp_path):
     cfg = _runtime_config_from_snapshot(tmp_path, lesion_type="tuberculosis")
     assert cfg["stages"]["stage_05_preprocessing"]["enabled"] is False
-
-
-@pytest.mark.parametrize("lesion, enabled, expected", [
-    ("glioblastoma", False, False), ("glioblastoma", True, True),
-    ("multiple_sclerosis", True, False), ("tuberculosis", True, False),
-])
-def test_optional_mgmt_requires_opt_in_on_start_and_resume(tmp_path, lesion, enabled, expected):
-    pm = _manager(tmp_path)
-    key = "stage_09_mgmt_status"
-    template = _load(pm.config_template)
-    template["stages"][key] = {"enabled": enabled, "script": "scripts/09_mgmt_status.py", "args": {}}
-    pm.config_template.write_text(yaml.safe_dump(template))
-    args = ("run", str(tmp_path / "in"), str(tmp_path / "out"))
-    assert _load(pm.create_runtime_config(*args, lesion_type=lesion))["stages"][key]["enabled"] is expected
-    snapshot = tmp_path / "stopped.yaml"
-    snapshot.write_text(yaml.safe_dump(template))
-    assert _load(pm.create_runtime_config_from_snapshot(
-        *args, snapshot, lesion_type=lesion,
-    ))["stages"][key]["enabled"] is expected

@@ -74,7 +74,7 @@ def test_missing_run_absent_report_and_non_gbm_return_not_found(reports):
 
 def test_active_opted_in_run_marks_response_pending(reports, tmp_path):
     config = tmp_path / "retained.yaml"
-    config.write_text("stages: {stage_09_mgmt_status: {enabled: true}}\n")
+    config.write_text("output_structure: {}\n")
     backend.pipeline_manager.pin_mgmt_layout(reports.output_path, "known", config)
     reports.status = "running"
     client = TestClient(backend.app)
@@ -87,10 +87,7 @@ def test_active_opted_in_run_marks_response_pending(reports, tmp_path):
 
 def test_custom_layout_is_preserved_and_stale_results_are_withheld(reports, tmp_path):
     config = tmp_path / "runtime.yaml"
-    config.write_text(
-        "stages: {stage_09_mgmt_status: {enabled: true}}\n"
-        "output_structure: {stage_05_data: aligned, stage_06: masks}\n"
-    )
+    config.write_text("output_structure: {stage_05_data: aligned, stage_06: masks}\n")
     backend.pipeline_manager.pin_mgmt_layout(reports.output_path, "known", config)
     config.unlink()
     valid = write_report(reports, preprocessed="aligned", segmentation="masks")
@@ -98,3 +95,20 @@ def test_custom_layout_is_preserved_and_stale_results_are_withheld(reports, tmp_
     assert client.get("/api/mgmt-report/known").json() == {"total": 1, "reports": [valid]}
     (tmp_path / "aligned/sub-003/ses-001/anat/sub-003_ses-001_t2.nii.gz").write_bytes(b"new image")
     assert client.get("/api/mgmt-report/known").status_code == 404
+
+
+def test_the_layout_is_pinned_for_every_glioblastoma_run(reports, tmp_path):
+    """Расчёт по кнопке может случиться через дни, когда рантайм-конфига уже нет.
+
+    Поэтому раскладка каталогов записывается при старте любого прогона
+    глиобластомы, а не только когда расчёт заказан заранее: заранее его теперь
+    никто не заказывает.
+    """
+    config = tmp_path / "runtime.yaml"
+    config.write_text("output_structure: {stage_05_data: aligned, stage_06: masks}\n")
+
+    backend.pipeline_manager.pin_mgmt_layout(reports.output_path, "known", config)
+
+    assert backend.pipeline_manager.get_mgmt_layout(reports.output_path, "known") == {
+        "stage_05_data": "aligned", "stage_06": "masks",
+    }

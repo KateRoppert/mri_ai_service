@@ -1,4 +1,12 @@
-"""Optional research-only MGMT analysis of stage 05 images and stage 06 masks."""
+"""Research-only MGMT analysis of stage 05 images and stage 06 masks.
+
+Not a pipeline stage since 18.12.2026: an invisible stage reads as a frozen
+interface, so the analysis now runs on the doctor's request for one session.
+Two entry points share one code path — `run_sessions` with `only_case` for the
+backend, and the CLI below for batch research over a dataset. They differ only
+in `strict`: a batch run must survive one bad session, a single request must
+tell the doctor why nothing came back.
+"""
 import argparse
 import logging
 import os
@@ -21,6 +29,7 @@ from utils.mgmt_report import (
 
 logger = logging.getLogger(__name__)
 LESION = "glioblastoma"
+SERVICE_REGISTRY = ROOT / "configs" / "services.yaml"
 
 
 def request_prediction(client, url, payload, timeout=1800):
@@ -52,9 +61,16 @@ def request_prediction(client, url, payload, timeout=1800):
 
 
 def process_sessions(input_dir, output_dir, lesion_type, predict, *, skip_existing=False,
-                     max_subjects=None, checkpoint_sha256=None):
+                     max_subjects=None, checkpoint_sha256=None, only_case=None, strict=False):
+    """Analyse sessions under `input_dir`; return the case ids it matched.
+
+    The returned list is how a caller distinguishes "nothing to do" from
+    "the session is not here": with `only_case` set, an empty list means the
+    requested patient or session does not exist under these directories.
+    """
+    matched = []
     if lesion_type != LESION:
-        return
+        return matched
     config = load_lesion_type_config(LESION)
     reference = config["reference_modality"]
     modalities = config["required_modalities"]
@@ -65,6 +81,9 @@ def process_sessions(input_dir, output_dir, lesion_type, predict, *, skip_existi
             if not re.fullmatch(r"ses-\d+", session):
                 continue
             case = f"{subject.name}_{session}"
+            if only_case is not None and case != only_case:
+                continue
+            matched.append(case)
             relative = anat.relative_to(input_dir)
             mask_dir = output_dir / relative
             filename = f"{case}_{reference}{MASK_SUFFIX}"
@@ -115,7 +134,54 @@ def process_sessions(input_dir, output_dir, lesion_type, predict, *, skip_existi
                 logger.info("%s: saved %s", case, report_path.name)
             except (OSError, EOFError, ValueError, RuntimeError, TypeError, KeyError,
                     nib.filebasedimages.ImageFileError) as exc:
+                if strict:
+                    raise
                 logger.warning("%s: MGMT skipped: %s", case, exc)
+    return matched
+
+
+def resolve_service_url(override=None):
+    """URL of the MGMT service, or a reason it cannot be used.
+
+    Raises rather than returning a default: a wrong URL would reach some other
+    service and come back with a plausible number.
+    """
+    registry = yaml.safe_load(SERVICE_REGISTRY.read_text(encoding="utf-8"))
+    mgmt = registry["analysis_services"]["mgmt"]
+    if not mgmt["enabled"]:
+        raise RuntimeError("MGMT service is disabled in configs/services.yaml")
+    return (override or os.environ.get("MGMT_SERVICE_URL") or mgmt["url"]).rstrip("/")
+
+
+def run_sessions(input_dir, output_dir, *, only_case=None, max_subjects=None, service_url=None,
+                 skip_existing=True, strict=False):
+    """Run MGMT over `input_dir`, or over one session when `only_case` is set.
+
+    `strict` is the whole difference between the two callers: the CLI walks a
+    dataset and keeps going past a bad session, while a request for one session
+    must surface its reason. Note that the checkpoint hash is only advisory
+    here — it guards against a service serving a different fold, not against a
+    wrong result, which no check in this process can see.
+    """
+    url = resolve_service_url(service_url)
+    with requests.Session() as client:
+        checkpoint = None
+        try:
+            manifest = client.get(f"{url}/manifest", timeout=5)
+            manifest.raise_for_status()
+            checkpoint = manifest.json()["model"]["checkpoint_sha256"]
+        except (ValueError, KeyError, TypeError, RuntimeError, requests.RequestException) as exc:
+            if strict:
+                raise
+            logger.warning("Cannot verify MGMT service manifest: %s", exc)
+        matched = process_sessions(
+            input_dir, output_dir, LESION,
+            lambda payload: request_prediction(client, url, payload),
+            skip_existing=skip_existing, max_subjects=max_subjects,
+            checkpoint_sha256=checkpoint, only_case=only_case, strict=strict,
+        )
+    if only_case is not None and not matched:
+        raise ValueError(f"Session {only_case} not found under {input_dir}")
 
 
 def main():
@@ -134,29 +200,12 @@ def main():
     if args.lesion_type != LESION:
         return
     try:
-        registry = yaml.safe_load((ROOT / "configs" / "services.yaml").read_text(encoding="utf-8"))
-        mgmt = registry["analysis_services"]["mgmt"]
-        if not mgmt["enabled"]:
-            logger.info("MGMT service is disabled in the registry")
-            return
-        url = (args.service_url or os.environ.get("MGMT_SERVICE_URL") or mgmt["url"]).rstrip("/")
-    except (OSError, KeyError, TypeError, yaml.YAMLError) as exc:
-        logger.warning("Cannot load MGMT service configuration: %s", exc)
-        return
-    with requests.Session() as client:
-        checkpoint = None
-        try:
-            manifest = client.get(f"{url}/manifest", timeout=5)
-            manifest.raise_for_status()
-            checkpoint = manifest.json()["model"]["checkpoint_sha256"]
-        except (ValueError, KeyError, TypeError, requests.RequestException) as exc:
-            logger.warning("Cannot verify MGMT service manifest: %s", exc)
-        process_sessions(
-            args.input_dir, args.output_dir, args.lesion_type,
-            lambda payload: request_prediction(client, url, payload),
-            skip_existing=args.skip_existing, max_subjects=args.max_subjects,
-            checkpoint_sha256=checkpoint,
+        run_sessions(
+            args.input_dir, args.output_dir, max_subjects=args.max_subjects,
+            service_url=args.service_url, skip_existing=args.skip_existing,
         )
+    except (OSError, KeyError, TypeError, RuntimeError, yaml.YAMLError) as exc:
+        logger.warning("Cannot run MGMT analysis: %s", exc)
 
 
 if __name__ == "__main__":
