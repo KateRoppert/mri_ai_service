@@ -123,3 +123,18 @@ async def test_author_input_mapping_and_research_context(case, monkeypatch):
     assert [item.split(":")[0] for item in report["deviations"]] == [
         "registration", "brain mask", "tumour segmentation",
     ]
+
+
+@pytest.mark.asyncio
+async def test_the_report_records_how_many_threads_n4_used(case, monkeypatch):
+    """Число потоков меняет последний разряд результата — значит, это часть
+    происхождения, а не настройка производительности."""
+    service = MgmtClfService()
+    service.model = lambda tensor: torch.zeros((1, 1), device=tensor.device)
+    service.device = torch.device("cpu")
+    monkeypatch.setattr(service_server, "prepare_roi",
+                        lambda *_: np.zeros((len(MODALITIES), *TARGET), dtype=np.float32))
+
+    report = await service.run_inference(case, 0)
+
+    assert report["provenance"]["n4_threads"] == service_server.N4_THREADS

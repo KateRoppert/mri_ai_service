@@ -24,6 +24,7 @@ python -m pytest backend/ -q
 python -m pytest test_*.py -q
 python -m pytest scripts/ -q
 python -m pytest utils/ -q
+python -m pytest $(git ls-files 'services/*/src/test_*.py') -q   # только своим прогоном: наборы сервисов правят sys.path и ломают сборку backend/
 python -m pytest --import-mode=importlib $(git ls-files 'tests/*.py' | grep /test_) -q   # tracked tests/; resource/ clashes with stdlib without importlib
 cd frontend && npm run lint
 cd frontend && npm test          # vitest, чистые функции без браузера
@@ -207,9 +208,11 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
   одну сессию, состояние задач живёт в памяти бэкенда
   (`backend/mgmt_jobs.py`), а долговременный результат — отчёт на диске.
   Только глиобластома и только с предобработкой на FSL MNI152 1 мм. Около
-  двух минут на сессию, и GPU это не меняет: 99 % времени — N4 в авторском
-  препроцессинге, сама сеть считается 0.2 с (замер в KI-089). Пакетный
-  прогон по датасету остался в CLI: `python scripts/mgmt_status.py <preprocessed>
+  минуты на сессию, и GPU это не меняет: 99 % времени — N4 в авторском
+  препроцессинге, сама сеть считается 0.2 с (замер в KI-089). Зажим ITK в два
+  потока снят снаружи вендоренного кода (`services/mgmt-clf/src/n4_threads.py`,
+  `MGMT_N4_THREADS`, умолчание 8) — измерено, что это меняет вероятность в
+  шестом знаке. Пакетный прогон по датасету остался в CLI: `python scripts/mgmt_status.py <preprocessed>
   <segmentation> --service-url http://localhost:5003`.
 - **Неимпортированный компонент в JSX роняет весь экран в белое**, и ни
   сборка Vite, ни тесты этого не видят: Vite JSX-идентификаторы не

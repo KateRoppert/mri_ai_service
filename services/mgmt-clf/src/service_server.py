@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import torch
 
 from common.service_base import ServiceBase
+from n4_threads import N4_THREADS, itk_threads
 from vendor.inference import CHECKPOINT_SHA256, load_model, predict
 from vendor.preprocessing import MODALITIES, prepare_roi
 
@@ -88,7 +89,11 @@ class MgmtClfService(ServiceBase):
             for mod, path in images.items():
                 (roi_dir / f"{mod}_brain.nii.gz").symlink_to(path.resolve())
                 (roi_dir / f"{mod}_mask.nii.gz").symlink_to(brain_mask)
-            tensor = prepare_roi(roi_dir, segmentation)
+            # N4 — это 99 % времени расчёта, и вендоренный код зажимает его
+            # двумя потоками. Снимаем зажим снаружи; почему это безопасно —
+            # в `n4_threads.py`.
+            with itk_threads():
+                tensor = prepare_roi(roi_dir, segmentation)
         result = predict(self.model, tensor, self.device)
         origin = {key: result.pop(key) for key in ("pipeline_id", "mode", "cohort", "fold")}
         return {
@@ -99,6 +104,9 @@ class MgmtClfService(ServiceBase):
                 **origin,
                 "checkpoint_sha256": CHECKPOINT_SHA256,
                 "cuda_equivalence_unverified": self.device.type == "cpu",
+                # Часть происхождения, а не настройка скорости: число потоков
+                # меняет последний разряд результата (~1e-6 вероятности).
+                "n4_threads": N4_THREADS,
                 "performance": self.manifest["performance"],
             },
             "deviations": self.manifest["deviations_from_author_pipeline"],

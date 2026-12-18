@@ -215,6 +215,10 @@ services:
       - "5003:5003"
     environment:
       - TZ=Asia/Novosibirsk
+      # Потоки для N4 — это 99 % времени расчёта. Умолчание 8 оставляет ядра
+      # сегментации и людям; на выделенной машине можно поднять. Почему это
+      # безопасно — services/mgmt-clf/src/n4_threads.py.
+      - MGMT_N4_THREADS=${MGMT_N4_THREADS:-8}
     volumes:
       - ./demo_workspace:/workspace:ro
       - /home:/home:ro
