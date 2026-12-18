@@ -31,10 +31,29 @@ def test_mgmt_registry_is_keyed_by_analysis():
     )
 
 
-def test_only_glioblastoma_gets_stage_nine_and_mgmt_report():
+def test_only_glioblastoma_reports_mgmt():
+    """С 18.12.2026 MGMT не этап пайплайна, а расчёт по кнопке врача.
+
+    В `pipeline_stages` его поэтому нет ни у кого; в `reports` он остаётся —
+    отчёт глиобластома действительно отдаёт, просто по запросу.
+    """
     for lesion, entry in config("lesion_types.yaml").items():
-        assert (9 in entry["pipeline_stages"]) == (lesion == "glioblastoma")
+        assert 9 not in entry["pipeline_stages"]
         assert ("mgmt" in entry["reports"]) == (lesion == "glioblastoma")
+
+
+def test_every_runtime_module_reaches_the_image():
+    """Dockerfile копирует файлы поимённо, а не каталогом.
+
+    Забытый модуль не виден ни одному тесту: он падает при старте контейнера,
+    то есть у врача. Этот список и есть проверка.
+    """
+    dockerfile = (ROOT / "services" / "mgmt-clf" / "Dockerfile").read_text(encoding="utf-8")
+    modules = {path.name for path in (ROOT / "services" / "mgmt-clf" / "src").glob("*.py")
+               if not path.name.startswith("test_")}
+
+    assert modules, "в src не осталось модулей — проверка потеряла смысл"
+    assert [name for name in sorted(modules) if f"src/{name}" not in dockerfile] == []
 
 
 @pytest.mark.skipif(not shutil.which("docker"), reason="Compose is not installed")
