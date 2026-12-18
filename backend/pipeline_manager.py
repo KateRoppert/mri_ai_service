@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 # Script number in configs/lesion_types.yaml `pipeline_stages` -> the key
 # under `stages` in pipeline_config.yaml. Stage 02 is absent from every
 # disease's list on purpose (it re-reads tags stage 01 has already stripped).
+#: Output subdirectories MGMT reads when a run recorded none of its own.
+MGMT_DEFAULT_LAYOUT = {"stage_05_data": "preprocessed", "stage_06": "segmentation"}
+
 _STAGE_KEY_BY_SCRIPT = {
     1: "stage_01_reorganize",
     2: "stage_02_metadata",
@@ -893,6 +896,12 @@ class PipelineManager:
 
     @staticmethod
     def get_mgmt_layout(output_path: str, run_id: str) -> dict:
+        """Directory names this run used, falling back to the documented defaults.
+
+        Runs finished before 18.12.2026 recorded nothing, and guessing is safe
+        precisely because a wrong guess is loud: the analysis then reports the
+        session as missing, naming the directory it looked in.
+        """
         try:
             path = Path(output_path) / ".mgmt" / f"{run_id}.json"
             layout = json.loads(path.read_text(encoding="utf-8"))
@@ -901,7 +910,7 @@ class PipelineManager:
                 return layout
         except (OSError, ValueError):
             pass
-        return {}
+        return dict(MGMT_DEFAULT_LAYOUT)
 
     def get_mgmt_reports(self, output_path: str, layout: dict) -> list[MgmtReport]:
         """Only return complete, session-matched MGMT reports; prefer the current layout."""

@@ -3,7 +3,7 @@ Pydantic модели для API
 """
 
 from pydantic import BaseModel, Field, ConfigDict
-from typing import Any, Optional, List, Dict, Union
+from typing import Any, Literal, Optional, List, Dict, Union
 from datetime import datetime
 from enum import Enum
 
@@ -110,9 +110,27 @@ class LobarReportListResponse(BaseModel):
     reports: List[LobarReportResponse] = Field(..., description="Список отчётов")
 
 
+class MgmtJobState(BaseModel):
+    """Состояние расчёта MGMT, который идёт прямо сейчас или не удался.
+
+    Успешный расчёт состояния не оставляет: его результат — отчёт на диске.
+    """
+    state: Literal["running", "failed"]
+    error: Optional[str] = Field(None, description="Причина, которую читает врач")
+
+
 class MgmtReportListResponse(BaseModel):
     total: int
     reports: list[MgmtReport]
+    jobs: Dict[str, MgmtJobState] = Field(
+        default_factory=dict, description="Идущие и неудавшиеся расчёты, ключ — 'sub-003/ses-001'",
+    )
+
+
+class MgmtRunResponse(BaseModel):
+    """Ответ на запрос расчёта: либо он уже посчитан, либо запущен."""
+    state: Literal["running", "done"]
+    report: Optional[MgmtReport] = None
 
 
 class McDonaldZoneResult(BaseModel):
