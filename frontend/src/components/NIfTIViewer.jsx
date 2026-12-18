@@ -20,6 +20,8 @@ import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getLobarPalette, getL
 import { replaceViewerVolumes } from '../services/viewerVolumes';
 import ValidationActions from './ValidationActions';
 import ClinicalReportContent from './ClinicalReportContent';
+import MgmtStatus from './MgmtStatus';
+import useMgmtStatus from '../hooks/useMgmtStatus';
 import TbVerdict from './TbVerdict';
 
 /**
@@ -204,6 +206,18 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   const resolvedRunId = runId || (entityRun?.entityId === entityId ? entityRun?.runId : null);
   const atlasRunId = resolvedRunId;
   const canShowLobes = Boolean(atlasRunId && selectedFile && viewMode === 'atlas' && !isClassification);
+  // MGMT — только для глиобластомы и только по локальному прогону: на отчёте
+  // из Каппы входов (снимки этапа 05, маска этапа 06) нет, и сноска внизу
+  // отчёта там не появилась бы, то есть звёздочке не к чему было бы вести.
+  //
+  // Состояние живёт здесь, а не в двух кнопках по отдельности: кнопка в
+  // панели и кнопка в блоке сессии обязаны показывать одно и то же.
+  const mgmtStatus = useMgmtStatus(
+    !isClassification && lesionType === 'glioblastoma' && !kappaReport ? resolvedRunId : null,
+  );
+  const mgmtSession = mgmtStatus.enabled && selectedFile?.patient_id && selectedFile?.session_id
+    ? { patient: selectedFile.patient_id, session: selectedFile.session_id }
+    : null;
   const showAtlas = lobarLayer?.kind === 'outline';
   const lesionByLobe = lobarLayer?.kind === 'lesion';
   const hoveredLobe = lobarLayer?.entries.find(({ index }) => index === hoverLobeIndex);
@@ -913,6 +927,18 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   >
                     {showAtlas ? 'Скрыть доли' : 'Показать доли'}
                   </Button>
+                  {mgmtSession && (
+                    // Результат относится к выбранному снимку. На правленой
+                    // версии маски кнопка гаснет: отчёт считается по
+                    // канонической маске этапа 06, то есть ответ относился бы
+                    // не к тому, что на экране.
+                    <MgmtStatus
+                      report={mgmtStatus.reportFor(mgmtSession.patient, mgmtSession.session)}
+                      job={mgmtStatus.jobFor(mgmtSession.patient, mgmtSession.session)}
+                      onRun={() => mgmtStatus.run(mgmtSession.patient, mgmtSession.session)}
+                      disabledReason={activeMaskLabel ? 'Доступно для исходной маски сессии' : null}
+                    />
+                  )}
                 </Space>
               </Col>
               </>)}
@@ -1128,6 +1154,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 lesionType={lesionType}
                 kappaEntityInfo={kappaReport}
                 selectedPatientId={kappaReport ? undefined : selectedFile?.patient_id}
+                mgmt={mgmtStatus}
               />
             </div>
           )}

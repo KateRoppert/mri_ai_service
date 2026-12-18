@@ -80,6 +80,15 @@ export const getMgmtReports = async (runId) => {
 };
 
 /**
+ * Запустить исследовательский расчёт MGMT для одной сессии.
+ * Готовый отчёт возвращается сразу, без повторного счёта.
+ */
+export const runMgmtReport = async (runId, patientId, sessionId) => {
+  const response = await apiClient.post(`/mgmt-report/${runId}/${patientId}/${sessionId}`);
+  return response.data;
+};
+
+/**
  * Локализация очагов МС по McDonald-зонам (periventricular/juxtacortical/infratentorial)
  */
 export const getMcdonaldReports = async (runId) => {
@@ -632,6 +641,7 @@ export default {
   getVolumeReports,
   getLobarReports,
   getMgmtReports,
+  runMgmtReport,
   getMcdonaldReports,
   getLesionStatsReports,
   getLongitudinalReport,

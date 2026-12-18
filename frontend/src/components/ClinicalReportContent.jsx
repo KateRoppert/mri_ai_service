@@ -9,35 +9,24 @@
 import { useEffect, useState } from 'react';
 import { Table, Space, Spin, Alert, Tag, Tooltip, Row, Col, Statistic, Divider, Collapse, Tabs } from 'antd';
 import { MedicineBoxOutlined, ExperimentOutlined, EnvironmentOutlined } from '@ant-design/icons';
-import { getVolumeReports, getLobarReports, getMgmtReports, getLesionStatsReports, getMcdonaldReports, getPatientMap, getMsTrackingConfig, getLobarPalette } from '../services/api';
-import { formatMgmtReport } from '../utils/mgmtReport';
+import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap, getMsTrackingConfig, getLobarPalette } from '../services/api';
+import { MGMT_FOOTNOTE, formatMgmtReport } from '../utils/mgmtReport';
+import useMgmtStatus from '../hooks/useMgmtStatus';
+import MgmtStatus from './MgmtStatus';
 import LongitudinalTimeline from './LongitudinalTimeline';
 import LesionTrajectories from './LesionTrajectories';
 
-const NO_REPORTS = [];
-const sessionKey = (report) => `${report.patient_id}/${report.session_id}`;
-
-function MgmtReportBlock({ report }) {
-  const display = formatMgmtReport(report);
-  if (!display) return null;
-  return (
-    <Alert
-      style={{ marginBottom: 16 }}
-      type="warning"
-      showIcon
-      title="MGMT — исследовательская оценка по МРТ"
-      description={(
-        <div>
-          <div><strong>{display.notice}</strong></div>
-          <div>Вероятность метилирования по модели: {display.probability}</div>
-          <div>{display.conclusion} (порог {display.threshold}).</div>
-          <div>{display.quality}</div>
-          {display.deviceNote && <div>{display.deviceNote}</div>}
-        </div>
-      )}
-    />
-  );
-}
+//: Стиль серой плашки со сноской внизу блока сессии.
+const FOOTNOTE_STYLE = {
+  marginTop: 20,
+  padding: '10px 14px',
+  background: '#fafafa',
+  borderRadius: 4,
+  border: '1px solid #f0f0f0',
+  fontSize: 12,
+  color: '#888',
+  lineHeight: 1.6,
+};
 
 // Sort report blocks by patient, then session (chronological — ses-001
 // is earliest). Critical for MS where session order carries meaning.
@@ -169,14 +158,21 @@ const normalizeKappaEntity = (info) => {
   return { volumeReports, lobarReports, lesionStatsReports, mcdonaldReports };
 };
 
-const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblastoma', kappaEntityInfo = null, selectedPatientId = null, onPatientsChange = null }) => {
+/**
+ * @param mgmt — состояние MGMT, поднятое в просмотрщик. Под визуализацией
+ *   отчёт управляемый: кнопок две (здесь и в панели), и состояние у них одно.
+ *   Отдельным окном проп не передаётся, и отчёт запрашивает состояние сам.
+ */
+const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblastoma', kappaEntityInfo = null, selectedPatientId = null, onPatientsChange = null, mgmt = null }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [volumeReports, setVolumeReports] = useState([]);
   const [lobarReports, setLobarReports] = useState([]);
-  const [mgmtResult, setMgmtResult] = useState(null);
-  const localGbmRun = !kappaEntityInfo && lesionType === 'glioblastoma' ? runId : null;
-  const mgmtReports = localGbmRun && mgmtResult?.runId === localGbmRun ? mgmtResult.reports : NO_REPORTS;
+  // На отчёте из Каппы MGMT недоступен: входов прогона (снимки этапа 05 и
+  // маска этапа 06) там нет, а считать его не по чему.
+  const localGbmRun = !kappaEntityInfo && lesionType === 'glioblastoma' && autoLoad ? runId : null;
+  const ownMgmt = useMgmtStatus(mgmt ? null : localGbmRun);
+  const mgmtStatus = mgmt ?? ownMgmt;
   const [lesionStatsReports, setLesionStatsReports] = useState([]);
   const [mcdonaldReports, setMcdonaldReports] = useState([]);
   // Сколько вкладок динамики показывать. Спрашивается у сервера, потому что
@@ -325,35 +321,12 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
     }
   }, [autoLoad, runId, kappaEntityInfo, loaded]);
 
-  useEffect(() => {
-    if (!autoLoad || !localGbmRun) return;
-    let active = true;
-    let timer;
-    const fetchMgmt = async () => {
-      try {
-        const { reports, pending } = await getMgmtReports(localGbmRun);
-        if (!active) return;
-        setMgmtResult({ runId: localGbmRun, reports: sortByPatientSession(reports).filter(formatMgmtReport) });
-        if (pending) timer = setTimeout(fetchMgmt, 5000);
-      } catch {
-        // Stage 09 is opt-in. The absence of a report is normal.
-        if (active) setMgmtResult({ runId: localGbmRun, reports: NO_REPORTS });
-      }
-    };
-    fetchMgmt();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [autoLoad, localGbmRun]);
-
   // Expose the de-duplicated patient list to the parent (e.g. ClinicalReport's
   // dropdown), derived from whichever report array is authoritative for this
   // lesion type — no separate fetch needed.
   useEffect(() => {
     if (!onPatientsChange) return;
-    const source = lesionType === 'multiple_sclerosis'
-      ? lesionStatsReports : [...volumeReports, ...mgmtReports];
+    const source = lesionType === 'multiple_sclerosis' ? lesionStatsReports : volumeReports;
     const seen = new Set();
     const patients = [];
     for (const item of source) {
@@ -362,7 +335,7 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
       patients.push({ patient_id: item.patient_id, original_id: patientMap[item.patient_id] ?? null });
     }
     onPatientsChange(patients);
-  }, [volumeReports, lesionStatsReports, mgmtReports, patientMap, lesionType, onPatientsChange]);
+  }, [volumeReports, lesionStatsReports, patientMap, lesionType, onPatientsChange]);
 
   const fetchAllData = async () => {
     setLoading(true);
@@ -693,7 +666,7 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
     return <Alert description={error} type="error" showIcon style={{ marginBottom: 16 }} />;
   }
 
-  if (!loaded || (lesionType !== 'multiple_sclerosis' && volumeReports.length === 0 && mgmtReports.length === 0)) {
+  if (!loaded || (lesionType !== 'multiple_sclerosis' && volumeReports.length === 0)) {
     return null;
   }
 
@@ -844,12 +817,7 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
   }
 
   // ===== GLIO RENDER PATH =====
-  const mgmtBySession = new Map(
-    mgmtReports.filter((r) => !selectedPatientId || r.patient_id === selectedPatientId)
-      .map((r) => [sessionKey(r), r]),
-  );
-  const volumeSessions = new Set(scopedVolumeReports.map(sessionKey));
-  if (selectedPatientId && scopedVolumeReports.length === 0 && mgmtBySession.size === 0) {
+  if (selectedPatientId && scopedVolumeReports.length === 0) {
     return (
       <Alert
         type="info"
@@ -878,7 +846,15 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
               <Tag>{report.session_id}</Tag>
             </div>
 
-            <MgmtReportBlock report={mgmtBySession.get(sessionKey(report))} />
+            {mgmtStatus.enabled && (
+              <div style={{ marginBottom: 16 }}>
+                <MgmtStatus
+                  report={mgmtStatus.reportFor(report.patient_id, report.session_id)}
+                  job={mgmtStatus.jobFor(report.patient_id, report.session_id)}
+                  onRun={() => mgmtStatus.run(report.patient_id, report.session_id)}
+                />
+              </div>
+            )}
 
             {/* ===== СЕКЦИЯ 1: Клинические объёмы ===== */}
             <Divider orientation="left" style={{ fontSize: 14 }}>
@@ -1025,18 +1001,14 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
               </>
             )}
 
-            {/* Примечание */}
-            <div style={{
-              marginTop: 20,
-              padding: '10px 14px',
-              background: '#fafafa',
-              borderRadius: 4,
-              border: '1px solid #f0f0f0',
-              fontSize: 12,
-              color: '#888',
-              lineHeight: 1.6,
-            }}>
-              Результаты анатомической локализации носят ориентировочный характер.
+            {/* Сноски. Звёздочка показывается, только когда ей есть к чему
+                относиться: плашка без строки с результатом бессмысленна. */}
+            {formatMgmtReport(mgmtStatus.reportFor(report.patient_id, report.session_id)) && (
+              <div style={FOOTNOTE_STYLE}>* {MGMT_FOOTNOTE}</div>
+            )}
+
+            <div style={FOOTNOTE_STYLE}>
+              ** Результаты анатомической локализации носят ориентировочный характер.
               Границы долей определены по популяционному атласу Harvard-Oxford
               и могут не учитывать индивидуальные особенности и масс-эффект опухоли.
               CE+ — контраст-позитивная часть опухоли (усиливающаяся при контрастировании, label&nbsp;4).
@@ -1045,17 +1017,6 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
           </div>
         );
       })}
-
-      {[...mgmtBySession].filter(([key]) => !volumeSessions.has(key)).map(([key, report]) => (
-        <div key={key} style={{ marginBottom: 32 }}>
-          <div style={{ marginBottom: 16 }}>
-            {patientMap[report.patient_id] && <Tag color="blue">{patientMap[report.patient_id]}</Tag>}
-            <Tag>{report.patient_id}</Tag>
-            <Tag>{report.session_id}</Tag>
-          </div>
-          <MgmtReportBlock report={report} />
-        </div>
-      ))}
 
       {/* Динамика между сессиями (ПМИ, таблица 13). Таймлайн один на
           ПАЦИЕНТА, а не на сессию, поэтому стоит после перебора отчётов, а не
