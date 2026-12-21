@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Choose the benchmark's subject sample: stratified by acquisition kind.
+
+Paper §3.1 promises 20-30 subjects per dataset, stratified, split 20 %
+validation / 80 % test at subject level. Kate chose the stratum on 2026-12-21:
+**2D versus 3D acquisition**, because that is the axis along which the tools
+actually diverge — a thin 2D slab is badly conditioned for registration to a
+1 mm atlas, and on one such session the transform differed by up to 29 mm
+between runs while two runs' masks agreed at Dice 0.31 (KI-062).
+
+The sample is drawn here, with a seed, so §4 can be read against a selection
+anyone can re-derive. The manifest is written outside the repository (clinical
+subject identifiers), the way the rest of this benchmark's data is kept.
+
+The acquisition kind recorded is that of the **reference modality** — t1c for
+glioblastoma, t1 for multiple sclerosis — because that is the volume stage 05
+strips and registers; the other modalities inherit its mask. A subject can hold
+a 2D FLAIR beside a 3D T1, so "the subject's acquisition kind" is only
+meaningful once it names a series.
+
+Usage:
+    python select_sample.py --datasets-root /home/ubuntu/mri_ai_service/data \\
+        --out /home/ubuntu/ss_experiment/sample --size 24 --seed 20261221
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import logging
+import random
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+
+# A slice this thick is a 2D slab whatever the console called it. Only used
+# when the scanner left MRAcquisitionType empty, which happens on some Philips
+# series (SibBMS P000067, 5 mm, the KI-062 case).
+ACQ_2D_MIN_THICKNESS_MM = 3.0
+
+# Dataset -> (directory under --datasets-root, lesion type, depth of subject
+# directories below it). The layouts genuinely differ, so the depth is stated
+# rather than guessed: UPENN nests its subjects under `dicom/`, the private
+# cohorts group them by two-letter prefix.
+DATASETS = {
+    "UPENN-GBM": ("UPENN-GBM/dicom", "glioblastoma", 1),
+    "clinical-GBM": ("clinical_dicom", "glioblastoma", 2),
+    "MosMed-MS": ("MosMed", "multiple_sclerosis", 1),
+    "clinical-MS": ("SibBMS", "multiple_sclerosis", 1),
+}
+REFERENCE_MODALITY = {"glioblastoma": "t1c", "multiple_sclerosis": "t1"}
+
+
+def classify_acquisition(acquisition_type: Optional[str],
+                         slice_thickness_mm: Optional[float]) -> Optional[str]:
+    """"2D", "3D", or None when neither the tag nor the geometry says.
+
+    The scanner's own MRAcquisitionType (0018,0023) wins; thickness is the
+    fallback. None is returned rather than a guess — an unclassified subject is
+    excluded from the draw instead of being quietly filed under one kind.
+    """
+    text = (acquisition_type or "").strip().upper()
+    if text in ("2D", "3D"):
+        return text
+    if slice_thickness_mm is None:
+        return None
+    return "2D" if float(slice_thickness_mm) >= ACQ_2D_MIN_THICKNESS_MM else "3D"
+
+
+def stratified_sample(labels: Dict[str, Optional[str]], size: int,
+                      seed: int) -> Dict[str, str]:
+    """Pick `size` subjects, as evenly across the kinds as the data allows.
+
+    A stratum thinner than its share is taken whole and the remainder is topped
+    up from the others: refusing to fill the quota would silently shrink the
+    sample, and §3.1 promises a size.
+    """
+    pools: Dict[str, list] = {}
+    for subject, kind in sorted(labels.items()):
+        if kind in ("2D", "3D"):
+            pools.setdefault(kind, []).append(subject)
+
+    rng = random.Random(seed)
+    picked: Dict[str, str] = {}
+    kinds = sorted(pools)
+    remaining = size
+    for i, kind in enumerate(kinds):
+        share = remaining // (len(kinds) - i)
+        chosen = rng.sample(pools[kind], min(share, len(pools[kind])))
+        picked.update({s: kind for s in chosen})
+        taken = set(chosen)
+        pools[kind] = [s for s in pools[kind] if s not in taken]
+        remaining -= len(chosen)
+
+    leftovers = sorted((s, k) for k, pool in pools.items() for s in pool)
+    rng.shuffle(leftovers)
+    for subject, kind in leftovers[:max(remaining, 0)]:
+        picked[subject] = kind
+    return picked
+
+
+def split_validation(picked: Dict[str, str], fraction: float,
+                     seed: int) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Split at subject level, keeping each kind represented in validation.
+
+    An empty sample splits into two empty halves rather than raising: a dataset
+    whose subjects could not be classified must not discard the datasets already
+    surveyed before it.
+    """
+    if not picked:
+        return {}, {}
+    rng = random.Random(seed)
+    pools: Dict[str, list] = {}
+    for subject, kind in sorted(picked.items()):
+        pools.setdefault(kind, []).append(subject)
+
+    validation: Dict[str, str] = {}
+    for kind, pool in sorted(pools.items()):
+        n = round(fraction * len(pool))
+        validation.update({s: kind for s in rng.sample(pool, min(n, len(pool)))})
+    if not validation:
+        # Rounding wiped it out on a tiny sample. One subject still beats none:
+        # the validation split is what parameter tuning reads.
+        largest = max(sorted(pools), key=lambda k: len(pools[k]))
+        validation[rng.choice(pools[largest])] = largest
+
+    test = {s: k for s, k in picked.items() if s not in validation}
+    return validation, test
+
+
+def _detector():
+    """`scripts/01_reorganize_folders.py` by path: its name is not importable.
+
+    Imported lazily so the pure functions above stay testable without pydicom
+    or the stage's own imports.
+    """
+    import importlib.util
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    # BOTH paths are needed, because the stage's own imports are inconsistent:
+    # `01_reorganize_folders.py` does `from scripts.performance_monitor import
+    # ...` (needs the repository root), while `scripts/metadata_extractor.py`,
+    # which it imports in turn, does a bare `from performance_monitor import
+    # ...` (needs `scripts/` itself). Dropping either one fails at a different
+    # line of the same chain. Done here rather than through PYTHONPATH because
+    # this script runs under `python -I`, which ignores it.
+    for entry in (root, root / "scripts"):
+        if str(entry) not in sys.path:
+            sys.path.insert(0, str(entry))
+    path = root / "scripts" / "01_reorganize_folders.py"
+    spec = importlib.util.spec_from_file_location("_reorganize_for_sampling", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.ModalityDetector(logging.getLogger("select_sample"))
+
+
+def _series_dirs(subject_dir: Path):
+    """Directories that directly contain files — one per DICOM series."""
+    for path in sorted(subject_dir.rglob("*")):
+        if path.is_dir() and any(child.is_file() for child in path.iterdir()):
+            yield path
+
+
+def subject_acquisition(subject_dir: Path, reference_modality: str,
+                        detector) -> Tuple[Optional[str], Optional[str]]:
+    """(kind, series name) for the subject's reference modality."""
+    import pydicom
+
+    for series in _series_dirs(subject_dir):
+        modality, _reason, tech = detector.detect_modality(series)
+        if modality != reference_modality:
+            continue
+        for child in sorted(series.iterdir()):
+            if not child.is_file():
+                continue
+            try:
+                ds = pydicom.dcmread(str(child), stop_before_pixels=True)
+            except Exception:
+                continue
+            kind = classify_acquisition(
+                ds.get("MRAcquisitionType"),
+                tech.get("slice_thickness_mm") or ds.get("SliceThickness"),
+            )
+            return kind, series.name
+    return None, None
+
+
+def survey(dataset_dir: Path, lesion_type: str, depth: int,
+           detector) -> Dict[str, Optional[str]]:
+    subjects = [p for p in sorted(dataset_dir.glob("/".join(["*"] * depth)))
+                if p.is_dir()]
+    reference = REFERENCE_MODALITY[lesion_type]
+    labels: Dict[str, Optional[str]] = {}
+    for subject in subjects:
+        kind, series = subject_acquisition(subject, reference, detector)
+        labels[subject.name] = kind
+        print(f"  {subject.name}: {kind or 'не определён'}"
+              f"{f' ({series})' if series else ''}", flush=True)
+    return labels
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--datasets-root", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--size", type=int, default=24, help="subjects per dataset (§3.1: 20-30)")
+    parser.add_argument("--validation-fraction", type=float, default=0.2)
+    parser.add_argument("--seed", type=int, required=True)
+    args = parser.parse_args()
+
+    detector = _detector()
+    args.out.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for name, (relative, lesion_type, depth) in DATASETS.items():
+        directory = args.datasets_root / relative
+        if not directory.is_dir():
+            print(f"### {name}: {directory} отсутствует — пропуск")
+            continue
+        print(f"### {name} ({lesion_type}, reference "
+              f"{REFERENCE_MODALITY[lesion_type]})")
+        labels = survey(directory, lesion_type, depth, detector)
+        picked = stratified_sample(labels, args.size, args.seed)
+        validation, test = split_validation(picked, args.validation_fraction, args.seed)
+        for subject, kind in sorted(picked.items()):
+            rows.append({
+                "dataset": name, "lesion_type": lesion_type, "subject_id": subject,
+                "acquisition": kind,
+                "split": "validation" if subject in validation else "test",
+            })
+        counts = {k: list(picked.values()).count(k) for k in ("2D", "3D")}
+        unresolved = sum(1 for kind in labels.values() if kind is None)
+        print(f"  -> отобрано {len(picked)} из {len(labels)}: "
+              f"2D {counts['2D']}, 3D {counts['3D']}; "
+              f"валидация {len(validation)}, тест {len(test)}"
+              f"{f'; не определено {unresolved}' if unresolved else ''}")
+        if not picked:
+            print(f"  !! {name}: ни один субъект не классифицирован — "
+                  f"датасет в манифест не попадёт")
+
+    dest = args.out / "sample_manifest.csv"
+    with dest.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=["dataset", "lesion_type",
+                                                "subject_id", "acquisition", "split"])
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"\nМанифест: {dest} ({len(rows)} строк, seed={args.seed})")
+
+
+if __name__ == "__main__":
+    main()

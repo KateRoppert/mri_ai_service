@@ -3,6 +3,54 @@
 Updated at the end of each working session: date · done · blockers · next step.
 Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
 
+## 2026-12-21 (sample selection — and §3.1 does not fit the data)
+
+- **Done:** `select_sample.py` + 12 tests. Kate chose the stratum: **2D versus 3D
+  acquisition**. The kind is read from `MRAcquisitionType` (0018,0023) with a 3 mm
+  slice-thickness fallback, for the **reference modality only** (t1c / t1) — the tag is
+  per series, and a subject can hold a 2D FLAIR beside a 3D T1. Confirmed on
+  UPENN-GBM-00001: its `t2_Flair_axial` is 2D while its t1c is 3D, so classifying by
+  "the first DICOM found" would have filed it in the wrong stratum.
+  Modality detection reuses stage 01's `ModalityDetector`, not a second classifier.
+- **Manifest** (seed 20261221, 31 rows):
+  `/home/ubuntu/ss_experiment/sample/sample_manifest.csv`, outside git.
+
+  | dataset | selected | 2D | 3D | unresolved | pool |
+  |---|---|---|---|---|---|
+  | UPENN-GBM | 4 | 0 | 4 | 0 | 4 |
+  | clinical-GBM | 24 | 1 | 23 | 9 | 186 |
+  | MosMed-MS | 0 | - | - | 3 | 3 |
+  | clinical-MS (SibBMS) | 3 | 1 | 2 | 0 | 3 |
+
+- **§3.1 promises 20-30 subjects per dataset and only one arm can deliver it.**
+  Locally UPENN-GBM holds 4 subjects, MosMed 3, SibBMS 3. Only clinical GBM (186) is
+  large enough. Either the promise shrinks to what exists, or data arrives.
+- **MosMed carries no series text at all** — neither `SeriesDescription` nor
+  `ProtocolName` — so `detect_modality` returns None for every series and the dataset
+  cannot be sampled. TR/TE are present and plausible (997.5/12.0, 6952/105), so a
+  technical-parameter fallback could classify it, but that is a change to stage 01,
+  i.e. production code, and it was not made under a research task. Measured on
+  `detect_modality`, not on a full stage 01 run.
+- **The 2D stratum is nearly empty on glioblastoma**: 1 of 186 clinical GBM subjects has
+  a 2D t1c (9 unresolved). That is not a sampling failure — it is what the cohort is.
+  The 2D registration problem (KI-062) was seen on MS sessions, and MS is exactly the
+  arm with no usable dataset, so the stratum that matters most is the one we can
+  currently fill least.
+- **Two bugs found by running it, neither visible to the tests as first written.**
+  (a) `_detector()` needed BOTH the repository root and `scripts/` on `sys.path`,
+  because stage 01 imports `scripts.performance_monitor` while the
+  `scripts/metadata_extractor.py` it pulls in imports a bare `performance_monitor`;
+  the first fix cured one line of the chain and the run died on the next. The test now
+  loads the detector in a subprocess under `python -I`, because `tests/conftest.py`
+  puts both paths on `sys.path` and an in-process test therefore cannot see this class
+  of failure at all. (b) `split_validation({})` raised `max() iterable argument is
+  empty`, so MosMed's unclassifiable subjects discarded the two datasets already
+  surveyed; an empty sample is now two empty splits.
+- **Open, and blocking the MS arm:** is `data/NSK` (35 ФЦН subjects, four complete
+  series each, 3D) multiple sclerosis or glioblastoma? `docs/pmi_test_data.md` records
+  it only as ПМИ test data. If MS, the clinical MS arm becomes feasible at 38 subjects;
+  if GBM, the MS arm has no dataset of the promised size on this machine.
+
 ## 2026-12-21 (tool set closed at five — Kate's decision)
 
 - **Done:** BrainMaGe and SAM excluded; paper §3.2 (EN+RU), the literature review's
