@@ -107,8 +107,11 @@
   **GT: semi-automatic + board-certified neuro-radiologist approval.** Metrics: DSC, HD95.
 - **D.** 2D-ResInc best for single-modality; modality-agnostic model comparable to T1-T1 and Multi-4.
   Released as **BrainMaGe** (also in CaPTk).
-- **E.** This is **our GBM arm's prior art** — and now, per **ADD-1**, **BrainMaGe becomes a tool in
-  our own benchmark**, letting us position directly against it on *our* clinical cohort.
+- **E.** This is **our GBM arm's prior art**. It was planned as a candidate tool in our own
+  benchmark (ADD-1) and **excluded on 2026-12-21**: the released implementation pins
+  Python 3.6.10 / PyTorch 1.5.1 / CUDA 9.2 and has not been touched since August 2022, so
+  it no longer runs on current hardware, and the accuracy-vs-expert-reference quantity it
+  is specialised for is one this study cannot measure. See paper §3.2.
 - **F.** **Glioma only, pre-operative only, non-defaced.** Explicitly untested on other diseases
   (e.g., **MS**) and on multi-center *MS* data → our combined GBM+**MS** scope is the gap. Also: no
   cost/quality framing, no agent/MAS selection.
@@ -207,7 +210,7 @@
 | SynthStrip | DL synth/agnostic | any | optional | many | ~97.8% | yes (universal default) |
 | deepbet | DL LinkNet | **T1 only** | optional | mixed/healthy | **99.0%** (T1) | yes (T1 arm, best-effort) |
 | SAM-based | foundation | any (prompted) | yes | standard | variable | experimental/best-effort |
-| BrainMaGe (ADD-1) | DL modality-agnostic | T1/T1c/T2/FLAIR | rec. | **glioma** | (Thakur 2020) | **yes (new, GBM)** |
+| BrainMaGe (ADD-1) | DL modality-agnostic | T1/T1c/T2/FLAIR | rec. | **glioma** | (Thakur 2020) | **excluded — see §3.2** |
 | MNI strict/loose | atlas | any (registered) | no | n/a | — | yes (cost baseline) |
 
 ### 3.2 "Who already compared what" (prior art coverage)
@@ -238,8 +241,10 @@
 ## 5. Contribution statement (vs nearest competitors)
 
 - **vs Thakur 2020 (BrainMaGe):** we do not re-rank strippers on glioma; we (i) extend to **MS** and
-  **combined GBM+MS** on our clinical multi-center cohort, (ii) include **BrainMaGe itself** as a
-  candidate (ADD-1), and (iii) deliver a **selection mechanism**, not just a ranking.
+  **combined GBM+MS** on our clinical multi-center cohort, (ii) report that their released
+  implementation no longer runs on current hardware, which is why it is absent from our
+  candidate set (§3.2) — a reproducibility finding rather than a comparison, and (iii)
+  deliver a **selection mechanism**, not just a ranking.
 - **vs deepbet 2023:** we go **multimodal** (T1c/T2/FLAIR + MS-FLAIR), and adopt their key insight —
   **worst-case robustness** — as a first-class metric (ADD-4).
 - **vs pediatric 2025:** different (adult clinical tumor/MS) population; we add selection + MAS.

@@ -6,7 +6,7 @@
 
 **Architecture:** Extend the existing `scripts/preprocessing_steps/skull_stripping/` package (`STRIPPERS`, `get_stripper(params)`, `process_subject_skull_stripping` in `__init__.py`, `gpu_pool.py`). Do not replace the package, do not revert production `method: hdbet`, and do not drop GPU-pool keys. Benchmark code lives in `research/skull_stripping_benchmark/` and writes into the paper skeletons under `docs/papers/skull_stripping_comparison/`.
 
-**Tech Stack:** Python 3.12, FSL BET, HD-BET 2.x CLI, SynthStrip (`mri_synthstrip` / surfa), BrainMaGe (ADD-1), ANTs/nibabel, numpy, scipy/pingouin/statsmodels, pandas, matplotlib/seaborn, pytest, pynvml/psutil.
+**Tech Stack:** Python 3.12, FSL BET, HD-BET 2.x CLI, SynthStrip (`mri_synthstrip` / surfa), ANTs/nibabel, numpy, scipy/pingouin/statsmodels, pandas, matplotlib/seaborn, pytest, pynvml/psutil.
 
 **Spec:** [docs/superpowers/specs/2026-06-15-skull-stripping-research-design.md](../specs/2026-06-15-skull-stripping-research-design.md)
 
@@ -47,9 +47,9 @@ Branch `feat/skull-stripping-research-v2` = `origin/main` + research docs (spec,
 | 3.1 HD-BET | **done on main** | `hdbet.py`, HD-BET 2.x CLI, GPU pool |
 | GPU device portability | **done on main** (separate spec 2026-08-31) | `gpu_pool.py`, Stage 05 `build_pool` |
 | 3.2 SynthStrip | **done on v2** (wrapper + manifest; CLI in web image via FreeSurfer) | Task B |
-| 3.3 BrainMaGe | **not done** | Task C |
+| 3.3 BrainMaGe | **excluded 2026-12-21** (Kate) — released stack pins Python 3.6 / PyTorch 1.5.1 / CUDA 9.2, untouched since Aug 2022; reason in paper §3.2 | Task C dropped |
 | 4.1 MNI strict/loose | **done on v2** (2026-09-04; prod atlas already MNI152_FSL) | Task D |
-| 4.2 SAM + DeepBET stubs | **deepbet done 2026-09-15; SAM open** | Task E |
+| 4.2 SAM + DeepBET stubs | deepbet **done** 2026-09-15; SAM **excluded 2026-12-21** (Kate) — per-slice prompting plus 3D reassembly is its own research contribution | Task E partly dropped |
 | 5–10 Benchmark + paper fill | **not done** (scaffold only) | Tasks F–K; long samples in the June plan |
 
 ### Carried forward from the 2026-09-07 hardening
@@ -237,7 +237,11 @@ June plan Step 3 code is a starting point; fix registry names and `uses_gpu`.
 
 ---
 
-## Phase C — BrainMaGe (was Task 3.3 / ADD-1)
+## Phase C — BrainMaGe (was Task 3.3 / ADD-1) — DROPPED 2026-12-21
+
+> Not executed. The tool set is closed at five strippers plus the atlas baseline. The
+> steps below are kept for the record; the exclusion and its reasoning live in paper
+> §3.2 (EN+RU) and the DEVLOG entry for 2026-12-21.
 
 Same wrapper pattern. Register `"brainmage"`. Timebox install (~2h). If unpackable, `is_available()` is False and the tool is documented in DEVLOG as excluded — still ship the stub + manifest so the dispatcher can skip it.
 
@@ -369,7 +373,7 @@ Winners and filled Results sections need real GPU runs on the four datasets — 
 | Benchmark README | Task J |
 | DEVLOG current | every task + Task K |
 | 2 production winners | after real benchmark, not a code commit |
-| ADD-1 BrainMaGe | Task C |
+| ADD-1 BrainMaGe | Task C — **dropped 2026-12-21** |
 | ADD-2 cascade + validation | **Task A done** on v2 (two-tier; production hdbet→bet) |
 | ADD-3 selection experiment | Task I |
 | ADD-4 worst-case + reproducibility | Tasks H/I |

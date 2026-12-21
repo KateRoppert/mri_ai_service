@@ -3,6 +3,46 @@
 Updated at the end of each working session: date · done · blockers · next step.
 Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
 
+## 2026-12-21 (tool set closed at five — Kate's decision)
+
+- **Done:** BrainMaGe and SAM excluded; paper §3.2 (EN+RU), the literature review's
+  coverage table and contribution statement, and the plan's status table all say so with
+  the reason. No wrapper, no stub, no microservice — Phase C is dropped, not deferred.
+- **Why BrainMaGe goes, in order of weight.** (1) Methodological: the quantity it is
+  specialised for is accuracy against expert reference masks, and this study has none —
+  a reimplemented BrainMaGe could only be scored on the same reference-free metrics as
+  everything else, so the row could not show what the method is good at. (2) Practical:
+  the released stack pins Python 3.6.10 and PyTorch 1.5.1 built against CUDA 9.2, last
+  commit 2022-08-02. CUDA 9.2 tops out at compute capability 7.0; `nvidia-smi` here
+  reports **12.0** (RTX 5070 Ti Laptop), so the published GPU path cannot run at all, and
+  the authors call their CPU path untested. (3) Neither escape hatch works: the repo's
+  Dockerfile is `FROM continuumio/miniconda` and rebuilds the same 2020 conda env (and
+  needs `git lfs pull` first, while `requirements.yml` carries a hardcoded `prefix:` to a
+  developer's home directory), and `openvino/` is a conversion/benchmark study on a
+  separate branch — no committed IR, legacy `openvino.inference_engine` API, fixed 128³
+  input, no single-volume command, and its own README warns accuracy may fail.
+- **Not attempted, and the paper says so.** We did not try to build it, so nothing in the
+  text claims a failed run. The exclusion rests on the published pins, which are checkable
+  by anyone.
+- **SAM** goes for an unrelated reason: per-slice prompting plus 3D reassembly is a
+  research contribution, not a wrapper.
+- **Where this leaves the paper.** Tool set final: bet, hdbet, synthstrip, deepbet,
+  mni_mask (baseline). The saved tool matrix already covers exactly these five over 12
+  dropbox_33 subjects, so the matrix is no longer waiting on anything.
+- **Two holes found while checking that.** (a) `tool_matrix.csv` has a `seconds` column
+  that is **empty on all 60 rows** — not zero, absent — because the CSV was rebuilt with
+  `--metrics-only`. Paper §3.2 nonetheless states per-volume costs as "measured", and
+  §4.3 (performance vs quality) cannot be written from this data at all. A fresh logged
+  run is the only fix. (b) §4 refers to `report.py`, which does not exist; the analysis
+  script is `analyze_matrix.py`.
+- **Next step:** the benchmark run itself. All four datasets of §3.1 are present locally
+  (`data/MosMed` 3.1G, `data/MS_5` 4.8G, `data/NSK` 13G, `data/SibBMS` 18G,
+  `data/UPENN-GBM` 993M, `data/dropbox_33` 19G, `data/clinical_dicom` 19G), so §4 is
+  blocked by neither data nor tooling — only by merging main into v2 first (343 commits;
+  stage 05 registration changed on main in `8d68bae`, so `prepare_data.py` output is not
+  comparable with the existing matrix until then). **The MS arm has no data at all yet,
+  and it is the paper's headline contribution.**
+
 ## 2026-12-21 (gate recalibration on 610 subjects — Kate approved the numbers)
 
 - **Done:** review gates re-derived from the MGMT author's cohort and applied.

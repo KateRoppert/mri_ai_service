@@ -48,11 +48,34 @@
 <<Table: tool, year, type, install, tuned params. From manifests.>>
 
 Implemented as of 2026-09-15: BET (FSL), HD-BET, SynthStrip, deepbet, MNI mask
-(strict and loose — a baseline rather than a competitor). Outstanding: BrainMaGe
-and SAM. Measured cost per volume in the project's own container on the
+(strict and loose — a baseline rather than a competitor). Measured cost per volume in the project's own container on the
 dropbox_33 subjects: deepbet 2–3 s (CPU), SynthStrip 4 s (CPU), BET 5 s (CPU),
 HD-BET 15 s (GPU), MNI mask 0.5 s. deepbet is the only learned tool whose
 weights ship inside its wheel; the others download or mount them.
+
+Two further candidates were considered and excluded, and the reasons differ.
+
+**BrainMaGe** (Thakur et al. 2020) is the nearest prior art for the GBM arm and was
+planned as a candidate. Its released implementation pins Python 3.6.10 and PyTorch 1.5.1
+built against CUDA 9.2, unchanged since the repository's last commit in August 2022; a
+CUDA 9.2 build supports compute capability up to 7.0 and therefore cannot execute on
+Blackwell-class hardware (compute capability 12.0). The authors describe their CPU path
+as untested, the repository's Dockerfile rebuilds the same 2020 conda environment rather
+than avoiding it, and the `openvino/` directory is a conversion and benchmarking study:
+it ships no converted model, documents no single-volume inference command, and carries
+its authors' own note that accuracy may fail. We did not attempt a reimplementation, and
+the reason is methodological rather than practical: the quantity BrainMaGe is specialised
+for is accuracy against expert reference masks, and this study has none (§3.3), so a
+reimplemented BrainMaGe could only be scored on the same reference-free metrics as every
+other tool — days of work for a row that cannot show what the method is good at. That the
+nearest competitor's released code no longer runs on current hardware is itself a
+reproducibility observation, and we report it as one.
+
+**SAM-based prompting** was excluded for an unrelated reason: a 2D promptable model needs
+per-slice prompting and 3D reassembly, which is a research contribution in its own right
+rather than a wrapper around a released tool.
+
+The comparison therefore covers five strippers plus the atlas baseline.
 
 ### 3.3 Metrics
 - Quality: DSC, HD95, over-stripping rate, leakage rate, brain volume (ml) vs MNI152
