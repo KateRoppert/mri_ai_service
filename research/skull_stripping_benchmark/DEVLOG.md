@@ -46,10 +46,17 @@ Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
   of failure at all. (b) `split_validation({})` raised `max() iterable argument is
   empty`, so MosMed's unclassifiable subjects discarded the two datasets already
   surveyed; an empty sample is now two empty splits.
-- **Open, and blocking the MS arm:** is `data/NSK` (35 ФЦН subjects, four complete
-  series each, 3D) multiple sclerosis or glioblastoma? `docs/pmi_test_data.md` records
-  it only as ПМИ test data. If MS, the clinical MS arm becomes feasible at 38 subjects;
-  if GBM, the MS arm has no dataset of the promised size on this machine.
+- **Answered the same day: `data/NSK` is glioblastoma** (Kate), now written into
+  `docs/pmi_test_data.md` so the next person does not have to ask. The clinical MS arm
+  therefore cannot be filled from this machine at all.
+- **This manifest is a local dry run, not the sample.** The full datasets live on
+  barguzin; the draw will be repeated there, with the same script and seed, against
+  complete pools. What the local run established is the method and two bugs in it — the
+  numbers above describe this machine's partial copies, not the cohorts.
+- **Next step on barguzin, in order:** redraw the sample (`select_sample.py`, same
+  seed), then the logged timing run, then the four-dataset sweep. Two cautions carried
+  over: the stack there must come up only with `docker-compose.barguzin.yml`, and
+  barguzin has none of this branch deployed yet.
 
 ## 2026-12-21 (tool set closed at five — Kate's decision)
 

@@ -233,7 +233,7 @@ project's: under them BET is self-consistent on only 6 of 610 subjects, and HD-B
 in a way volume and component gates barely see — the catastrophe gates catch 1 of its 19.
 
 ## 4. Results
-### 4.1 Per-tool quality (table) <<auto from report.py>>
+### 4.1 Per-tool quality (table) <<auto from analyze_matrix.py>>
 ### 4.2 Tool × dataset interaction (heatmap) <<dsc_heatmap_tool_x_dataset.png>>
 ### 4.3 Performance vs quality trade-off <<performance_scatter.png>>
 ### 4.4 Leakage / over-stripping <<leakage_comparison.png>>
