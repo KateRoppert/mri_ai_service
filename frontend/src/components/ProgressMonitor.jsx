@@ -12,14 +12,18 @@ import {
 } from '@ant-design/icons';
 import StageProgress from './StageProgress';
 import QualityReport from './QualityReport';
+import ValidationErrorsAlert from './ValidationErrorsAlert';
+import DeidentificationCheck from './DeidentificationCheck';
+import IncompleteSetsAlert from './IncompleteSetsAlert';
+import { getStageStatistics } from '../services/api';
 import NIfTIViewer from './NIfTIViewer';
 import ClinicalReport from './ClinicalReport';
-import IncompletePatients from './IncompletePatients';
+import SeriesModalities from './SeriesModalities';
 import wsService from '../services/websocket';
 import { confirmAndResume } from '../utils/resumeRun';
 import { getPipelineStatus, getEntitiesForRun, stopPipelineRun } from '../services/api';
 
-const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onRequeued, onSwitchToHistory }) => {
+const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onRequeued, onSwitchToHistory, pendingLogin = null }) => {
   const [pipelineStatus, setPipelineStatus] = useState(null);
   const [stages, setStages] = useState({});
   const [overallProgress, setOverallProgress] = useState(0);
@@ -34,6 +38,11 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
   const [showIncompletePatients, setShowIncompletePatients] = useState(false);
   const [validationRef, setValidationRef] = useState(null);
   const [parentRunId, setParentRunId] = useState(null);
+  const [kappaDeferred, setKappaDeferred] = useState(null);
+  // Итоги этапов: сколько сессий вошло и сколько вышло полными. Числа
+  // пишет валидатор внутри каждого этапа, в его *_incomplete_data.json,
+  // поэтому обновляются они по мере завершения этапов.
+  const [stageStats, setStageStats] = useState({});
   // WS callbacks close over a stale render; refs keep terminal-state guards correct.
   const statusRef = useRef('running');
   const terminalNotifiedRef = useRef(false);
@@ -50,12 +59,14 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
     // button, and stale stages show the old run's progress bars.
     setStatus('running');
     setStages({});
+    setStageStats({});
     setOverallProgress(0);
     setCurrentStage(0);
     setError(null);
     setStopping(false);
     setResuming(false);
     setParentRunId(null);
+    setKappaDeferred(null);
 
     // Сначала получаем текущий статус через REST API
     fetchInitialStatus();
@@ -103,9 +114,35 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
   /**
    * Обработчик сообщений от WebSocket
    */
+  const refreshStageStats = async () => {
+    if (!runId) return;
+    try {
+      const data = await getStageStatistics(runId);
+      const byNumber = {};
+      (data.stages || []).forEach((s) => { byNumber[s.stage_number] = s; });
+      setStageStats(byNumber);
+    } catch {
+      // Счётчик — дополнение к прогрессу, а не его условие: отчёта может
+      // ещё не быть, и молчать здесь правильнее, чем мешать мониторингу.
+    }
+  };
+
   const handleWebSocketMessage = (data) => {
     if (data.type === 'progress_update' || data.type === 'status') {
       updateStatus(data);
+      // Этап мог только что закончиться — тогда появился и его отчёт.
+      refreshStageStats();
+    } else if (data.type === 'kappa_upload_deferred') {
+      const reason = data.detail?.reason;
+      if (
+        data.status === 'needs_attention'
+        || reason === 'network'
+        || reason === 'no_session'
+      ) {
+        setKappaDeferred(data);
+      }
+    } else if (data.type === 'kappa_upload_complete') {
+      setKappaDeferred(null);
     }
   };
 
@@ -336,6 +373,11 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
 
   const overallStatus = getOverallStatus();
 
+  // Сигнал к перезапросу плашек: отчёты этапа 01 появляются в момент его
+  // завершения. Привязка к статусу, а не к каждому обновлению прогресса,
+  // чтобы не слать по два запроса на каждый тик.
+  const stageOneSignal = `${stages[1]?.status || ''}:${stageStats[1]?.complete_sessions ?? ''}`;
+
   return (
     <Card
       title={
@@ -350,6 +392,23 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
         </Tag>
       }
     >
+      {/* Отклонённые входные файлы: плашки нет, если отклонять было нечего. */}
+      <ValidationErrorsAlert runId={runId} reloadKey={stageOneSignal} />
+
+      {/* Недостаточность модальностей (ПМИ, таблица 7). Плашки нет, если
+          неполных наборов не было. */}
+      <IncompleteSetsAlert
+        runId={runId}
+        reloadKey={stageOneSignal}
+        stageOneStats={stageStats[1]}
+        onOpenDetails={handleShowIncompletePatients}
+      />
+
+      {/* Проверка деперсонализации — по нажатию, см. DeidentificationCheck. */}
+      <div style={{ marginBottom: 16 }}>
+        <DeidentificationCheck runId={runId} />
+      </div>
+
       {parentRunId && (
         <Alert
           type="info"
@@ -361,6 +420,36 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
             </Button>
           }
           style={{ marginBottom: 16 }}
+        />
+      )}
+
+      {kappaDeferred && (
+        <Alert
+          type={kappaDeferred.status === 'needs_attention' ? 'error' : 'warning'}
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={
+            kappaDeferred.status === 'needs_attention'
+              ? 'Выгрузка в Kappa требует внимания'
+              : 'Результаты пока не ушли в Kappa'
+          }
+          description={
+            kappaDeferred.status === 'needs_attention'
+              ? 'Автоматический повтор не поможет — подробности в колонке Kappa в истории запусков.'
+              : kappaDeferred.detail?.reason === 'no_session'
+                // Вход может быть не «просрочен», а ещё не выполнен: оператор
+                // ввёл данные при недоступной Kappa, и вход стоит в очереди.
+                // Советовать «войдите заново» в этом случае — сбивать с толку.
+                ? (pendingLogin
+                  ? `Войдём в Kappa под «${pendingLogin}» автоматически — результаты уйдут следом.`
+                  : 'Нет входа в Kappa. Данные уйдут, как только вы войдёте.')
+                : (
+                  (kappaDeferred.detail?.delivered != null
+                    && kappaDeferred.detail?.total)
+                    ? `${kappaDeferred.detail.delivered} из ${kappaDeferred.detail.total} уже в Kappa. Остальные уйдут сами, когда сервис снова ответит.`
+                    : 'Сервис недоступен. Досылка выполняется автоматически, данные не потеряны.'
+                )
+          }
         />
       )}
 
@@ -445,17 +534,33 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
 
       {/* Список этапов */}
       {Object.keys(stages).length > 0 ? (
-        Object.entries(stages).map(([stageNum, stageData]) => (
+        Object.values(stages).map((stageData, index) => (
             <StageProgress
-            key={stageNum}
+            key={stageData.stage_number}
+            displayNumber={index + 1}
             stageNumber={stageData.stage_number}
-            stageName={stageData.stage_name}
+            stageName={
+              lesionType === 'tuberculosis' && stageData.stage_number === 5
+                ? 'Классификация'
+                : stageData.stage_name
+            }
             status={stageData.status}
             progress={Math.round(stageData.progress)}
             onShowQualityReport={stageData.stage_number === 3 ? handleShowQualityReport : null}
-            onShowVisualization={stageData.stage_number === 6 ? handleShowVisualization : null}
-            onShowClinicalReport={(stageData.stage_number === 6 || stageData.stage_number === 7) ? handleShowClinicalReport : null}
+            onShowVisualization={
+              stageData.stage_number === 6
+              || (lesionType === 'tuberculosis' && stageData.stage_number === 5)
+                ? handleShowVisualization
+                : null
+            }
+            onShowClinicalReport={
+              lesionType !== 'tuberculosis'
+              && (stageData.stage_number === 6 || stageData.stage_number === 7)
+                ? handleShowClinicalReport
+                : null
+            }
             onShowIncompletePatients={stageData.stage_number === 1 ? handleShowIncompletePatients : null}
+            stats={stageStats[stageData.stage_number]}
             />
         ))
         ) : (
@@ -482,22 +587,30 @@ const ProgressMonitor = ({ runId, onComplete, lesionType = 'glioblastoma', onReq
         visible={showQualityReport}
         onClose={handleCloseQualityReport}
       />
-      {/* Модальное окно 3D визуализации */}
-      <NIfTIViewer
-        runId={runId}
-        visible={showVisualization}
-        onClose={handleCloseVisualization}
-        validationRef={validationRef}
-        lesionType={lesionType}
-        onValidationRefChange={(ref) => setValidationRef((prev) => ({ ...prev, ...ref }))}
-      />
-      <ClinicalReport
-        runId={runId}
-        visible={showClinicalReport}
-        onClose={handleCloseClinicalReport}
-        lesionType={lesionType}
-      />
-      <IncompletePatients
+      {/* Модальное окно 3D визуализации.
+          Монтируется только пока открыто — как в истории (App.jsx). Кнопка
+          появляется до этапа 08 и до загрузки в Kappa, которая пишет реестр
+          пациентов для динамики; смонтированный навсегда отчёт загрузил бы
+          данные один раз и так и остался бы без динамики между сессиями. */}
+      {showVisualization && (
+        <NIfTIViewer
+          runId={runId}
+          visible={showVisualization}
+          onClose={handleCloseVisualization}
+          validationRef={validationRef}
+          lesionType={lesionType}
+          onValidationRefChange={(ref) => setValidationRef((prev) => ({ ...prev, ...ref }))}
+        />
+      )}
+      {showClinicalReport && (
+        <ClinicalReport
+          runId={runId}
+          visible={showClinicalReport}
+          onClose={handleCloseClinicalReport}
+          lesionType={lesionType}
+        />
+      )}
+      <SeriesModalities
         runId={runId}
         visible={showIncompletePatients}
         onClose={() => setShowIncompletePatients(false)}

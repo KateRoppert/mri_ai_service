@@ -5,6 +5,9 @@
 */weights/
 */data/
 
+# Local experiment environments (a gigabyte each, not part of the image)
+*/venv/
+
 # Python cache
 */__pycache__/
 */**/__pycache__/

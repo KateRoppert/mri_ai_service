@@ -35,7 +35,34 @@ steps:
     enabled: true
     params:
       reference_modality: "t1"           # Регистрируется к атласу первым
+      # ВНИМАНИЕ: регистраций две, и они разные по смыслу.
+      #
+      # registration_type — МЕЖМОДАЛЬНАЯ (t1c/t2/t2fl -> опорная), внутри
+      # одной сессии одного человека. Там одна и та же голова, между сериями
+      # только движение, поэтому Rigid и правильно. Масштаб и сдвиг здесь
+      # позволили бы растянуть одну модальность относительно другой, а
+      # сегментация принимает их стопкой и держится на их соответствии.
+      # Менять без необходимости не надо.
       registration_type: "Rigid"           # 6 DOF (rigid transformation)
+
+      # atlas_registration_type — ОПОРНАЯ МОДАЛЬНОСТЬ К ШАБЛОНУ. Здесь головы
+      # разные: мозг пациента занимает 67-89% объёма MNI152 (замерено на пяти
+      # наших субъектах), а Rigid масштаб не правит вовсе. Отсюда промах ленты
+      # коры на 3-10 мм при её толщине 2-4 мм — атлас стоит не на коре, и это
+      # видно глазом при наложении.
+      #
+      # Замерено на наших данных (Dice мозга пациента с мозгом шаблона):
+      #   Rigid  0.79-0.85
+      #   Affine 0.95        (+2 с на субъект, линейное преобразование —
+      #                       оптимизация с уменьшенной копией работает)
+      #   SyN    0.978       (+11 с; поле смещений, оптимизацию придётся
+      #                       переделывать, и при масс-эффекте опухоли
+      #                       нелинейная регистрация искажает анатомию)
+      #
+      # Если не задано — берётся registration_type, то есть прежнее поведение.
+      # СМЕНА ЭТОГО КЛЮЧА МЕНЯЕТ ВХОД МОДЕЛИ СЕГМЕНТАЦИИ: прогоны до и после
+      # несравнимы между собой.
+      # atlas_registration_type: "Affine"
       output_resolution: [1.0, 1.0, 1.0]  # 1mm isotropic
       metric: "MI"                         # Mutual Information
       metric_weight: 1.0
@@ -45,6 +72,13 @@ steps:
       smoothing_sigmas: [3, 2, 1, 0]      # Multi-resolution
       shrink_factors: [8, 4, 2, 1]        # Multi-resolution
       use_histogram_matching: true         # Для лучшей регистрации
+      # Регистрация модальностей друг на друга (t2/t2fl -> t1) считается на
+      # копиях с шагом не мельче этого, мм; к оригиналам применяется та же
+      # трансформация. Нужно для 3D 0.35 мм сессий (231 Мвокс): в полном
+      # разрешении регистрация съедала >9 ГБ и воркер убивался OOM.
+      # Огрубляются только оси мельче значения: у 2D 0.47 мм в плоскости и
+      # срезом 5 мм копия будет 1 x 1 x 5 мм; оси >= значения не трогаются.
+      max_registration_spacing_mm: 1.0
       save_transformations: true
 
   - name: resampling
@@ -82,6 +116,14 @@ steps:
       # Optional hard cap on concurrent GPU skull-stripping jobs.
       # null = one job per usable card.
       gpu_pool_size: null
+      # Where skull stripping runs (KI-062):
+      #   before_registration — strip in native space, register brain -> MNI152 brain
+      #                         template, carry the mask to atlas space (default since
+      #                         2026-10-14). Experiment 2026-10-07: better and repeatable
+      #                         registration on GBM and MS, see docs/experiments/2026-10-07-ss-order.md
+      #   after_registration  — old order: register the skull-on t1 to MNI152, strip after.
+      #                         Only to reproduce results computed before 2026-10-14.
+      position: before_registration
       # Test-time augmentation: better masks, slower + more VRAM. Left to the
       # tool default (on for GPU, off for CPU) unless set here.
       # disable_tta: false

@@ -5,12 +5,14 @@ import { useState, useEffect } from 'react';
 import { Form, Input, Button, Card, message, Space, Checkbox, Select } from 'antd';
 import { PlayCircleOutlined, FolderOpenOutlined, MedicineBoxOutlined } from '@ant-design/icons';
 import { startPipeline, getLesionTypes } from '../services/api';
+import DirectoryPicker from './DirectoryPicker';
 
 const PipelineForm = ({ onPipelineStarted }) => {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [useDefault, setUseDefault] = useState(false);
   const [lesionTypes, setLesionTypes] = useState([]);
+  const [picker, setPicker] = useState(null);
 
   useEffect(() => {
     const fetchLesionTypes = async () => {
@@ -31,10 +33,17 @@ const PipelineForm = ({ onPipelineStarted }) => {
   const handleSubmit = async (values) => {
     setLoading(true);
 
+    // Путь, скопированный из терминала или файлового менеджера, часто несёт
+    // хвостовой пробел или перевод строки. Невидимый в поле, он даёт
+    // «директория не существует» на визуально верном пути, а в выходном —
+    // молча создаёт каталог с пробелом в имени.
+    const inputPath = (values.inputPath ?? '').trim();
+    const outputPath = (values.outputPath ?? '').trim();
+
     try {
       const response = await startPipeline(
-        values.inputPath,
-        useDefault ? null : values.outputPath,
+        inputPath,
+        useDefault ? null : outputPath,
         useDefault,
         values.lesionType
       );
@@ -107,9 +116,15 @@ const PipelineForm = ({ onPipelineStarted }) => {
           tooltip="Путь к директории с DICOM файлами пациента"
         >
           <Input
-            prefix={<FolderOpenOutlined />}
-            placeholder="/path/to/dicom/data"
+            placeholder="/mnt/datastorage/nbia/UPENN-GBM или выберите папку"
             size="large"
+            suffix={(
+              <FolderOpenOutlined
+                style={{ cursor: 'pointer' }}
+                title="Выбрать папку"
+                onClick={() => setPicker('input')}
+              />
+            )}
           />
         </Form.Item>
 
@@ -134,9 +149,15 @@ const PipelineForm = ({ onPipelineStarted }) => {
             tooltip="Путь для сохранения результатов обработки"
           >
             <Input
-              prefix={<FolderOpenOutlined />}
-              placeholder="/path/to/results"
+              placeholder="/home/ubuntu/results или выберите папку"
               size="large"
+              suffix={(
+                <FolderOpenOutlined
+                  style={{ cursor: 'pointer' }}
+                  title="Выбрать папку"
+                  onClick={() => setPicker('output')}
+                />
+              )}
             />
           </Form.Item>
         )}
@@ -155,6 +176,22 @@ const PipelineForm = ({ onPipelineStarted }) => {
           </Button>
         </Form.Item>
       </Form>
+      <DirectoryPicker
+        open={picker !== null}
+        title={picker === 'output' ? 'Папка для результатов' : 'Папка с DICOM'}
+        initialPath={
+          picker === 'output'
+            ? form.getFieldValue('outputPath')
+            : form.getFieldValue('inputPath')
+        }
+        onCancel={() => setPicker(null)}
+        onSelect={(path) => {
+          form.setFieldsValue(
+            picker === 'output' ? { outputPath: path } : { inputPath: path },
+          );
+          setPicker(null);
+        }}
+      />
     </Card>
   );
 };

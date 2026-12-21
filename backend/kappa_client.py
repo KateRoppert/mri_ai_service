@@ -2,8 +2,10 @@
 Клиент для работы с Kappa Data API.
 Создание датасетов и загрузка сущностей (файлов).
 """
+import asyncio
 import json
 import logging
+import time
 import tempfile
 import zipfile
 from datetime import datetime, timezone
@@ -12,9 +14,23 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from kappa_http import kappa_client
+
 logger = logging.getLogger(__name__)
 
-KAPPA_DATA_URL = "https://kappa.nsu.ru:8061/data-micro-services/v1"
+# v2, потому что v1 закрыт 13.11.2026 (KI-081): любой путь под
+# `/data-micro-services/v1/` отдаёт 401 от nginx, не доходя до приложения.
+#
+# Отличие v2 на всех вызовах ниже одно и то же: из пути уходят
+# `{user_id}/{user_type_id}` — личность берётся из токена. Тела запросов и
+# ключи ответов совпадают; это проверено живыми пробами на одноразовом
+# датасете ещё в октябре, см.
+# docs/superpowers/specs/2026-10-02-kappa-replace-on-reprocess-design.md
+#
+# Параметры `user_id`/`user_type_id` в сигнатурах сохранены: их передают
+# вызывающие по всему проекту, и выкидывать их значило бы трогать весь этот
+# путь ради косметики. В телах запросов `userId` остался там, где и был.
+KAPPA_DATA_URL = "https://kappa.nsu.ru:8061/data-micro-services/v2"
 
 
 async def list_user_datasets(
@@ -26,11 +42,22 @@ async def list_user_datasets(
     Return all datasets for the given user.
     Each element is a dict with at least 'datasetId' and 'datasetName'.
     Returns an empty list on error.
+
+    ВАЖНО после миграции на v2: маршрутизирует **токен**, не `user_id`.
+    v1 нёс `user_id` в пути и отвечал про запрошенного пользователя; v2
+    отвечает про владельца токена («List my datasets»). Поэтому `token` и
+    `user_id` ОБЯЗАНЫ быть из одной записи сессии — иначе ответ будет про
+    другого пользователя, чем спросили, и `_find_dataset_id` ниже выберет
+    чужой датасет, то есть пациенты уедут не туда.
+
+    Сейчас это так и есть во всех вызывающих (они берут всю тройку из одного
+    `session`), и закреплено тестом
+    `test_kappa_client_v2.py::test_the_uploader_gets_token_and_user_from_one_session`.
     """
-    url = f"{KAPPA_DATA_URL}/datasets/{user_id}/{user_type_id}"
+    url = f"{KAPPA_DATA_URL}/datasets"
     headers = {"Authorization": f"Bearer {token}"}
     try:
-        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+        async with kappa_client(timeout=15.0) as client:
             response = await client.get(url, headers=headers)
         if response.is_success:
             data = response.json()
@@ -49,13 +76,17 @@ async def _find_dataset_id(
     dataset_name: str,
 ) -> Optional[int]:
     """
-    Найти dataset_id по имени через GET /datasets/{user_id}/{user_type_id}.
+    Найти dataset_id по имени среди датасетов владельца токена.
+
+    Маршрутизирует токен, а не `user_id` — см. предупреждение в
+    `list_user_datasets`. Имя датасета ищется в ответе, поэтому чужой токен
+    даёт либо «не найдено», либо, при совпадении имён, ЧУЖОЙ dataset_id.
     """
-    url = f"{KAPPA_DATA_URL}/datasets/{user_id}/{user_type_id}"
+    url = f"{KAPPA_DATA_URL}/datasets"
     headers = {"Authorization": f"Bearer {token}"}
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+        async with kappa_client(timeout=15.0) as client:
             response = await client.get(url, headers=headers)
 
         if not response.is_success:
@@ -92,7 +123,7 @@ async def create_dataset(
     Создать новый датасет в Kappa.
     Возвращает dataset_id или None при ошибке.
     """
-    url = f"{KAPPA_DATA_URL}/datasets/new/{user_id}/{user_type_id}"
+    url = f"{KAPPA_DATA_URL}/datasets/new"
     payload = {
         "userId": user_id,
         "datasetName": dataset_name,
@@ -105,7 +136,7 @@ async def create_dataset(
     try:
         logger.debug("Creating dataset: url=%s, payload=%s", url, payload)
 
-        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+        async with kappa_client(timeout=15.0) as client:
             response = await client.post(url, json=payload, headers=headers)
 
         if response.is_success:
@@ -169,16 +200,14 @@ async def upload_entity(
     entity_source: str = "mri-ai-service",
     labeling_algo: str = "default",
     zip_as_archive: bool = False,
+    files_category: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     """
     Загрузить сущность (один или несколько файлов) в датасет Kappa.
     Если zip_as_archive=True, файлы упаковываются в zip перед загрузкой.
     Возвращает ответ сервера или None при ошибке.
     """
-    url = (
-        f"{KAPPA_DATA_URL}/datasets/datasetEntities/new"
-        f"/{user_id}/{user_type_id}/{dataset_id}"
-    )
+    url = f"{KAPPA_DATA_URL}/datasets/datasetEntities/new/{dataset_id}"
 
     collected_on = datetime.now(timezone.utc).isoformat()
 
@@ -191,6 +220,10 @@ async def upload_entity(
         "labelingAlgo": labeling_algo,
         "dsEntityInfo": entity_info or {},
     }
+    if files_category:
+        # file name -> "input" | "output". Kappa needs the mask as an output
+        # file before it lets the entity reach Labeled or Verified (KI-075).
+        new_dataset_entity["filesCategory"] = files_category
 
     entity_json = json.dumps(new_dataset_entity, ensure_ascii=False)
     data = {"new_dataset_entity": entity_json}
@@ -252,9 +285,8 @@ async def upload_entity(
         for attempt in range(3):
             write_timeout = 300.0 * (attempt + 1)
             try:
-                async with httpx.AsyncClient(
+                async with kappa_client(
                     timeout=httpx.Timeout(30.0, read=300.0, write=write_timeout),
-                    verify=False,
                 ) as client:
                     response = await client.post(
                         url, data=data, files=files, headers=headers
@@ -309,6 +341,57 @@ async def upload_entity(
             zip_path.unlink()
             zip_path.parent.rmdir()
 
+async def set_entity_status(
+    token: str,
+    user_id: int,
+    user_type_id: int,
+    dataset_id: int,
+    entity_id: str,
+    status: int = 3,  # 3 = Labeled
+    remark: str = "",
+) -> "tuple[bool, str]":
+    """
+    Обновить статус сущности датасета. Возвращает (успех, ответ Kappa).
+    Статусы: 0=Deactive, 1=Active, 2=New, 3=Labeled,
+             4=Under Verification, 5=Verified.
+
+    v2 PUT with metadata only. The v1 call needed a file in every request,
+    and the `empty.json` it sent stayed in the entity each time (KI-036).
+    Since October 2026 Kappa refuses 3 and 5 unless the entity has
+    dsEntityInfo.labels and an `output` mask (KI-075) — its answer is
+    returned so callers can say why.
+    """
+    url = f"{KAPPA_DATA_URL}/datasets/datasetEntities/{dataset_id}/{entity_id}"
+    data = {"update_dataset_entity": json.dumps(
+        {"dsEntityStatus": status, "remark": remark or f"status {status}"})}
+    headers = {"Authorization": f"Bearer {token}"}
+
+    try:
+        async with kappa_client(timeout=15.0) as client:
+            response = await client.put(url, data=data, files=[], headers=headers)
+
+        if response.is_success:
+            logger.info(
+                "Entity status updated: entity=%s, status=%d", entity_id, status
+            )
+            return True, ""
+        detail = response.text[:300]
+        try:
+            body = response.json()
+            if isinstance(body, dict) and isinstance(body.get("detail"), str):
+                detail = body["detail"]
+        except Exception:  # noqa: BLE001 — keep the raw text
+            pass
+        logger.warning(
+            "Failed to update entity status: status_code=%s, body=%s",
+            response.status_code, response.text[:300],
+        )
+        return False, detail
+    except Exception as exc:
+        logger.exception("Error updating entity status: %s", exc)
+        return False, f"{type(exc).__name__}"
+
+
 async def update_entity_status(
     token: str,
     user_id: int,
@@ -317,49 +400,12 @@ async def update_entity_status(
     entity_id: str,
     status: int = 3,  # 3 = Labeled
 ) -> bool:
-    """
-    Обновить статус сущности датасета.
-    Статусы: 0=Deactive, 1=Active, 2=New, 3=Labeled,
-             4=Under Verification, 5=Verified.
-    """
-    url = (
-        f"{KAPPA_DATA_URL}/datasets/datasetEntities"
-        f"/{user_id}/{user_type_id}/{dataset_id}/{entity_id}"
-    )
+    """set_entity_status for callers that only need yes/no."""
+    ok, _ = await set_entity_status(token, user_id, user_type_id,
+                                    dataset_id, entity_id, status)
+    return ok
 
-    update_payload = json.dumps({"dsEntityStatus": status, "remark": ""})
-
-    # API требует multipart/form-data с update_dataset_entity + files
-    data = {"update_dataset_entity": update_payload}
-
-    # Пустой файл-заглушка (files обязателен в API)
-    files = [("files", ("empty.json", b"{}", "application/json"))]
-
-    headers = {"Authorization": f"Bearer {token}"}
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
-            response = await client.put(
-                url, data=data, files=files, headers=headers
-            )
-
-        if response.is_success:
-            logger.info(
-                "Entity status updated: entity=%s, status=%d", entity_id, status
-            )
-            return True
-        else:
-            logger.warning(
-                "Failed to update entity status: status_code=%s, body=%s",
-                response.status_code,
-                response.text[:300],
-            )
-            return False
-    except Exception as exc:
-        logger.exception("Error updating entity status: %s", exc)
-        return False
-
-async def replace_entity_file(
+async def append_entity_file(
     token: str,
     user_id: int,
     user_type_id: int,
@@ -369,14 +415,22 @@ async def replace_entity_file(
     content_type: str = "application/gzip",
 ) -> Optional[str]:
     """
-    Заменить файл(ы) сущности в Каппе (PUT с новым файлом).
-    Используется для загрузки отредактированной маски экспертом.
+    ДОПИСАТЬ файл к сущности в Каппе (PUT с новым файлом).
+
+    Имя до 13.11.2026 было `replace_entity_file` и врало: файл под уже
+    существующим именем не заменяется, а добавляется вторым с другим id.
+    Измерено на одноразовом датасете и в v1 (02.10.2026), и в v2 после
+    миграции (13.11.2026, датасет 376: файлов было 2, стало 3, два
+    `probe_mask.json` с разными id).
+
+    Это и есть нужное поведение: версии экспертных масок должны
+    накапливаться, на чём построен флоу в `app.py`. Замена на месте с
+    сохранением id — отдельная операция v2 (`PATCH`), она живёт в
+    `kappa_entity_files.replace_entity_contents`.
+
     Возвращает kappa_file_id загруженного файла или None при ошибке.
     """
-    url = (
-        f"{KAPPA_DATA_URL}/datasets/datasetEntities"
-        f"/{user_id}/{user_type_id}/{dataset_id}/{entity_id}"
-    )
+    url = f"{KAPPA_DATA_URL}/datasets/datasetEntities/{dataset_id}/{entity_id}"
 
     update_payload = json.dumps({"remark": "mask updated by expert"})
     data = {"update_dataset_entity": update_payload}
@@ -393,9 +447,8 @@ async def replace_entity_file(
         f = open(file_path, "rb")
         files = [("files", (target_filename, f, content_type))]
 
-        async with httpx.AsyncClient(
+        async with kappa_client(
             timeout=httpx.Timeout(30.0, read=300.0, write=300.0),
-            verify=False,
         ) as client:
             response = await client.put(
                 url, data=data, files=files, headers=headers
@@ -449,6 +502,116 @@ async def replace_entity_file(
     return "uploaded_no_file_id"
 
 
+# Reading from Kappa: retry a hung connection, not a refusal.
+#
+# Measured against the live server on 2026-10-12, three identical requests
+# for one dataset's entities: TLS 33.4s then a 200; TLS 1.2s then nothing;
+# TLS 0.13s then a 200 in 1.5s. The hang is in the handshake, and when the
+# handshake is fast the whole request is fast — so a NEW CONNECTION is the
+# fix, not a longer wait. A flat 15s timeout did neither: a hung handshake
+# ate the whole budget and the call then gave up for good. 27 of 32 listing
+# calls failed that way, and the validation tab showed it as "не удалось
+# загрузить список сессий".
+READ_RETRY_ATTEMPTS = 3
+READ_RETRY_PAUSE_SECONDS = 0.5
+
+# A wall-clock ceiling on the WHOLE call, not just on one attempt. Per-attempt
+# timeouts do not bound it: three attempts that each hang on the read are
+# 3x30s plus pauses, about 94s. The validation tab polls every 10 seconds, so
+# those pile up — nine overlapping requests holding connections open against a
+# server that is already struggling, which is the opposite of helping.
+READ_TOTAL_BUDGET_SECONDS = 25.0
+
+# connect short, read long. The point of the short connect is that a hung
+# handshake fails fast and leaves time for another attempt inside a wait the
+# operator will sit through; a healthy Kappa handshakes in 0.13s.
+READ_TIMEOUT = httpx.Timeout(connect=8.0, read=30.0, write=30.0, pool=5.0)
+
+
+# Kappa answers a listing of a dataset that has no entities yet with
+# 404 {"detail": "No record found."} (seen 2026-10-19 on a new dataset).
+_NO_RECORDS_DETAIL = "No record found."
+
+
+def _no_records(response) -> bool:
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001 — not the JSON answer we look for
+        return False
+    return isinstance(body, dict) and body.get("detail") == _NO_RECORDS_DETAIL
+
+
+async def _get_json_with_retry(
+    url: str, headers: Dict[str, str], what: str, empty: Any = None,
+) -> Optional[Any]:
+    """GET `url` and return the parsed JSON, or None.
+
+    Retries only a transport failure — a timeout or a dropped connection.
+    An HTTP status is an ANSWER: 403 and 404 do not change on a second ask,
+    and retrying them would only triple how long the operator waits for the
+    same refusal.
+
+    `empty`: what Kappa's "No record found." 404 means for this call. For a
+    listing it is an empty list — the dataset exists and holds nothing.
+    Taking it as a failure made a new dataset unable to receive its first
+    upload (KI-069 treats an unread listing as "Kappa unavailable").
+    """
+    started = time.monotonic()
+
+    for attempt in range(1, READ_RETRY_ATTEMPTS + 1):
+        try:
+            async with kappa_client(
+                timeout=READ_TIMEOUT
+            ) as client:
+                response = await client.get(url, headers=headers)
+        except Exception as exc:  # noqa: BLE001 — callers get None, see docstring
+            spent = time.monotonic() - started
+            budget_left = READ_TOTAL_BUDGET_SECONDS - spent
+            if attempt < READ_RETRY_ATTEMPTS and budget_left > 0:
+                logger.warning(
+                    "%s: попытка %d из %d не удалась (%s), пробуем снова",
+                    what, attempt, READ_RETRY_ATTEMPTS, type(exc).__name__,
+                )
+                await asyncio.sleep(READ_RETRY_PAUSE_SECONDS)
+                continue
+            logger.error(
+                "%s: сдались после %d попыт(ки/ок) за %.0fс, последняя — %r",
+                what, attempt, spent, exc,
+            )
+            return None
+
+        if not response.is_success:
+            if empty is not None and response.status_code == 404 \
+                    and _no_records(response):
+                logger.info("%s: записей нет", what)
+                return empty
+            logger.warning(
+                "%s: Kappa ответила status=%s, body=%s",
+                what, response.status_code, response.text[:300],
+            )
+            return None
+
+        # Inside the guard, not outside it: a degraded Kappa behind a proxy
+        # serves an HTML error page with a 200, and .json() then raises. The
+        # contract here is "parsed JSON, or None" — an exception escaping
+        # would reach the API as a 500. Not retried: a body we cannot parse
+        # is an answer, and asking again yields the same one.
+        try:
+            payload = response.json()
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "%s: Kappa ответила 200, но тело не JSON (%s): %s",
+                what, type(exc).__name__, response.text[:200],
+            )
+            return None
+
+        if attempt > 1:
+            logger.info("%s: получено с попытки %d", what, attempt)
+        return payload
+
+    return None
+
+
 async def get_dataset_entities(
     token: str,
     user_id: int,
@@ -458,30 +621,19 @@ async def get_dataset_entities(
     """
     Получить список сущностей датасета.
     """
-    url = (
-        f"{KAPPA_DATA_URL}/datasets/datasetEntities"
-        f"/{user_id}/{user_type_id}/{dataset_id}"
-    )
+    url = f"{KAPPA_DATA_URL}/datasets/datasetEntities/{dataset_id}"
     headers = {"Authorization": f"Bearer {token}"}
 
-    try:
-        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
-            response = await client.get(url, headers=headers)
-
-        if response.is_success:
-            data = response.json()
-            logger.debug("Got %d entities for dataset %d", len(data) if isinstance(data, list) else 0, dataset_id)
-            return data if isinstance(data, list) else []
-        else:
-            logger.warning(
-                "Failed to get entities: status=%s, body=%s",
-                response.status_code,
-                response.text[:300],
-            )
-            return None
-    except Exception as exc:
-        logger.exception("Error getting dataset entities: %s", exc)
+    data = await _get_json_with_retry(
+        url, headers, f"Список сущностей датасета {dataset_id}", empty=[],
+    )
+    if data is None:
         return None
+    logger.debug(
+        "Got %d entities for dataset %d",
+        len(data) if isinstance(data, list) else 0, dataset_id,
+    )
+    return data if isinstance(data, list) else []
 
 async def get_entity_details(
     token: str,
@@ -493,28 +645,12 @@ async def get_entity_details(
     """
     Получить детали сущности датасета (включая список файлов).
     """
-    url = (
-        f"{KAPPA_DATA_URL}/datasets/datasetEntities"
-        f"/{user_id}/{user_type_id}/{dataset_id}/{entity_id}"
-    )
+    url = f"{KAPPA_DATA_URL}/datasets/datasetEntities/{dataset_id}/{entity_id}"
     headers = {"Authorization": f"Bearer {token}"}
 
-    try:
-        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
-            response = await client.get(url, headers=headers)
-
-        if response.is_success:
-            return response.json()
-        else:
-            logger.warning(
-                "Failed to get entity details: status=%s, body=%s",
-                response.status_code,
-                response.text[:300],
-            )
-            return None
-    except Exception as exc:
-        logger.exception("Error getting entity details: %s", exc)
-        return None
+    return await _get_json_with_retry(
+        url, headers, f"Детали сущности {entity_id}"
+    )
 
 async def download_entity_file(
     token: str,
@@ -527,16 +663,12 @@ async def download_entity_file(
     Скачать файл сущности по file_id.
     Возвращает bytes или None при ошибке.
     """
-    url = (
-        f"{KAPPA_DATA_URL}/datasets/datasetEntities/files"
-        f"/{user_id}/{user_type_id}/{dataset_id}/{file_id}"
-    )
+    url = f"{KAPPA_DATA_URL}/datasets/datasetEntities/files/{dataset_id}/{file_id}"
     headers = {"Authorization": f"Bearer {token}"}
 
     try:
-        async with httpx.AsyncClient(
+        async with kappa_client(
             timeout=httpx.Timeout(30.0, read=300.0),
-            verify=False,
         ) as client:
             response = await client.get(url, headers=headers)
 

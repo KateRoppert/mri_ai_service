@@ -19,6 +19,7 @@ from pipeline_validator import InputOutputValidator
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import known_lesion_types
 from utils.nifti_integrity import is_complete_nifti
 
 import numpy as np
@@ -56,6 +57,68 @@ def _plan_workers_for_inputs(input_files, requested, cpu_cap=None, budget_bytes=
         "stage_04_quality", input_files, requested,
         cpu_cap=cpu_cap, budget_bytes=budget_bytes,
     )
+
+
+# Operator-facing metric names. The report is read by a radiologist, not by
+# whoever wrote the metric modules.
+_METRIC_NAMES_RU = {
+    "snr": "соотношение сигнал/шум (SNR)",
+    "cnr": "контраст/шум (CNR)",
+    "efc": "фокусировка (EFC)",
+    "fber": "передний/задний фон (FBER)",
+    "gradient_sharpness": "резкость",
+    "voxel_anisotropy": "анизотропия вокселя",
+    "intensity_variance": "дисперсия интенсивности",
+    "coefficient_of_variation": "коэффициент вариации",
+}
+
+# A normalized metric below this counts as "failing" and is worth naming to
+# the operator. Normalized scores run 0..1 between the poor and good
+# thresholds, so 0.5 is the midpoint of that band.
+_FAILING_METRIC = 0.5
+_MAX_NAMED_METRICS = 3
+
+
+def quality_verdict(category, normalized):
+    """Fitness conclusion and, when the image is poor, a rescan recommendation.
+
+    Required by the acceptance protocol: table 6 asks the report to carry a
+    conclusion about the image's fitness for further analysis, and table 2
+    asks for a repeat-study recommendation when quality is low.
+
+    Args:
+        category: "GOOD" | "ACCEPTABLE" | "POOR" as get_quality_category returns
+        normalized: metric name -> normalized score (0..1)
+
+    Returns:
+        Dict with 'suitable' (bool), 'conclusion' (str), 'recommendation' (str).
+        'recommendation' is empty when nothing needs doing.
+    """
+    suitable = str(category).upper() in ("GOOD", "ACCEPTABLE")
+    if suitable:
+        return {
+            "suitable": True,
+            "conclusion": "Пригодно для дальнейшего анализа",
+            "recommendation": "",
+        }
+
+    failing = sorted(
+        ((name, score) for name, score in (normalized or {}).items()
+         if score < _FAILING_METRIC),
+        key=lambda item: item[1],
+    )[:_MAX_NAMED_METRICS]
+
+    recommendation = "Рекомендовано повторное исследование"
+    if failing:
+        named = ", ".join(_METRIC_NAMES_RU.get(name, name) for name, _ in failing)
+        recommendation = (
+            f"{recommendation}. Наихудшие показатели: {named}"
+        )
+    return {
+        "suitable": False,
+        "conclusion": "Не пригодно для дальнейшего анализа",
+        "recommendation": recommendation,
+    }
 
 
 def _load_image_data(nifti_path):
@@ -385,7 +448,8 @@ class QualityAssessor:
             # Update category counts
             self.category_counts[category] += 1
 
-            # Create report
+            # Create report. The verdict fields (suitable / conclusion /
+            # recommendation) are what the protocol's table 6 reads.
             report = {
                 'file': nifti_path.name,
                 'patient_id': patient_id,
@@ -393,7 +457,8 @@ class QualityAssessor:
                 'quality_score': round(score, 2),
                 'quality_category': category,
                 'metrics': {k: round(v, 3) for k, v in calculated_metrics.items()},
-                'normalized_scores': {k: round(v, 3) for k, v in normalized.items()}
+                'normalized_scores': {k: round(v, 3) for k, v in normalized.items()},
+                **quality_verdict(category, normalized),
             }
 
             report_dir.mkdir(parents=True, exist_ok=True)
@@ -437,8 +502,10 @@ class QualityAssessor:
         # a result the dead worker will never return, which previously hung the
         # stage indefinitely with idle workers at ~0% CPU.
         try:
-            with ProcessPoolExecutor(max_workers=workers) as executor:
-                results = list(executor.map(self._assess_image_wrapper, tasks))
+            from utils.stage_logging import worker_initargs, worker_initializer
+            with ProcessPoolExecutor(initializer=worker_initializer,
+                                     initargs=worker_initargs(), max_workers=workers) as executor:
+                results = list(executor.map(self._assess_image_metered, tasks))
         except BrokenProcessPool:
             self.logger.error(
                 f"Quality assessment aborted: a worker process was killed while "
@@ -454,7 +521,15 @@ class QualityAssessor:
         skipped_count = 0
         category_counts = {'GOOD': 0, 'ACCEPTABLE': 0, 'POOR': 0}
 
-        for success, category in results:
+        # KI-058: report the heaviest task's peak — one line, not one per file
+        heaviest = max(results, key=lambda r: r[2] or 0, default=None)
+        if heaviest is not None and heaviest[2]:
+            from utils.resource_planner import format_task_peak
+            self.logger.info(
+                f"Heaviest task {heaviest[4]}: {format_task_peak(heaviest[2], heaviest[3])}"
+            )
+
+        for success, category, *_peak in results:
             if success:
                 if category == "SKIPPED":
                     skipped_count += 1
@@ -471,6 +546,31 @@ class QualityAssessor:
 
         for category, count in category_counts.items():
             self.category_counts[category] = count
+
+    @staticmethod
+    def _assess_image_metered(args):
+        """Assess one image under a peak-memory meter (KI-058).
+
+        Returns (success, category, peak_bytes, voxels, file name); the parent
+        also logs the heaviest one. Each task logs its own line too, which
+        reaches the stage log since KI-032 (worker process name included).
+        """
+        import time
+        from utils.resource_planner import format_task_peak, max_voxels, task_peak_meter
+
+        nifti_path, patient_id, session_id, modality = args[0], args[1], args[2], args[3]
+        started = time.monotonic()
+        with task_peak_meter() as meter:
+            success, category = QualityAssessor._assess_image_wrapper(args)
+        # After the task, and not for a skipped file: a skip must not touch
+        # the image at all, not even its header (test_stage04_fixes).
+        voxels = max_voxels([nifti_path]) if category != "SKIPPED" else 0
+        peak = format_task_peak(meter.peak_bytes, voxels) if category != "SKIPPED" else None
+        logging.getLogger("quality_assessor.worker").info(
+            f"{patient_id}/ses-{session_id} {modality}: "
+            f"{category if success else 'FAILED'} in {time.monotonic() - started:.1f}s"
+            + (f" — {peak}" if peak else ""))
+        return success, category, meter.peak_bytes, voxels, Path(nifti_path).name
 
     @staticmethod
     def _assess_image_wrapper(args):
@@ -563,8 +663,9 @@ class QualityAssessor:
                 category = "ACCEPTABLE"
             else:
                 category = "POOR"
-            
-            # Create report
+
+            # Create report. Same shape as the sequential path above, verdict
+            # fields included — the UI reads one format, not two.
             report = {
                 'file': nifti_path.name,
                 'patient_id': patient_id,
@@ -572,7 +673,8 @@ class QualityAssessor:
                 'quality_score': round(score, 2),
                 'quality_category': category,
                 'metrics': {k: round(v, 3) for k, v in calculated_metrics.items()},
-                'normalized_scores': {k: round(v, 3) for k, v in normalized.items()}
+                'normalized_scores': {k: round(v, 3) for k, v in normalized.items()},
+                **quality_verdict(category, normalized),
             }
             
             # Save report (report_dir already created above for skip check)
@@ -779,41 +881,10 @@ class QualityAssessor:
 
 
 def setup_logging(log_file: Optional[Path] = None) -> logging.Logger:
-    """
-    Setup logging configuration.
-    
-    Args:
-        log_file: Path to log file (optional)
-        
-    Returns:
-        Configured logger instance
-    """
-    logger = logging.getLogger("quality_assessor")
-    logger.setLevel(logging.DEBUG)
-    
-    # Console handler
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(logging.INFO)
-    console_format = logging.Formatter(
-        '%(asctime)s - %(levelname)s - %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S'
-    )
-    console_handler.setFormatter(console_format)
-    logger.addHandler(console_handler)
-    
-    # File handler (if specified)
-    if log_file:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(log_file)
-        file_handler.setLevel(logging.DEBUG)
-        file_format = logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-            datefmt='%Y-%m-%d %H:%M:%S'
-        )
-        file_handler.setFormatter(file_format)
-        logger.addHandler(file_handler)
-    
-    return logger
+    """Stage logger "quality_assessor"; handlers live on the root logger so worker and
+    helper-module logs reach the stage log file too (KI-032)."""
+    from utils.stage_logging import configure_stage_logging
+    return configure_stage_logging(log_file, name="quality_assessor")
 
 
 def main():
@@ -900,7 +971,7 @@ def main():
         '--lesion-type',
         type=str,
         default='glioblastoma',
-        choices=['glioblastoma', 'multiple_sclerosis'],
+        choices=known_lesion_types(),
         help='Type of brain lesion — determines expected modalities'
     )
 

@@ -50,8 +50,7 @@ def create_minimal_valid_config() -> dict:
             'stage_06': 'segmentation',
             'stage_07': 'segmentation',
             'stage_08': 'segmentation',
-            'logs': 'logs',
-            'reports': 'reports'
+            'logs': 'logs'
         },
         'stages': {
             'stage_01_reorganize': {
@@ -174,6 +173,37 @@ def test_invalid_max_subjects_type(tmp_path):
     
     with pytest.raises(ConfigValidationError, match="max_subjects"):
         load_config(config_file)
+
+
+def test_max_subjects_below_one_is_refused(tmp_path):
+    """0 and negatives are rejected at config load, not per stage.
+
+    Every stage applies the limit with a falsy test (`if max_subjects`), so a
+    cap of 0 read as "no limit" and ran the whole dataset — the opposite of
+    what it asks for, and the shape a typo of 0 for 10 takes. Validating here
+    means no stage is ever handed the value and the run fails before any work
+    starts."""
+    create_script_files(tmp_path)
+
+    for bad in (0, -5):
+        config_dict = create_minimal_valid_config()
+        config_dict['general']['max_subjects'] = bad
+        config_file = create_test_config(tmp_path, config_dict)
+
+        with pytest.raises(ConfigValidationError, match="max_subjects"):
+            load_config(config_file)
+
+
+def test_max_subjects_one_and_null_are_accepted(tmp_path):
+    """The boundary itself is valid: 1 is the smallest useful cap."""
+    create_script_files(tmp_path)
+
+    for good in (1, None):
+        config_dict = create_minimal_valid_config()
+        config_dict['general']['max_subjects'] = good
+        config_file = create_test_config(tmp_path, config_dict)
+
+        assert load_config(config_file)['general']['max_subjects'] == good
 
 
 def test_missing_stage(tmp_path):
@@ -301,22 +331,11 @@ def test_nonexistent_config_file():
 
 
 @pytest.fixture
-def _series_scoring_yaml_path():
-    """Temporarily overwrites the real configs/series_scoring.yaml and restores it afterward.
-
-    load_series_scoring_config() takes no arguments and always reads from the
-    hardcoded path Path(__file__).parent.parent / 'configs' / 'series_scoring.yaml'.
-    There is no way to inject a test path, so to genuinely exercise the production
-    function we must temporarily mutate the real file. The original content is
-    backed up and restored in a finally block so the file is never left corrupted,
-    even if the test fails or raises.
-    """
-    real_path = Path(__file__).parent / 'configs' / 'series_scoring.yaml'
-    original_content = real_path.read_text(encoding='utf-8')
-    try:
-        yield real_path
-    finally:
-        real_path.write_text(original_content, encoding='utf-8')
+def _series_scoring_yaml_path(tmp_path):
+    """A scratch series_scoring.yaml. The tests used to overwrite the real
+    configs/series_scoring.yaml and restore it in `finally` — a killed run
+    left the real config empty (KI-063)."""
+    return tmp_path / "series_scoring.yaml"
 
 
 def test_load_series_scoring_config_empty_file(_series_scoring_yaml_path):
@@ -329,7 +348,7 @@ def test_load_series_scoring_config_empty_file(_series_scoring_yaml_path):
     _series_scoring_yaml_path.write_text("", encoding='utf-8')
 
     with pytest.raises(ConfigValidationError, match="must be a non-empty YAML mapping"):
-        load_series_scoring_config()
+        load_series_scoring_config(_series_scoring_yaml_path)
 
 
 def test_load_series_scoring_config_whitespace_only_file(_series_scoring_yaml_path):
@@ -340,7 +359,7 @@ def test_load_series_scoring_config_whitespace_only_file(_series_scoring_yaml_pa
     _series_scoring_yaml_path.write_text("   \n  \n   ", encoding='utf-8')
 
     with pytest.raises(ConfigValidationError, match="must be a non-empty YAML mapping"):
-        load_series_scoring_config()
+        load_series_scoring_config(_series_scoring_yaml_path)
 
 
 if __name__ == "__main__":

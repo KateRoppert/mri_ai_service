@@ -54,6 +54,127 @@ LABEL_MAP = {
 # Core computation
 # ------------------------------------------------------------------
 
+def _transform_determinant(mask_path: Path):
+    """Масштаб объёма из самой трансформации этапа 05, или None.
+
+    ПОЧЕМУ ЭТО ЛУЧШЕ СРАВНЕНИЯ МАСОК. Определитель линейной части — точный
+    множитель объёма: ровно 1.0 для жёсткой регистрации и настоящий масштаб
+    для аффинной. Отношение объёмов атласной и нативной масок даёт то же
+    число лишь приблизительно, потому что несёт ещё и разницу интерполяции:
+    на ГБМ расхождение 0.2%, но на мелких очагах РС доходило до 3%. Поправка
+    в 3% там, где исправлять нечего, сдвинула бы все уже измеренные объёмы.
+
+    Имя файла идёт по ОПОРНОЙ модальности, а не по модальности маски: у ГБМ
+    маска `..._t1c_segmask.nii.gz`, а трансформация
+    `..._t1_to_atlas.mat`. Поэтому файл ищется, а не собирается из имени.
+    """
+    parts = mask_path.resolve().parts
+    try:
+        seg_index = len(parts) - 1 - parts[::-1].index("segmentation")
+    except ValueError:
+        return None
+    run_root = Path(*parts[:seg_index])
+    subject = next((p for p in parts if p.startswith("sub-")), None)
+    session = next((p for p in parts if p.startswith("ses-")), None)
+    if not subject or not session:
+        return None
+
+    found = sorted((run_root / "transformations" / subject / session / "anat")
+                   .glob("*_to_atlas.mat")) if run_root.is_dir() else []
+    if not found:
+        return None
+    try:
+        from scipy.io import loadmat
+
+        content = loadmat(str(found[0]))
+        key = next(k for k in content if k.startswith("AffineTransform"))
+        matrix = np.asarray(content[key]).ravel()[:9].reshape(3, 3)
+        determinant = abs(float(np.linalg.det(matrix)))
+    except Exception as exc:  # noqa: BLE001 — откат на сравнение масок
+        logger.warning("Не удалось прочитать %s: %s", found[0].name, exc)
+        return None
+    return determinant if determinant > 0 else None
+
+
+def native_volume_scale(mask_path: Path) -> tuple:
+    """Во сколько раз атласные объёмы отличаются от настоящих, и откуда взято.
+
+    Анализ идёт в пространстве атласа — атлас живёт там. Но объём, измеренный
+    в этом пространстве, равен объёму опухоли пациента только пока
+    преобразование сохраняет объём. `Rigid` сохраняет (поворот и сдвиг),
+    `Affine` нет: на sub-238 он растянул мозг до 103% объёма шаблона, и
+    опухоль «выросла» с 32.9 до 47.1 см³ при неизменных 95-98 см³ в нативном
+    пространстве.
+
+    Множитель считается по ПОЛНОЙ маске в обоих пространствах: это свойство
+    преобразования, а не набора классов. Поделив ядро опухоли (без отёка) на
+    полный нативный объём, получили бы отношение «всё к ядру» — на живом
+    пациенте 3.06 вместо 0.97.
+
+    Опорная модальность зашита в имя маски (`..._t1c_segmask.nii.gz`), и
+    соседний `..._segmask_native_t1c.nii.gz` — она же в геометрии пациента.
+    Нативные маски других модальностей лежат на своих сетках и дали бы другой
+    объём.
+
+    Returns:
+        (множитель, "native") либо (1.0, "atlas") — когда нативной маски нет,
+        она не читается или пуста. Пустая означает сбой этапа 07, а не
+        нулевую опухоль: множитель 0 стёр бы объём из отчёта.
+    """
+    mask_path = Path(mask_path)
+
+    # Сначала — точный множитель из трансформации. Сравнение масок остаётся
+    # запасным путём: у данных, пришедших из Kappa, каталога трансформаций нет.
+    determinant = _transform_determinant(mask_path)
+    if determinant is not None:
+        return determinant, "transform"
+
+    name = mask_path.name
+    # `_segmask_labels` читает лонгитюд РС, `_segmask` — всё остальное;
+    # нативная маска у них общая, обе происходят из одной сегментации.
+    # Порядок важен: `_segmask.nii.gz` — суффикс обоих имён.
+    suffix = next((s for s in ("_segmask_labels.nii.gz", "_segmask.nii.gz")
+                   if name.endswith(s)), None)
+    if suffix is None:
+        return 1.0, "atlas"
+    stem = name[: -len(suffix)]
+    native = mask_path.parent / f"{stem}_segmask_native_{stem.rsplit('_', 1)[-1]}.nii.gz"
+    if not native.is_file():
+        return 1.0, "atlas"
+    try:
+        atlas_img = nib.load(str(mask_path))
+        atlas_mm3 = (float((np.asarray(atlas_img.dataobj) > 0).sum())
+                     * float(np.prod(atlas_img.header.get_zooms()[:3])))
+        native_img = nib.load(str(native))
+        native_mm3 = (float((np.asarray(native_img.dataobj) > 0).sum())
+                      * float(np.prod(native_img.header.get_zooms()[:3])))
+    except Exception as exc:  # noqa: BLE001 — отчёт важнее точной причины
+        logger.warning(f"Не удалось сверить объём с {native.name}: {exc}")
+        return 1.0, "atlas"
+    if atlas_mm3 <= 0 or native_mm3 <= 0:
+        return 1.0, "atlas"
+    return native_mm3 / atlas_mm3, "native"
+
+
+def rescale_volume_report(mask_path: Path) -> Optional[Path]:
+    """Переписать отчёт объёмов с поправкой на нативную маску.
+
+    Зовётся этапом 07 сразу после создания нативных масок: этап 06 считает
+    отчёт раньше, когда сверяться ещё не с чем. Без этого разделы «объёмы» и
+    «локализация» в интерфейсе показывают разные числа для одного и того же
+    поражения — лобарный отчёт поправку делает, а этот нет.
+
+    При множителе 1.0 (жёсткая регистрация, нет нативной маски) содержимое
+    не меняется, только появляются поля происхождения.
+    """
+    mask_path = Path(mask_path)
+    report_path = mask_path.parent / mask_path.name.replace(
+        "_segmask.nii.gz", "_volume_report.txt")
+    if not report_path.is_file():
+        return None
+    return compute_and_save_volume_report(mask_path, report_path)
+
+
 def compute_volumes(mask_path: Path) -> dict:
     """
     Compute per-class and total tumor volumes from a segmentation mask.
@@ -77,10 +198,17 @@ def compute_volumes(mask_path: Path) -> dict:
     pixdim = header.get_zooms()[:3]
     voxel_vol_mm3 = float(np.prod(pixdim))
 
+    # Объёмы приводятся к нативной маске, счётчики вокселей — нет: вокселей
+    # столько, сколько их в самой маске, и число обязано ей соответствовать.
+    volume_scale, volume_space = native_volume_scale(mask_path)
+    voxel_vol_mm3 *= volume_scale
+
     results = {
         "mask_file": mask_path.name,
         "voxel_size_mm": tuple(round(float(d), 4) for d in pixdim),
         "voxel_volume_mm3": round(voxel_vol_mm3, 6),
+        "volume_space": volume_space,
+        "volume_scale_factor": round(volume_scale, 4),
         "classes": {},
         "total_tumor": {},
     }

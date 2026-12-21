@@ -46,7 +46,13 @@ def compute_lesion_stats(mask_path: Path) -> Tuple[dict, np.ndarray, np.ndarray,
     """
     img = nib.load(str(mask_path))
     data = np.asarray(img.dataobj)
-    voxel_vol_mm3 = float(np.prod(np.abs(np.diag(img.affine[:3, :3]))))
+    # Объём приводится к нативной маске этапа 07: аффинная регистрация
+    # масштабирует, и атласные миллиметры перестают быть объёмом очага у
+    # пациента. Порог MIN_LESION_VOLUME_MM3 клинический и применяется к
+    # этому же числу, поэтому мерить его надо в объёме пациента.
+    from compute_volumes import native_volume_scale
+    volume_scale, _space = native_volume_scale(mask_path)
+    voxel_vol_mm3 = float(np.prod(np.abs(np.diag(img.affine[:3, :3])))) * volume_scale
     voxel_vol_cm3 = voxel_vol_mm3 / 1000.0
     min_cm3 = MIN_LESION_VOLUME_MM3 / 1000.0
 

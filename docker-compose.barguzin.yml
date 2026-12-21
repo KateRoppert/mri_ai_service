@@ -7,13 +7,35 @@
 #   docker compose -f docker-compose.yml -f docker-compose.barguzin.yml \
 #                  --profile full up -d
 #
-# or via scripts/barguzin.sh, which wraps exactly that.
+# or via scripts/barguzin.sh, which wraps exactly that. On any other machine,
+# plain `docker compose ... up` uses the base docker-compose.yml alone and is
+# completely unaffected by this file.
 #
 # Remote access is over an SSH tunnel from the user's own machine:
 #
 #   ssh -L 8000:localhost:8000 -p 8819 e.roppert@bigdata.nsu.ru
 #
 # then http://localhost:8000 in their browser.
+#
+# It changes three things on that host:
+#
+#   1. Ports bind to 127.0.0.1 instead of 0.0.0.0 (see per-service comment).
+#   2. restart: unless-stopped, so a reboot does not require a manual start.
+#   3. Mounts the shared dataset storage /mnt/datastorage at the SAME path
+#      inside every container. Because the path is identical inside and out,
+#      an absolute path from the UI/config (e.g. /mnt/datastorage/ms60/...)
+#      resolves the same everywhere — no translation. Stages 06 and 09 hand
+#      inference services the file *paths* (path-based /predict contract),
+#      so web and the inference containers must see the same location. Volume lists are
+#      merged by mount target, so this appends and the base mounts are
+#      preserved.
+#
+# KEEP THIS FILE IN SYNC WITH NEW SERVICES. Every inference service added to
+# the base compose publishes a port on 0.0.0.0 and must be listed here, or
+# deploying to barguzin silently opens it to the network. service-tb-clf was
+# added later and was missing until 2026-12-14 — found while deploying the
+# lesion-tracking branch, when `docker compose --profile full config` showed
+# port 5002 without a host_ip.
 
 services:
   web:
@@ -28,13 +50,38 @@ services:
     # Come back up after a reboot or a docker restart, so the workstation
     # stays usable remotely without someone logging in to start it.
     restart: unless-stopped
+    volumes:
+      - /mnt/datastorage:/mnt/datastorage:rw
 
   service-gbm-seg:
     ports: !override
       - "127.0.0.1:5000:5000"
     restart: unless-stopped
+    volumes:
+      - /mnt/datastorage:/mnt/datastorage:rw
 
   service-ms-seg:
     ports: !override
       - "127.0.0.1:5001:5001"
     restart: unless-stopped
+    volumes:
+      - /mnt/datastorage:/mnt/datastorage:rw
+
+  # Классификатор рентгенограмм (туберкулёз). Добавлен в базовый compose
+  # позже остальных и сюда не попал, то есть публиковался на 0.0.0.0.
+  # Основания те же, что у соседей выше: порт на петлю, подъём после
+  # перезагрузки и то же хранилище по тому же пути — stage 06 передаёт
+  # сервису пути, а не файлы.
+  service-tb-clf:
+    ports: !override
+      - "127.0.0.1:5002:5002"
+    restart: unless-stopped
+    volumes:
+      - /mnt/datastorage:/mnt/datastorage:rw
+
+  service-mgmt-clf:
+    ports: !override
+      - "127.0.0.1:5003:5003"
+    restart: unless-stopped
+    volumes:
+      - /mnt/datastorage:/mnt/datastorage:ro

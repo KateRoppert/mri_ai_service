@@ -1,8 +1,8 @@
 /**
  * Компонент для 3D визуализации NIfTI файлов с niivue
  */
-import { useEffect, useRef, useState } from 'react';
-import { Modal, Select, Spin, Alert, Space, Button, Slider, Row, Col, Popover, Radio, message } from 'antd';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Modal, Select, Spin, Alert, Space, Button, Slider, Divider, Tag, Popover, Radio, Checkbox, Tooltip, message } from 'antd';
 import { 
   EyeOutlined, 
   EyeInvisibleOutlined,
@@ -11,10 +11,18 @@ import {
   QuestionCircleOutlined,
   EnvironmentOutlined 
 } from '@ant-design/icons';
-import { Niivue } from '@niivue/niivue';
-import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getEntityRunInfo, getMaskFileUrl, getActiveSegmentationModel } from '../services/api';
+import { Niivue, NVImage } from '@niivue/niivue';
+import {
+  affectedLobeIndices, canFilterByAffected, lobeColormap, seedLobeSelection,
+  toggleLobe,
+} from '../utils/lobeOverlay';
+import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getLobarPalette, getLesionByLobeUrl, getEntityRunInfo, getActiveSegmentationModel, getPipelineStatus } from '../services/api';
+import { replaceViewerVolumes } from '../services/viewerVolumes';
 import ValidationActions from './ValidationActions';
 import ClinicalReportContent from './ClinicalReportContent';
+import MgmtStatus from './MgmtStatus';
+import useMgmtStatus from '../hooks/useMgmtStatus';
+import TbVerdict from './TbVerdict';
 
 /**
  * Создаём кастомную цветовую карту для multi-class сегментации
@@ -36,19 +44,117 @@ const createSegmentationColormap = () => {
   return colors;
 };
 
-// Binary colormap for MS: 0=transparent background, 1=green lesion
+// Binary colormap for MS: 0=transparent background, 1=red lesion.
+// Red, not green: MS lesions are a few voxels across and green on grey MRI
+// was hard to spot. GBM keeps its own palette (createSegmentationColormap).
 const createMsColormap = () => ({
-  R: [0, 82],
-  G: [0, 196],
-  B: [0, 26],
+  R: [0, 255],
+  G: [0, 0],
+  B: [0, 0],
   A: [0, 255],
 });
+
+function colorLobes(volume, palette, options) {
+  // Discrete LUT: even when a lobe is absent, its index keeps its own colour.
+  volume.setColormapLabel(lobeColormap(palette, options));
+}
+
+function presentLobes(volume, palette) {
+  const present = new Set();
+  for (const value of volume.img) {
+    if (value) present.add(value);
+  }
+  return palette.filter(({ index }) => present.has(index));
+}
+
+async function loadLobarVolume({ url, ...options }) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === 'string' ? body.detail : `HTTP ${response.status}`);
+  }
+  return NVImage.loadFromUrl({ ...options, url: await response.arrayBuffer() });
+}
+
+/**
+ * Группа элементов панели с подписью: чем они управляют.
+ *
+ * Без подписи «Скрыть» и «Сброс» не отвечают на вопрос «что именно».
+ * `hint` объясняет, почему группа выключена, — иначе мёртвая кнопка молчит.
+ */
+function ToolGroup({ title, hint = '', children }) {
+  return (
+    <Space orientation="vertical" size={4}>
+      <Tooltip title={hint}>
+        <span style={{ fontSize: 12, color: '#999', cursor: hint ? 'help' : 'default' }}>
+          {title}
+        </span>
+      </Tooltip>
+      <Space wrap size={8} align="center">{children}</Space>
+    </Space>
+  );
+}
+
+function LobeLegend({ entries, selected = new Set(), onToggle = null }) {
+  // Свотчи НАСЫЩЕННЫЕ, хотя на снимке заливка бледная: именно они несут
+  // опознание доли, потому что бледные оттенки между собой неразличимы.
+  // Бледная заливка — тот же оттенок, так что связь читается.
+  return (
+    <Space wrap size={[12, 4]} style={{ fontSize: 13 }} aria-label="Легенда долей">
+      {entries.map(({ index, name_ru, color }) => {
+        const active = selected.has(index);
+        return (
+          <Space
+            key={index}
+            size={5}
+            role={onToggle ? 'checkbox' : undefined}
+            aria-checked={onToggle ? active : undefined}
+            tabIndex={onToggle ? 0 : undefined}
+            onClick={onToggle ? () => onToggle(index) : undefined}
+            onKeyDown={onToggle
+              ? (e) => { if (e.key === 'Enter' || e.key === ' ') onToggle(index); }
+              : undefined}
+            style={{
+              cursor: onToggle ? 'pointer' : 'default',
+              // Легенда показывает ровно то, что нарисовано: погасшая доля
+              // на снимке отсутствует. Выбор теперь всегда осмыслен — его
+              // засевает флажок «только затронутые», — поэтому и погасить
+              // можно без оговорок.
+              opacity: active ? 1 : 0.45,
+            }}
+          >
+            <span aria-hidden style={{ width: 12, height: 12, display: 'block',
+              backgroundColor: color, border: active ? '2px solid #333' : '1px solid rgba(0,0,0,0.1)',
+              borderRadius: 2 }} />
+            <span style={{ fontWeight: active ? 600 : 400 }}>{name_ru}</span>
+          </Space>
+        );
+      })}
+    </Space>
+  );
+}
+
+function lobeAtPointer(nv, volume, event) {
+  const canvas = event.currentTarget;
+  const rect = canvas.getBoundingClientRect();
+  const frac = nv.canvasPos2frac([
+    (event.clientX - rect.left) * canvas.width / rect.width,
+    (event.clientY - rect.top) * canvas.height / rect.height,
+  ]);
+  if (!frac.every((v) => v >= 0 && v <= 1)) return 0;
+  const voxel = volume.mm2vox(nv.frac2mm(frac, 0, true));
+  if (!voxel.every((v, axis) => v >= 0 && v < volume.dimsRAS[axis + 1])) return 0;
+  return volume.getValue(...voxel);
+}
 
 // Default niivue render scale — 3D volume tile kept in proportion with slices.
 const DEFAULT_VIEW_SCALE = 1.5;
 
 // Canonical modality order for display/sorting (not alphabetical).
 const MODALITY_ORDER = { T1: 0, T1C: 1, T2: 2, T2FL: 3 };
+
+// Special mask label, not a lobe and not part of the server's lobe palette.
+const OUTSIDE_ATLAS = { index: 7, key: 'outside', name_ru: 'Вне зон атласа', color: '#b5b5b5' };
 
 // Sort files by patient, then session (chronological — ses-001 is earliest),
 // then canonical modality order. Used so viewers and reports are consistent.
@@ -66,9 +172,22 @@ const sortNiftiFiles = (arr) =>
 const fileLabel = (f) =>
   [f.patient_id, f.session_id, f.modality].filter(Boolean).join(' / ');
 
+function verdictsForFile(classification, file) {
+  if (!classification) return null;
+  const items = Array.isArray(classification) ? classification : [classification];
+  if (!file?.filename) return items;
+  const matched = items.filter((item) =>
+    String(item.source_file || '').endsWith(file.filename));
+  return matched.length ? matched : items;
+}
+
 const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRef = null, lesionType = 'glioblastoma', kappaReport = null, onValidationRefChange = null }) => {
+  const isClassification = lesionType === 'tuberculosis';
   const canvasRef = useRef(null);
   const nvRef = useRef(null);
+  const sceneRequestRef = useRef(0);
+  const lobarLayerRef = useRef(null);
+  const lobarRequestRef = useRef(0);
   // Ref to the currently selected file — niivue callbacks close over the init
   // render, so they must read the latest value via a ref rather than state.
   const selectedFileRef = useRef(null);
@@ -82,9 +201,18 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   const [selectedFile, setSelectedFile] = useState(null);
   const [maskOpacity, setMaskOpacity] = useState(0.5);
   const [showMask, setShowMask] = useState(true);
-  const [showAtlas, setShowAtlas] = useState(false);
+  const [lobarLayer, setLobarLayer] = useState(null);
+  const [lobarBusy, setLobarBusy] = useState(false);
+  const [atlasOpacity, setAtlasOpacity] = useState(0.6);
+  const [hoverLobeIndex, setHoverLobeIndex] = useState(0);
+  // Меньше одновременных категорий — единственное, что реально помогает
+  // читаемости, поэтому незатронутые доли по умолчанию не рисуются.
+  const [onlyAffectedLobes, setOnlyAffectedLobes] = useState(true);
+  // Доли, выбранные кликом в легенде. Пусто — показываются все (с учётом
+  // флажка «только затронутые»).
+  const [selectedLobes, setSelectedLobes] = useState(() => new Set());
   const [viewMode, setViewMode] = useState('atlas'); // 'atlas' or 'native'
-  const [resolvedRunId, setResolvedRunId] = useState(null);
+  const [entityRun, setEntityRun] = useState(null);
   const [activeMaskLabel, setActiveMaskLabel] = useState(null); // для отображения выбранной версии
   // Tooltip: per-lesion volume shown when cursor hovers a labeled voxel (MS only)
   const [hoverVolume, setHoverVolume] = useState(null); // { cm3: number } | null
@@ -92,37 +220,78 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   // Labels are canonical, but what a label *contains* is model-specific — the
   // region model merges necrosis with non-enhancing tumour into label 1.
   const [modelClasses, setModelClasses] = useState(null);
-
-  // Keep the ref in sync so niivue's onLocationChange reads the latest file.
-  useEffect(() => { selectedFileRef.current = selectedFile; }, [selectedFile]);
+  const [classification, setClassification] = useState(null);
+  const entityId = validationRef?.entity_id;
+  const resolvedRunId = runId || (entityRun?.entityId === entityId ? entityRun?.runId : null);
+  const atlasRunId = resolvedRunId;
+  const canShowLobes = Boolean(atlasRunId && selectedFile && viewMode === 'atlas' && !isClassification);
+  // MGMT — только для глиобластомы и только по локальному прогону: на отчёте
+  // из Каппы входов (снимки этапа 05, маска этапа 06) нет, и сноска внизу
+  // отчёта там не появилась бы, то есть звёздочке не к чему было бы вести.
+  //
+  // Состояние живёт здесь, а не в двух кнопках по отдельности: кнопка в
+  // панели и кнопка в блоке сессии обязаны показывать одно и то же.
+  const mgmtStatus = useMgmtStatus(
+    !isClassification && lesionType === 'glioblastoma' && !kappaReport ? resolvedRunId : null,
+  );
+  const mgmtSession = mgmtStatus.enabled && selectedFile?.patient_id && selectedFile?.session_id
+    ? { patient: selectedFile.patient_id, session: selectedFile.session_id }
+    : null;
+  // Правленая версия маски: отчёт считается по канонической маске этапа 06,
+  // то есть ответ относился бы не к тому, что сейчас на экране.
+  const mgmtDisabledReason = activeMaskLabel ? 'Доступно для исходной маски сессии' : null;
+  const showAtlas = lobarLayer?.kind === 'outline';
+  const lesionByLobe = lobarLayer?.kind === 'lesion';
+  const hoveredLobe = lobarLayer?.entries.find(({ index }) => index === hoverLobeIndex);
+  const localLobe = selectedFile?.lobar_report?.lobes?.[hoveredLobe?.key];
+  const kappaLobarReport = kappaReport?.lobar_report;
+  const kappaLobe = kappaLobarReport?.lobes?.[hoveredLobe?.key];
+  const matchingLocalLobe = lobarLayer?.matchingReport?.lobes?.[hoveredLobe?.key];
+  const kappaGridVerified = kappaLobarReport?.atlas_grid_checked === true
+    || (matchingLocalLobe && kappaLobe?.cm3 === matchingLocalLobe.total_volume_cm3
+      && kappaLobe?.percent === matchingLocalLobe.percent_of_lesion);
+  const hoverLobeVolume = kappaReport ? (kappaGridVerified ? kappaLobe?.cm3 : null) : localLobe?.total_volume_cm3;
+  const hoverLobePercent = kappaReport ? (kappaGridVerified ? kappaLobe?.percent : null) : localLobe?.percent_of_lesion;
+  const reportIsTumorCore = (kappaReport ? kappaLobarReport : selectedFile?.lobar_report)
+    ?.lesion_basis === 'tumor_core';
+  const invalidateViewerRequests = useCallback(() => {
+    sceneRequestRef.current++;
+    lobarRequestRef.current++;
+  }, []);
 
   // Ask the service what its active model's classes mean, so the legend
   // describes the model that actually produced the mask on screen.
   useEffect(() => {
-    if (!visible || lesionType === 'multiple_sclerosis') return;
+    if (!visible || lesionType === 'multiple_sclerosis' || isClassification) return;
     getActiveSegmentationModel(lesionType)
       .then((info) => setModelClasses(info?.active_model || null))
       .catch(() => setModelClasses(null)); // legend falls back to defaults
-  }, [visible, lesionType]);
+  }, [visible, lesionType, isClassification]);
+
+  useEffect(() => {
+    if (!visible || !isClassification || !runId) return;
+    getPipelineStatus(runId)
+      .then((data) => setClassification(data.classification || null))
+      .catch(() => setClassification(null));
+  }, [visible, isClassification, runId]);
 
   /**
    * Резолвим runId: если передан напрямую — используем,
    * иначе запрашиваем по entity_id из patient_registry
    */
   useEffect(() => {
-    if (runId) {
-      setResolvedRunId(runId);
-    } else if (visible && validationRef?.entity_id && !runId && !customFiles) {
-      getEntityRunInfo(validationRef.entity_id)
-        .then((info) => {
-          setResolvedRunId(info.run_id || null);
-        })
-        .catch((err) => {
-          console.warn('Не удалось получить run_id по entity_id:', err);
-          setResolvedRunId(null);
-        });
-    }
-  }, [runId, visible, validationRef, customFiles]);
+    if (runId || !visible || !entityId) return undefined;
+    let cancelled = false;
+    getEntityRunInfo(entityId)
+      .then((info) => {
+        if (!cancelled) setEntityRun({ entityId, runId: info.run_id || null });
+      })
+      .catch((err) => {
+        console.warn('Не удалось получить run_id по entity_id:', err);
+        if (!cancelled) setEntityRun({ entityId, runId: null });
+      });
+    return () => { cancelled = true; };
+  }, [runId, visible, entityId]);
 
 
   /**
@@ -132,67 +301,85 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     if (visible && (runId || customFiles)) {
       fetchFiles();
     }
-  }, [visible, runId, customFiles]);
+    return invalidateViewerRequests;
+  }, [visible, runId, customFiles, invalidateViewerRequests]);
 
-  /**
-   * Инициализируем niivue при монтировании
-   */
-  useEffect(() => {
-    // Небольшая задержка чтобы canvas точно был готов
-    const timer = setTimeout(() => {
-      if (canvasRef.current && !nvRef.current) {
-        try {
-          console.log('Инициализация Niivue...');
-          
-          // Создаём экземпляр Niivue
-          const nv = new Niivue({
-            backColor: [0, 0, 0, 1],
-            show3Dcrosshair: true,
-            crosshairWidth: 1,
-            logging: false,  // ← Убрать warnings
-          });
-          
-          nvRef.current = nv;
+  // The canvas mounts only after the file list arrives (~150 ms), so NiiVue is
+  // created from the canvas ref rather than a one-shot timer. Idempotent per canvas.
+  const ensureNiivue = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (nvRef.current && nvRef.current.canvas === canvas) return;
+    try {
+      console.log('Инициализация Niivue...');
 
-          // Per-lesion hover tooltip: read the labeled voxel under the cursor
-          // and look up its volume in the per-session map.
-          nv.onLocationChange = (location) => {
-            const file = selectedFileRef.current;
-            const byLabel = file?.lesion_volumes_by_label;
-            // Only valid when the labeled mask is the one on screen.
-            if (!labeledMaskActiveRef.current || !byLabel) {
-              setHoverVolume(null);
-              return;
-            }
-            // Read the MASK volume's value by name (robust to an atlas overlay
-            // being added as a third volume, which would shift "last").
-            const values = location?.values || [];
-            const maskVal = values.find((v) => v.name === file.mask_filename);
-            const labelVal = maskVal ? Math.round(maskVal.value) : 0;
-            if (labelVal > 0 && byLabel[String(labelVal)] != null) {
-              setHoverVolume({ cm3: byLabel[String(labelVal)] });
-            } else {
-              setHoverVolume(null);
-            }
-          };
+      // Создаём экземпляр Niivue
+      const nv = new Niivue({
+        backColor: [0, 0, 0, 1],
+        show3Dcrosshair: true,
+        crosshairWidth: 1,
+        logging: false,  // ← Убрать warnings
+      });
+      
+      nvRef.current = nv;
 
-          nv.attachToCanvas(canvasRef.current);
-          
-          console.log('Niivue инициализирован успешно');
-        } catch (err) {
-          console.error('Ошибка инициализации Niivue:', err);
-          setError(`Ошибка инициализации 3D визуализации: ${err.message}`);
+      // Per-lesion hover tooltip: read the labeled voxel under the cursor
+      // and look up its volume in the per-session map.
+      nv.onLocationChange = (location) => {
+        const file = selectedFileRef.current;
+        const byLabel = file?.lesion_volumes_by_label;
+        // Only valid when the labeled mask is the one on screen.
+        if (!labeledMaskActiveRef.current || !byLabel) {
+          setHoverVolume(null);
+          return;
         }
-      }
-    }, 100);
+        // Read the MASK volume's value by name (robust to an atlas overlay
+        // being added as a third volume, which would shift "last").
+        const values = location?.values || [];
+        const maskVal = values.find((v) => v.name === file.mask_filename);
+        const labelVal = maskVal ? Math.round(maskVal.value) : 0;
+        if (labelVal > 0 && byLabel[String(labelVal)] != null) {
+          setHoverVolume({ cm3: byLabel[String(labelVal)] });
+        } else {
+          setHoverVolume(null);
+        }
+      };
 
-    return () => clearTimeout(timer);
-  }, [visible]);  // Зависимость от visible - переинициализируем при открытии
+      nv.attachToCanvas(canvas);
+
+      console.log('Niivue инициализирован успешно');
+    } catch (err) {
+      console.error('Ошибка инициализации Niivue:', err);
+      setError(`Ошибка инициализации 3D визуализации: ${err.message}`);
+    }
+  }, []);
+
+  const setCanvas = useCallback((node) => {
+    canvasRef.current = node;
+    ensureNiivue();
+  }, [ensureNiivue]);
+
+  // ValidationActions destroys NiiVue on close while the canvas stays mounted.
+  useEffect(() => {
+    if (visible) ensureNiivue();
+  }, [visible, ensureNiivue]);
 
   /**
    * Загружаем список доступных файлов
    */
   const fetchFiles = async () => {
+    const request = ++sceneRequestRef.current;
+    lobarRequestRef.current++;
+    lobarLayerRef.current = null;
+    labeledMaskActiveRef.current = false;
+    setLobarLayer(null);
+    setLobarBusy(false);
+    setHoverLobeIndex(0);
+    setHoverVolume(null);
+    setActiveMaskLabel(null);
+    setSelectedFile(null);
+    selectedFileRef.current = null;
+    setFiles([]);
     setLoading(true);
     setError(null);
     
@@ -205,153 +392,124 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
         const data = await getNIfTIFiles(runId);
         filesData = data.files || [];
       }
+      if (request !== sceneRequestRef.current) return;
       filesData = sortNiftiFiles(filesData);
       setFiles(filesData);
+      if (!filesData.length) return;
       
       // Ждём пока Niivue инициализируется
       const maxAttempts = 10;
       let attempts = 0;
       
-      while (!nvRef.current && attempts < maxAttempts) {
+      while ((!canvasRef.current || nvRef.current?.canvas !== canvasRef.current) &&
+          attempts < maxAttempts && request === sceneRequestRef.current) {
         await new Promise(resolve => setTimeout(resolve, 100));
         attempts++;
       }
       
-      if (!nvRef.current) {
+      if (request !== sceneRequestRef.current) return;
+      if (!canvasRef.current || nvRef.current?.canvas !== canvasRef.current) {
         setError('Не удалось инициализировать 3D визуализацию');
         return;
       }
       
       // Автоматически загружаем первый файл
-      if (filesData.length > 0) {
-        setSelectedFile(filesData[0]);
-        await loadNIfTI(filesData[0]);
-      }
+      await loadNIfTI(filesData[0], 'atlas', request);
     } catch (err) {
-      console.error('Ошибка загрузки списка файлов:', err);
-      setError('Не удалось загрузить список файлов для визуализации');
+      if (request === sceneRequestRef.current) {
+        console.error('Ошибка загрузки списка файлов:', err);
+        setError('Не удалось загрузить список файлов для визуализации');
+      }
     } finally {
-      setLoading(false);
+      if (request === sceneRequestRef.current) setLoading(false);
     }
   };
 
   /**
    * Загружаем NIfTI файлы в niivue
    */
-  const loadNIfTI = async (file, mode = viewMode) => {
-    setShowAtlas(false);
-    if (!nvRef.current) {
+  const loadNIfTI = async (file, mode = viewMode, request = ++sceneRequestRef.current) => {
+    const nv = nvRef.current;
+    lobarRequestRef.current++;
+    setLobarBusy(false);
+    if (!nv) {
       setError('Niivue не инициализирован');
-      return;
+      return false;
     }
 
-    // Определяем URL в зависимости от режима
-    let imageUrlPath, maskUrlPath;
-
-    if (mode === 'native' && file.native_image_url && file.native_mask_url) {
-      imageUrlPath = file.native_image_url;
-      maskUrlPath = file.native_mask_url;
-    } else {
-      imageUrlPath = file.image_url;
-      maskUrlPath = file.mask_url;
-    }
-
+    const isCurrent = () => request === sceneRequestRef.current && nv === nvRef.current;
     setLoading(true);
     setError(null);
-    
+
     try {
-      const nv = nvRef.current;
-      
-      // Если URL уже абсолютный (http/https), используем как есть
-      const imageUrl = imageUrlPath.startsWith('http')
-        ? imageUrlPath
-        : getNIfTIFileUrl(imageUrlPath);
-      const maskUrl = maskUrlPath.startsWith('http')
-        ? maskUrlPath
-        : getNIfTIFileUrl(maskUrlPath);
-      
-      // Проверяем доступность файлов
-      const imageResponse = await fetch(imageUrl);
-      if (!imageResponse.ok) {
-        throw new Error(`Не удалось загрузить изображение: ${imageResponse.status}`);
-      }
-      
-      const maskResponse = await fetch(maskUrl);
-      if (!maskResponse.ok) {
-        throw new Error(`Не удалось загрузить маску: ${maskResponse.status}`);
-      }
-      
-      // Colormap: binary green for MS, multi-class for GBM
-      const segColormap = lesionType === 'multiple_sclerosis'
-        ? createMsColormap()
-        : createSegmentationColormap();
-      nv.addColormap('seg_custom', segColormap);
-
-      // For MS in ATLAS space, display the labeled mask (each voxel = lesion
-      // instance label) so the hover handler can look up per-lesion volumes.
-      // The labeled mask exists only in atlas space — in native space it would
-      // be misaligned, so there we keep the (native) binary mask and disable
-      // hover. Visual output is unchanged because cal_max:1 clamps all labels
-      // ≥1 to the single green colormap entry. GBM always uses the binary mask.
-      const useLabeled =
-        lesionType === 'multiple_sclerosis' &&
-        !!file.mask_labels_url &&
-        mode !== 'native';
-      labeledMaskActiveRef.current = useLabeled;
-      const maskVolumeUrl = useLabeled
-        ? (file.mask_labels_url.startsWith('http')
-            ? file.mask_labels_url
-            : getNIfTIFileUrl(file.mask_labels_url))
-        : maskUrl;
-
-      // Загружаем в niivue. Передаём name для определения формата,
-      // т.к. URL из прокси не содержит расширения .nii.gz
-      await nv.loadVolumes([
-        {
-          url: imageUrl,
-          name: file.filename,
-          colormap: 'gray',
-          opacity: 1.0,
-        },
-        {
-          url: maskVolumeUrl,
+      const absoluteUrl = (url) => url.startsWith('http') ? url : getNIfTIFileUrl(url);
+      const isMS = lesionType === 'multiple_sclerosis';
+      const useNative = mode === 'native' && file.native_image_url && file.native_mask_url;
+      const useLabeled = isMS && !!file.mask_labels_url && mode !== 'native';
+      const options = [{
+        url: absoluteUrl(useNative ? file.native_image_url : file.image_url),
+        name: file.filename,
+        colormap: 'gray',
+        opacity: 1,
+      }];
+      if (!isClassification) {
+        nv.addColormap('seg_custom', isMS ? createMsColormap() : createSegmentationColormap());
+        const maskUrl = useNative ? file.native_mask_url
+          : useLabeled ? file.mask_labels_url : file.mask_url;
+        options.push({
+          url: absoluteUrl(maskUrl),
           name: file.mask_filename,
           colormap: 'seg_custom',
-          opacity: maskOpacity,
+          opacity: showMask ? maskOpacity : 0,
           cal_min: 0,
-          cal_max: lesionType === 'multiple_sclerosis' ? 1 : 4,
-        }
-      ]);
-      
-      // Настройки отображения
-      nv.setSliceType(nv.sliceTypeMultiplanar);
-      nv.opts.multiplanarLayout = 2;
-      nv.opts.multiplanarPadPixels = 2;
-      nv.opts.crosshairGap = 2;
-      nv.opts.multiplanarForceRender = true;
-      nv.opts.isRadiologicalConvention = false;
-      // 1.5 keeps the 3D render in proportion with the slice tiles (2.0 was
-      // too large, 1.0 too small).
+          cal_max: isMS ? 1 : 4,
+        });
+      }
+      const committed = await replaceViewerVolumes(
+        nv, options,
+        (option) => NVImage.loadFromUrl({ ...option, trustCalMinMax: nv.opts.trustCalMinMax }),
+        isCurrent,
+      );
+      if (!committed || !isCurrent()) return false;
+
+      selectedFileRef.current = file;
+      setSelectedFile(file);
+      setViewMode(mode);
+      lobarLayerRef.current = null;
+      labeledMaskActiveRef.current = useLabeled;
+      setHoverVolume(null);
+      setActiveMaskLabel(null);
+      setLobarLayer(null);
+      setHoverLobeIndex(0);
+      nv.setSliceType(isClassification ? nv.sliceTypeAxial : nv.sliceTypeMultiplanar);
+      if (!isClassification) {
+        nv.opts.multiplanarLayout = 2;
+        nv.opts.multiplanarPadPixels = 2;
+        nv.opts.crosshairGap = 2;
+        nv.opts.multiplanarForceRender = true;
+        nv.opts.isRadiologicalConvention = false;
+      }
       nv.setScale(DEFAULT_VIEW_SCALE);
       nv.drawScene();
-      
+      return true;
     } catch (err) {
-      console.error('Ошибка загрузки NIfTI:', err);
-      setError(`Не удалось загрузить изображение: ${err.message}`);
+      if (isCurrent()) {
+        console.error('Ошибка загрузки NIfTI:', err);
+        setError(`Не удалось загрузить изображение: ${err.message}`);
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   };
 
   /**
    * Изменение выбранного файла
    */
-  const handleFileChange = (value) => {
+  const handleFileChange = async (value) => {
     const file = files.find(f => f.filename === value);
-    if (file) {
-      setSelectedFile(file);
-      setActiveMaskLabel(null);
-      loadNIfTI(file);
+    if (file && await loadNIfTI(file, viewMode === 'native' && file.native_image_url && file.native_mask_url
+      ? 'native' : 'atlas')) {
       // For multi-patient runs the validationRef (entity_id for Slicer) must
       // track the selected patient. If the parent provided a callback and the
       // validationRef carries all_entities, resolve the correct entity.
@@ -372,8 +530,6 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
    */
   const handleViewModeChange = (e) => {
     const mode = e.target.value;
-    setViewMode(mode);
-    setActiveMaskLabel(null);
     if (selectedFile) {
       loadNIfTI(selectedFile, mode);
     }
@@ -388,7 +544,9 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     }
     
     const newOpacity = showMask ? 0 : maskOpacity;
-    nvRef.current.setOpacity(1, newOpacity);  // Индекс 1 = маска
+    // Индекс берётся из самой сцены: раскладка томов не должна быть
+    // записана во втором месте — именно так уже ломался этот компонент.
+    nvRef.current.setOpacity(maskVolumeIndex(), newOpacity);
     setShowMask(!showMask);
   };
 
@@ -399,41 +557,169 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     setMaskOpacity(value);
     
     if (nvRef.current && nvRef.current.volumes && nvRef.current.volumes.length >= 2 && showMask) {
-      nvRef.current.setOpacity(1, value);
+      nvRef.current.setOpacity(maskVolumeIndex(), value);
     }
   };
 
-  /**
-   * Переключение отображения лобарного атласа
-   */
-  const toggleAtlas = async () => {
-    if (!nvRef.current) return;
+  /** Где в сцене лежит маска: спрашиваем сцену, а не угадываем по режиму. */
+  const maskVolumeIndex = () => {
     const nv = nvRef.current;
+    const layer = lobarLayerRef.current;
+    if (!nv) return 1;
+    const overlay = layer?.kind === 'outline' ? layer.volume : null;
+    const index = nv.volumes.findIndex((volume) => volume !== nv.volumes[0]
+      && volume !== overlay);
+    return index === -1 ? 1 : index;
+  };
 
-    if (showAtlas) {
-      // Убираем атлас (третий volume)
-      if (nv.volumes && nv.volumes.length > 2) {
-        nv.removeVolumeByIndex(2);
-        nv.drawScene();
+  const removeLobarLayer = (invalidate = true) => {
+    const nv = nvRef.current;
+    const layer = lobarLayerRef.current;
+    if (invalidate) {
+      lobarRequestRef.current++;
+      setLobarBusy(false);
+    }
+    if (nv && layer) {
+      nv.removeVolume(layer.volume);
+      if (layer.originalMask) {
+        layer.originalMask.opacity = showMask ? maskOpacity : 0;
+        nv.addVolume(layer.originalMask);
+        labeledMaskActiveRef.current = layer.wasLabeled;
       }
-      setShowAtlas(false);
-    } else {
-      // Добавляем атлас как третий слой
-      try {
-        // В режиме валидации runId не передаётся напрямую — берём resolvedRunId
-        const atlasUrl = getLobarAtlasUrl(runId || resolvedRunId);
-        await nv.addVolumeFromUrl({
-          url: atlasUrl,
-          colormap: 'freesurfer',
-          opacity: 0.3,
-          cal_min: 0.5,
-          cal_max: 48,
-        });
-        nv.drawScene();
-        setShowAtlas(true);
-      } catch (err) {
-        console.error('Ошибка загрузки лобарного атласа:', err);
+    }
+    lobarLayerRef.current = null;
+    setLobarLayer(null);
+    setHoverLobeIndex(0);
+    setSelectedLobes(new Set());
+  };
+
+  const toggleLobarLayer = async (kind) => {
+    const nv = nvRef.current;
+    if (!nv || !canShowLobes || loading || lobarBusy) return;
+    if (lobarLayerRef.current?.kind === kind) {
+      removeLobarLayer();
+      return;
+    }
+
+    const request = ++lobarRequestRef.current;
+    const isOutline = kind === 'outline';
+    const file = selectedFile;
+    setLobarBusy(true);
+    try {
+      const [lobes, volume, lookup, matchingReport] = await Promise.all([
+        getLobarPalette(),
+        loadLobarVolume({
+          url: isOutline
+            ? getLobarAtlasUrl(atlasRunId, 'fill', file.filename)
+            : getLesionByLobeUrl(atlasRunId, file.patient_id, file.session_id, file.mask_filename),
+          name: isOutline ? 'lobar_atlas_outline.nii.gz' : 'lesion_by_lobe.nii.gz',
+          opacity: isOutline ? atlasOpacity : (showMask ? maskOpacity : 0),
+        }),
+        // Отображаемый том теперь залит, поэтому отдельный том для чтения
+        // доли под курсором не нужен: читаем прямо из него.
+        null,
+        // Legacy Kappa records did not carry grid metadata. Only show their
+        // numbers when they agree with the locally verified report for this mask.
+        isOutline && kappaLobarReport && kappaLobarReport.atlas_grid_checked !== true
+          ? getNIfTIFiles(atlasRunId).then(({ files: runFiles }) => runFiles.find((candidate) =>
+              candidate.patient_id === file.patient_id && candidate.session_id === file.session_id
+              && candidate.mask_filename === file.mask_filename)?.lobar_report).catch(() => null)
+          : null,
+      ]);
+      if (request !== lobarRequestRef.current || nv !== nvRef.current) return;
+      const palette = isOutline ? lobes : [...lobes, OUTSIDE_ATLAS];
+      // Отчёт приходит из двух мест: локальный прогон кладёт его в файл,
+      // экспертный просмотрщик (путь ПМИ) — в запись Каппы. Брать только
+      // первый значило оставлять затронутость неизвестной на всём пути
+      // Каппы и на каждом прогоне РС, где лобарного отчёта нет вовсе.
+      const report = file.lobar_report || kappaLobarReport || null;
+      const affected = isOutline ? affectedLobeIndices(report, lobes) : null;
+      colorLobes(volume, palette, isOutline
+        ? { tint: true, visibleIndices: onlyAffectedLobes ? affected : null }
+        : {});
+      if (lobarLayerRef.current) removeLobarLayer(false);
+
+      // В ref — объекты сцены NiiVue, в состоянии — то, что рисует интерфейс.
+      // `affected` живёт только в состоянии: две копии одного знания неизбежно
+      // разойдутся, и именно так флажок «только затронутые» и сломался.
+      const layer = { kind, volume, lookup: lookup || volume, palette };
+      if (!isOutline) {
+        layer.originalMask = nv.volumes[1];
+        layer.wasLabeled = labeledMaskActiveRef.current;
+        labeledMaskActiveRef.current = false;
+        setHoverVolume(null);
+        nv.removeVolume(layer.originalMask);
       }
+      nv.addVolume(volume);
+      if (isOutline) {
+        nv.setVolume(volume, 1); // The original segmentation is drawn above the outline.
+      }
+      lobarLayerRef.current = layer;
+      // `affected` обязано лежать и в состоянии, а не только в ref: засев
+      // выбора идёт от состояния, и без этого поля он молча показывал все
+      // доли — флажок «только затронутые» не работал.
+      const entries = presentLobes(volume, palette);
+      setLobarLayer({ kind, entries, matchingReport, affected });
+      // Засев здесь, а не в эффекте по смене флажка: ручное снятие доли
+      // снимает флажок, и эффект тут же пересобрал бы набор, затерев правку.
+      if (isOutline) {
+        setSelectedLobes(seedLobeSelection({ entries, affected }, onlyAffectedLobes));
+      }
+    } catch (err) {
+      if (request === lobarRequestRef.current) {
+        console.error('Ошибка загрузки долей:', err);
+        const label = isOutline ? 'Не удалось загрузить лобарный атлас' : 'Не удалось раскрасить поражение по долям';
+        message.error(`${label}: ${err.message}`);
+      }
+    } finally {
+      if (request === lobarRequestRef.current) setLobarBusy(false);
+    }
+  };
+
+  const handleAtlasOpacity = (value) => {
+    setAtlasOpacity(value);
+    const nv = nvRef.current;
+    const layer = lobarLayerRef.current;
+    if (nv && layer?.kind === 'outline') {
+      nv.setOpacity(nv.volumes.indexOf(layer.volume), value);
+    }
+  };
+
+  // Подсветка и фильтр затронутых долей — обе про то, какие метки каким
+  // цветом; перекрашиваем одной таблицей, не перезагружая том.
+  useEffect(() => {
+    const nv = nvRef.current;
+    const layer = lobarLayerRef.current;
+    if (!nv || layer?.kind !== 'outline') return;
+    colorLobes(layer.volume, layer.palette, {
+      tint: true,
+      visibleIndices: selectedLobes,
+    });
+    nv.updateGLVolume();
+  }, [selectedLobes, lobarLayer]);
+
+  // Флажок утверждает «показаны ровно затронутые доли». Как только выбор от
+  // этого набора отступил, утверждение перестало быть правдой, и флажок
+  // обязан сняться — иначе интерфейс говорит о себе неверно.
+  const handleToggleLobe = (index) => {
+    const seed = seedLobeSelection(lobarLayer, true);
+    const { selection, matchesSeed } = toggleLobe(selectedLobes, index, seed);
+    setSelectedLobes(selection);
+    setOnlyAffectedLobes(matchesSeed);
+  };
+
+  const handleOnlyAffected = (checked) => {
+    setOnlyAffectedLobes(checked);
+    setSelectedLobes(seedLobeSelection(lobarLayer, checked));
+  };
+
+  const handleLobeHover = (event) => {
+    const lookup = lobarLayerRef.current?.lookup;
+    // В режиме «поражение по долям» ползунок прозрачности долей отключён,
+    // поэтому оставленный в нуле он навсегда гасил бы подсказку без видимой
+    // причины. Гасим только там, где ползунком можно воспользоваться.
+    if (lookup && nvRef.current && (lesionByLobe || atlasOpacity > 0)) {
+      setHoverLobeIndex(lobeAtPointer(nvRef.current, lookup, event));
     }
   };
 
@@ -462,39 +748,22 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
     if (!nvRef.current || !versionInfo?.maskUrl) return;
 
     const nv = nvRef.current;
-    // Versioned masks are binary (no per-lesion label map) — disable hover lookup
-    // and drop any tooltip so it can't show a stale/misleading per-lesion volume.
-    labeledMaskActiveRef.current = false;
-    setHoverVolume(null);
+    const request = ++sceneRequestRef.current;
+    const isCurrent = () => request === sceneRequestRef.current && nv === nvRef.current;
+    lobarRequestRef.current++;
+    setLobarBusy(false);
     setLoading(true);
     setError(null);
 
     try {
-      // Убираем атлас если показан
-      if (showAtlas && nv.volumes && nv.volumes.length > 2) {
-        nv.removeVolumeByIndex(2);
-        setShowAtlas(false);
-      }
-
-      // Удаляем текущую маску (index 1)
-      if (nv.volumes && nv.volumes.length >= 2) {
-        nv.removeVolumeByIndex(1);
-      }
-
-      // Проверяем доступность нового файла маски
-      const maskResponse = await fetch(versionInfo.maskUrl);
-      if (!maskResponse.ok) {
-        throw new Error(`Не удалось загрузить маску v${versionInfo.version}: ${maskResponse.status}`);
-      }
-
-      // Создаём colormap: binary green for MS, multi-class for GBM
+      // Создаём colormap: binary red for MS, multi-class for GBM
       const segColormap = lesionType === 'multiple_sclerosis'
         ? createMsColormap()
         : createSegmentationColormap();
       nv.addColormap('seg_custom', segColormap);
 
       // Добавляем новую маску
-      await nv.addVolumeFromUrl({
+      const newMask = await NVImage.loadFromUrl({
         url: versionInfo.maskUrl,
         name: versionInfo.file_name || `mask_v${versionInfo.version}.nii.gz`,
         colormap: 'seg_custom',
@@ -503,6 +772,12 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
         cal_max: lesionType === 'multiple_sclerosis' ? 1 : 4,
       });
 
+      if (!isCurrent()) return;
+      removeLobarLayer();
+      labeledMaskActiveRef.current = false;
+      setHoverVolume(null);
+      if (nv.volumes.length >= 2) nv.removeVolumeByIndex(1);
+      nv.addVolume(newMask);
       nv.drawScene();
       setShowMask(true);
 
@@ -530,10 +805,12 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
       setActiveMaskLabel(`v${versionInfo.version} (${versionInfo.source === 'ai' ? 'ИИ' : 'Эксперт'})${statsLabel}`);
       message.success(`Маска переключена на версию ${versionInfo.version}`);
     } catch (err) {
-      console.error('Ошибка загрузки версии маски:', err);
-      setError(`Ошибка загрузки маски: ${err.message}`);
+      if (isCurrent()) {
+        console.error('Ошибка загрузки версии маски:', err);
+        setError(`Ошибка загрузки маски: ${err.message}`);
+      }
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   };
 
@@ -546,7 +823,11 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
         </Space>
       }
       open={visible}
-      onCancel={onClose}
+      onCancel={() => {
+        sceneRequestRef.current++;
+        removeLobarLayer();
+        onClose();
+      }}
       width="95%"
       footer={null}
       style={{ top: 10 }}
@@ -570,32 +851,39 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
 
       {files.length > 0 && (
         <>
-          {/* Панель управления */}
-          <div style={{ marginBottom: 8 }}>
-            <Row gutter={16} align="middle">
-              {/* Выбор файла */}
-              <Col span={6}>
-                <Space direction="vertical" style={{ width: '100%' }} size="small">
-                  <span style={{ fontSize: 12, color: '#999' }}>Выберите файл:</span>
-                  <Select
-                    value={selectedFile?.filename}
-                    onChange={handleFileChange}
-                    style={{ width: '100%' }}
-                    options={files.map(f => ({
-                      label: fileLabel(f),
-                      value: f.filename,
-                    }))}
-                  />
-                </Space>
-              </Col>
+          {/* Панель управления.
 
-              {/* Переключатель пространства */}
-              <Col span={4}>
-                <Space direction="vertical" style={{ width: '100%' }} size="small">
-                  <span style={{ fontSize: 12, color: '#999' }}>Пространство:</span>
+              Сгруппирована по смыслу: чем управляет кнопка, написано прямо
+              над ней. «Скрыть» без подписи — скрыть что? «Сброс» — сброс
+              чего? Подпись отвечает на это дешевле, чем подсказка.
+
+              Раньше здесь был Row из колонок, две из которых делили
+              `flex="auto"`. Такая разметка делит ширину между колонками, и
+              любой добавленный элемент её перетягивает: слайдер прозрачности
+              уезжал к правому краю, а кнопки сваливались на вторую строку.
+              Space ширину не делит — укладывает группы подряд и переносит
+              целиком ту, что не поместилась. */}
+          <div style={{ marginBottom: 8 }}>
+            <Space
+              wrap
+              align="start"
+              size={[20, 12]}
+              split={<Divider type="vertical" style={{ height: 44, margin: 0 }} />}
+            >
+              <ToolGroup title="Снимок">
+                <Select
+                  value={selectedFile?.filename}
+                  onChange={handleFileChange}
+                  disabled={loading}
+                  size="small"
+                  style={{ width: 230 }}
+                  options={files.map((f) => ({ label: fileLabel(f), value: f.filename }))}
+                />
+                {!isClassification && (
                   <Radio.Group
                     value={viewMode}
                     onChange={handleViewModeChange}
+                    disabled={loading}
                     size="small"
                     optionType="button"
                     buttonStyle="solid"
@@ -603,60 +891,145 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                     <Radio.Button value="atlas">Атлас</Radio.Button>
                     <Radio.Button
                       value="native"
-                      disabled={!selectedFile?.native_mask_url}
+                      disabled={!selectedFile?.native_mask_url || !selectedFile?.native_image_url}
                     >
                       Нативное
                     </Radio.Button>
                   </Radio.Group>
-                </Space>
-              </Col>
+                )}
+              </ToolGroup>
 
-              {/* Управление маской */}
-              <Col span={5}>
-                <Space direction="vertical" style={{ width: '100%' }} size="small">
-                  <span style={{ fontSize: 12, color: '#999' }}>Прозрачность маски:</span>
+              {!isClassification && (
+                <ToolGroup title="Маска поражения">
+                  <Button
+                    size="small"
+                    icon={showMask ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+                    disabled={loading || lobarBusy}
+                    onClick={toggleMask}
+                  >
+                    {showMask ? 'Скрыть' : 'Показать'}
+                  </Button>
                   <Slider
+                    ariaLabelForHandle="Прозрачность маски"
                     min={0}
                     max={1}
                     step={0.1}
                     value={maskOpacity}
                     onChange={handleOpacityChange}
-                    disabled={!showMask}
+                    disabled={loading || !showMask || lobarBusy}
+                    style={{ width: 96, margin: '0 4px' }}
+                    tooltip={{ formatter: (value) => `Прозрачность ${Math.round(value * 100)} %` }}
                   />
-                </Space>
-              </Col>
-
-              {/* Кнопки */}
-              <Col span={9}>
-                <Space>
-                  <Button
-                    icon={showMask ? <EyeInvisibleOutlined /> : <EyeOutlined />}
-                    onClick={toggleMask}
-                  >
-                    {showMask ? 'Скрыть' : 'Показать'}
-                  </Button>
                   {activeMaskLabel && (
-                    <span style={{ fontSize: 12, color: '#1890ff', fontWeight: 500 }}>
-                      Маска: {activeMaskLabel}
-                    </span>
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>{activeMaskLabel}</Tag>
                   )}
+                </ToolGroup>
+              )}
+
+              {!isClassification && (
+                <ToolGroup
+                  title="Доли мозга"
+                  hint={canShowLobes ? '' : 'Доступно в пространстве атласа для выбранного снимка'}
+                >
                   <Button
-                    icon={<RotateLeftOutlined />}
-                    onClick={resetView}
-                  >
-                    Сброс
-                  </Button>
-                  <Button
+                    size="small"
                     icon={<EnvironmentOutlined />}
-                    onClick={toggleAtlas}
+                    onClick={() => toggleLobarLayer('outline')}
+                    disabled={!canShowLobes || loading}
+                    loading={lobarBusy}
                     type={showAtlas ? 'primary' : 'default'}
                   >
                     {showAtlas ? 'Скрыть доли' : 'Показать доли'}
                   </Button>
-                </Space>
-              </Col>
-            </Row>
+                  {/* Обёртка в span обязательна: заблокированная кнопка не
+                      отдаёт события мыши, и подсказка на ней не всплыла бы. */}
+                  <Tooltip title={activeMaskLabel ? 'Доступно для исходной маски сессии' : ''}>
+                    <span>
+                      <Button
+                        size="small"
+                        type={lesionByLobe ? 'primary' : 'default'}
+                        aria-pressed={lesionByLobe}
+                        disabled={!canShowLobes || loading || lobarBusy || Boolean(activeMaskLabel)}
+                        onClick={() => toggleLobarLayer('lesion')}
+                      >
+                        Поражение по долям
+                      </Button>
+                    </span>
+                  </Tooltip>
+                </ToolGroup>
+              )}
+
+              {mgmtStatus.enabled && (
+                <ToolGroup title="Анализ">
+                  <MgmtStatus
+                    report={mgmtSession && mgmtStatus.reportFor(mgmtSession.patient, mgmtSession.session)}
+                    job={mgmtSession && mgmtStatus.jobFor(mgmtSession.patient, mgmtSession.session)}
+                    onRun={() => mgmtSession && mgmtStatus.run(mgmtSession.patient, mgmtSession.session)}
+                    disabledReason={mgmtSession ? mgmtDisabledReason : 'Снимок ещё загружается'}
+                  />
+                </ToolGroup>
+              )}
+
+              <ToolGroup title="Вид">
+                <Button size="small" icon={<RotateLeftOutlined />} onClick={resetView}>
+                  Сброс
+                </Button>
+              </ToolGroup>
+            </Space>
           </div>
+
+          {/* Вторая строка — только когда доли действительно нарисованы.
+              Раньше она висела всегда с намертво выключенным слайдером. */}
+          {lobarLayer && (
+            <Space wrap size={16} style={{ marginBottom: 8 }}>
+              {showAtlas && (
+                <>
+                  <div style={{ width: 180 }}>
+                    <span style={{ fontSize: 12, color: '#666' }}>Прозрачность долей:</span>
+                    <Slider ariaLabelForHandle="Прозрачность долей" min={0} max={1} step={0.1}
+                      value={atlasOpacity} onChange={handleAtlasOpacity} disabled={loading || lobarBusy} />
+                  </div>
+                  <Space wrap size={[12, 4]}>
+                    <Tooltip title={canFilterByAffected(lobarLayer) ? '' :
+                      'Для этого снимка нет отчёта о локализации, поэтому какие '
+                      + 'доли затронуты — неизвестно. Показаны все.'}>
+                      <Checkbox
+                        checked={canFilterByAffected(lobarLayer) && onlyAffectedLobes}
+                        disabled={!canFilterByAffected(lobarLayer)}
+                        onChange={(e) => handleOnlyAffected(e.target.checked)}
+                      >
+                        Только затронутые
+                      </Checkbox>
+                    </Tooltip>
+                    <LobeLegend
+                      entries={lobarLayer.entries}
+                      selected={selectedLobes}
+                      onToggle={handleToggleLobe}
+                    />
+                  </Space>
+                </>
+              )}
+              {lesionByLobe && showMask && (
+                // В этом режиме нарисованы ВСЕ доли, и легенда обязана это
+                // показывать. По умолчанию выбор пуст, и все строки
+                // отрисовались бы погашенными — то есть ровно наоборот.
+                <LobeLegend
+                  entries={lobarLayer.entries}
+                  selected={new Set(lobarLayer.entries.map(({ index }) => index))}
+                />
+              )}
+              {lesionByLobe && lesionType === 'glioblastoma' && (
+                <span style={{ fontSize: 12, color: '#666' }}>
+                  Раскрашена вся маска, включая отёк.
+                  {reportIsTumorCore && ' Проценты в отчёте — для ядра опухоли.'}
+                </span>
+              )}
+            </Space>
+          )}
+
+          {isClassification && (
+            <TbVerdict classification={verdictsForFile(classification, selectedFile)} />
+          )}
 
           {/* Canvas для niivue */}
           <div style={{
@@ -670,11 +1043,15 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
             height: '85vh',
           }}>
             <canvas
-              ref={canvasRef}
+              ref={setCanvas}
+              onMouseMove={handleLobeHover}
+              onMouseLeave={() => setHoverLobeIndex(0)}
+              onWheel={() => setHoverLobeIndex(0)}
               style={{
                 width: '100%',
                 height: '100%',  // 100% от родительского div
-                display: 'block'
+                display: 'block',
+                visibility: selectedFile ? 'visible' : 'hidden',
               }}
             />
             {/* Per-lesion volume tooltip — appears when cursor hovers an MS lesion */}
@@ -688,10 +1065,22 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 Очаг: {hoverVolume.cm3.toFixed(3)} см³
               </div>
             )}
+            {hoveredLobe && (lesionByLobe || atlasOpacity > 0) && (
+              <div role="status" style={{
+                position: 'absolute', top: hoverVolume ? 40 : 8, right: 8, zIndex: 5,
+                background: 'rgba(0,0,0,0.75)', color: '#fff',
+                padding: '4px 10px', borderRadius: 4, fontSize: 13,
+                pointerEvents: 'none',
+              }}>
+                {hoveredLobe.name_ru}
+                {!activeMaskLabel && hoverLobePercent > 0 && Number.isFinite(hoverLobeVolume)
+                  && `: ${hoverLobeVolume.toFixed(3)} см³ (${hoverLobePercent.toFixed(1)}%)`}
+              </div>
+            )}
           </div>
 
           {/* Панель валидации */}
-          {validationRef && (
+          {validationRef && !isClassification && (
             <div style={{
               display: 'flex',
               justifyContent: 'flex-end',
@@ -716,12 +1105,11 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   }
                   onClose();
                 }}
-                onMaskUploaded={(result) => {
+                onMaskUploaded={() => {
                   // Автообновление: перезагружаем текущий файл чтобы показать новую маску
                   if (selectedFile) {
                     loadNIfTI(selectedFile);
                   }
-                  setActiveMaskLabel(null);
                 }}
                 onMaskVersionSelect={loadMaskVersion}
               />
@@ -757,10 +1145,10 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 глио ещё и от активной модели: region-модель не разделяет некроз
                 и неусиливающуюся часть, они попадают в один (зелёный) класс,
                 поэтому жёлтый у неё — только отёк. */}
-            <Space size="large" style={{ fontSize: 13 }}>
+            {!isClassification && !lesionByLobe && <Space size="large" style={{ fontSize: 13 }}>
               {(lesionType === 'multiple_sclerosis'
                 ? [
-                    { color: 'rgb(82, 196, 26)', label: 'Очаги РС' },
+                    { color: 'rgb(255, 0, 0)', label: 'Очаги РС' },
                   ]
                 : modelClasses?.merged_ncr_net
                 ? [
@@ -785,13 +1173,13 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   <span>{item.label}</span>
                 </Space>
               ))}
-            </Space>
+            </Space>}
           </div>
 
           {/* Клинический отчёт — встроен под визуализацией. Один компонент,
               один стиль. В валидации источник — Каппа (kappaReport →
               kappaEntityInfo), в запуске/истории — локальные файлы по runId. */}
-          {(kappaReport || resolvedRunId) && (
+          {!isClassification && (kappaReport || resolvedRunId) && (
             <div style={{
               marginTop: 24,
               padding: '16px 0',
@@ -803,6 +1191,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 lesionType={lesionType}
                 kappaEntityInfo={kappaReport}
                 selectedPatientId={kappaReport ? undefined : selectedFile?.patient_id}
+                mgmt={mgmtStatus}
               />
             </div>
           )}

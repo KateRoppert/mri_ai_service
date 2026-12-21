@@ -7,10 +7,26 @@
  * Секция 3: Анатомическая локализация по долям мозга
  */
 import { useEffect, useState } from 'react';
-import { Table, Space, Spin, Alert, Tag, Tooltip, Row, Col, Statistic, Divider, Collapse } from 'antd';
+import { Table, Space, Spin, Alert, Tag, Tooltip, Row, Col, Statistic, Divider, Collapse, Tabs } from 'antd';
 import { MedicineBoxOutlined, ExperimentOutlined, EnvironmentOutlined } from '@ant-design/icons';
-import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap } from '../services/api';
+import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap, getMsTrackingConfig, getLobarPalette } from '../services/api';
+import { MGMT_FOOTNOTE, formatMgmtReport } from '../utils/mgmtReport';
+import useMgmtStatus from '../hooks/useMgmtStatus';
+import MgmtStatus from './MgmtStatus';
 import LongitudinalTimeline from './LongitudinalTimeline';
+import LesionTrajectories from './LesionTrajectories';
+
+//: Стиль серой плашки со сноской внизу блока сессии.
+const FOOTNOTE_STYLE = {
+  marginTop: 20,
+  padding: '10px 14px',
+  background: '#fafafa',
+  borderRadius: 4,
+  border: '1px solid #f0f0f0',
+  fontSize: 12,
+  color: '#888',
+  lineHeight: 1.6,
+};
 
 // Sort report blocks by patient, then session (chronological — ses-001
 // is earliest). Critical for MS where session order carries meaning.
@@ -115,6 +131,9 @@ const normalizeKappaEntity = (info) => {
         session_id,
         total_lesion_count: info.mcdonald_report.total_lesion_count,
         zones: info.mcdonald_report.zones || {},
+        // Номер очага -> зона. По этому же номеру к очагу привязывается
+        // траектория: обе стороны читают карту меток Этапа 08.
+        lesion_zones_by_label: info.mcdonald_report.lesion_zones_by_label || {},
       }]
     : [];
 
@@ -139,17 +158,124 @@ const normalizeKappaEntity = (info) => {
   return { volumeReports, lobarReports, lesionStatsReports, mcdonaldReports };
 };
 
-const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblastoma', kappaEntityInfo = null, selectedPatientId = null, onPatientsChange = null }) => {
+/**
+ * @param mgmt — состояние MGMT, поднятое в просмотрщик. Под визуализацией
+ *   отчёт управляемый: кнопок две (здесь и в панели), и состояние у них одно.
+ *   Отдельным окном проп не передаётся, и отчёт запрашивает состояние сам.
+ */
+const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblastoma', kappaEntityInfo = null, selectedPatientId = null, onPatientsChange = null, mgmt = null }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [volumeReports, setVolumeReports] = useState([]);
   const [lobarReports, setLobarReports] = useState([]);
+  // На отчёте из Каппы MGMT недоступен: входов прогона (снимки этапа 05 и
+  // маска этапа 06) там нет, а считать его не по чему.
+  const localGbmRun = !kappaEntityInfo && lesionType === 'glioblastoma' && autoLoad ? runId : null;
+  const ownMgmt = useMgmtStatus(mgmt ? null : localGbmRun);
+  const mgmtStatus = mgmt ?? ownMgmt;
   const [lesionStatsReports, setLesionStatsReports] = useState([]);
   const [mcdonaldReports, setMcdonaldReports] = useState([]);
+  // Сколько вкладок динамики показывать. Спрашивается у сервера, потому что
+  // решение принимается ДО запроса траекторий: гадать по ответу поздно.
+  // До ответа считаем, что траекторий нет — безопасное умолчание, при котором
+  // врач видит привычную вкладку, а не пустую новую.
+  const [trackingConfig, setTrackingConfig] = useState(
+    { enabled: false, comparison_mode: false });
+  // Живая палитра долей. Цвет ЗАПЕЧЁН в lobar_report.json при его создании,
+  // поэтому отчёты, сделанные до смены палитры, несут старые цвета и таблица
+  // расходится с просмотрщиком. Цвет — это оформление, а не данные: берём
+  // его из того же источника, что и просмотрщик, и для исторических отчётов
+  // тоже.
+  const [lobePalette, setLobePalette] = useState(null);
   const [loaded, setLoaded] = useState(false);
   // Clinical-only: BIDS subject → real patient id (sub-001 → P000915). Never
   // populated in the Kappa/expert flow, keeping that view anonymous (variant A).
   const [patientMap, setPatientMap] = useState({});
+
+  useEffect(() => {
+    let cancelled = false;
+    getLobarPalette()
+      .then((palette) => { if (!cancelled) setLobePalette(palette); })
+      .catch(() => {});   // нет палитры — остаётся цвет из отчёта
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    getMsTrackingConfig()
+      .then((config) => { if (!cancelled) setTrackingConfig(config); })
+      // Сервер не ответил — остаёмся на попарной динамике. Показать пустую
+      // вкладку траекторий было бы хуже, чем не показать её вовсе.
+      .catch(() => { if (!cancelled) setTrackingConfig(
+        { enabled: false, comparison_mode: false }); });
+    return () => { cancelled = true; };
+  }, []);
+
+  // Вкладки блока динамики.
+  //
+  // Старая таблица («Между сессиями») остаётся как была и считается прежним
+  // методом; вторая вкладка — сквозные траектории очагов по методу коллеги.
+  // Два метода сопоставляют очаги по-разному и местами расходятся в выводах;
+  // расхождение подписано внутри второй вкладки.
+  //
+  // Траектории только для РС: у глио очаг один, и динамика там измеряется
+  // объёмами по клиническим классам, а не сопоставлением отдельных очагов.
+  //
+  // Зоны McDonald передаются сюда по номеру очага. Соединение возможно только
+  // потому, что обе стороны читают одну карту меток Этапа 08 и очаги заново не
+  // размечают.
+  const dynamicsTabs = (patientId, type) => {
+    const timeline = {
+      key: 'pairs',
+      label: 'Между сессиями',
+      children: (
+        <LongitudinalTimeline
+          patientId={patientId}
+          lesionType={type}
+          runId={runId}
+        />
+      ),
+    };
+    // Траектории только для РС: у глио очаг один.
+    if (type !== 'multiple_sclerosis' || !trackingConfig.enabled) return [timeline];
+
+    const zonesBySession = Object.fromEntries(
+      mcdonaldReports
+        .filter((r) => r.patient_id === patientId)
+        .map((r) => [r.session_id, r.lesion_zones_by_label || {}]),
+    );
+
+    const trajectories = {
+      key: 'tracks',
+      label: 'Траектории очагов',
+      children: (
+        <LesionTrajectories
+          patientId={patientId}
+          lesionType={type}
+          runId={runId}
+          zonesBySession={zonesBySession}
+        />
+      ),
+    };
+
+    // Три состояния, и каждое осмысленно:
+    //   enabled=false                  — только «Между сессиями» (откат)
+    //   enabled, comparison_mode=false — только «Траектории очагов»
+    //   enabled, comparison_mode=true  — обе вкладки и подпись о расхождении
+    //
+    // Выключение режима сравнения ОБЯЗАНО убирать вкладку, а не только
+    // подпись: иначе врач остаётся с двумя расходящимися выводами и без
+    // единого указания на то, что методы разные.
+    return trackingConfig.comparison_mode ? [timeline, trajectories] : [trajectories];
+  };
+
+  // При единственной вкладке обёртка не нужна: заголовок над одной панелью
+  // ничего не разделяет.
+  const renderDynamics = (patientId, type) => {
+    const tabs = dynamicsTabs(patientId, type);
+    if (tabs.length === 1) return tabs[0].children;
+    return <Tabs size="small" items={tabs} />;
+  };
 
   // Kappa source (validation): normalize dsEntityInfo into the same state
   // shapes the local API produces, then the shared render handles it.
@@ -243,12 +369,6 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
     } finally {
       setLoading(false);
     }
-  };
-
-  // Можно вызвать извне для загрузки данных
-  // (используется в ClinicalReport при visible=true)
-  const load = () => {
-    if (!loaded) fetchAllData();
   };
 
   /**
@@ -482,7 +602,10 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
 
   const getLobarTableData = (report) => {
     if (!report?.lobes) return [];
-    return Object.entries(report.lobes).map(([key, lobe]) => ({ key, ...lobe }));
+    const live = new Map((lobePalette || []).map((entry) => [entry.key, entry.color]));
+    return Object.entries(report.lobes).map(([key, lobe]) => ({
+      key, ...lobe, color: live.get(key) || lobe.color,
+    }));
   };
 
   const mcdonaldColumns = [
@@ -686,7 +809,7 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
             <Divider orientation="left" style={{ fontSize: 14 }}>
               <Space>📈 Динамика между сессиями</Space>
             </Divider>
-            <LongitudinalTimeline patientId={patientId} lesionType="multiple_sclerosis" />
+            {renderDynamics(patientId, 'multiple_sclerosis')}
           </div>
         ))}
       </>
@@ -722,6 +845,16 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
               <Tag>{report.patient_id}</Tag>
               <Tag>{report.session_id}</Tag>
             </div>
+
+            {mgmtStatus.enabled && (
+              <div style={{ marginBottom: 16 }}>
+                <MgmtStatus
+                  report={mgmtStatus.reportFor(report.patient_id, report.session_id)}
+                  job={mgmtStatus.jobFor(report.patient_id, report.session_id)}
+                  onRun={() => mgmtStatus.run(report.patient_id, report.session_id)}
+                />
+              </div>
+            )}
 
             {/* ===== СЕКЦИЯ 1: Клинические объёмы ===== */}
             <Divider orientation="left" style={{ fontSize: 14 }}>
@@ -868,18 +1001,14 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
               </>
             )}
 
-            {/* Примечание */}
-            <div style={{
-              marginTop: 20,
-              padding: '10px 14px',
-              background: '#fafafa',
-              borderRadius: 4,
-              border: '1px solid #f0f0f0',
-              fontSize: 12,
-              color: '#888',
-              lineHeight: 1.6,
-            }}>
-              Результаты анатомической локализации носят ориентировочный характер.
+            {/* Сноски. Звёздочка показывается, только когда ей есть к чему
+                относиться: плашка без строки с результатом бессмысленна. */}
+            {formatMgmtReport(mgmtStatus.reportFor(report.patient_id, report.session_id)) && (
+              <div style={FOOTNOTE_STYLE}>* {MGMT_FOOTNOTE}</div>
+            )}
+
+            <div style={FOOTNOTE_STYLE}>
+              ** Результаты анатомической локализации носят ориентировочный характер.
               Границы долей определены по популяционному атласу Harvard-Oxford
               и могут не учитывать индивидуальные особенности и масс-эффект опухоли.
               CE+ — контраст-позитивная часть опухоли (усиливающаяся при контрастировании, label&nbsp;4).
@@ -888,6 +1017,26 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
           </div>
         );
       })}
+
+      {/* Динамика между сессиями (ПМИ, таблица 13). Таймлайн один на
+          ПАЦИЕНТА, а не на сессию, поэтому стоит после перебора отчётов, а не
+          внутри него. У пациента с одной сессией компонент не рисует ничего —
+          сравнивать не с чем.
+
+          Тип поражения передаём настоящий, а не зашитый: у глио динамика
+          считается по объёмам целиком (`/volume-diff`), у РС —
+          сопоставлением отдельных очагов (`/diff`), и выбор эндпоинта внутри
+          компонента зависит от этого значения. В ветке РС выше тип указан
+          строкой, здесь берём проп — иначе блока для глио не появилось бы
+          вовсе, что и было до правки. */}
+      {[...new Set(scopedVolumeReports.map((r) => r.patient_id))].map((patientId) => (
+        <div key={`dynamics-${patientId}`} style={{ marginTop: 16 }}>
+          <Divider orientation="left" style={{ fontSize: 14 }}>
+            <Space>📈 Динамика между сессиями</Space>
+          </Divider>
+          {renderDynamics(patientId, lesionType)}
+        </div>
+      ))}
     </>
   );
 };

@@ -1,13 +1,15 @@
 /**
  * Панель валидации — список сессий, доступных для проверки врачом-экспертом
  */
-import { useState, useEffect } from 'react';
+import { formatDateTime } from '../utils/datetime';
+import { useState, useEffect, useRef } from 'react';
 import { Card, Table, Tag, Button, Alert, Spin, Space, Typography, Select } from 'antd';
 import { CheckCircleOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons';
 import {
   getValidationEntities,
   getLesionTypes,
   getValidationFileUrl,
+  getKappaDeliverySummary,
 } from '../services/api';
 import NIfTIViewer from './NIfTIViewer';
 
@@ -125,6 +127,31 @@ const ValidationPanel = () => {
     }
   }, [selectedDatasetId]);
 
+  // Пока есть недоставленные выгрузки, в датасете вот-вот появятся новые
+  // сущности. Раньше их было видно только по кнопке «Обновить», из-за чего
+  // вкладка молча показывала устаревший список.
+  // Опрос идёт по ссылкам, чтобы интервал не пересоздавался на каждый ответ
+  // (та же ошибка однажды уже вызвала бесконечный поллинг в истории).
+  const datasetRef = useRef(null);
+  useEffect(() => {
+    datasetRef.current = selectedDatasetId;
+  }, [selectedDatasetId]);
+
+  useEffect(() => {
+    const interval = setInterval(async () => {
+      if (!datasetRef.current) return;
+      try {
+        const summary = await getKappaDeliverySummary();
+        if ((summary?.pending ?? 0) > 0) {
+          loadEntities(datasetRef.current, { silent: true });
+        }
+      } catch {
+        // Сводка недоступна — это не повод ломать вкладку.
+      }
+    }, 10000);
+    return () => clearInterval(interval);
+  }, []);
+
   const loadLesionTypes = async () => {
     try {
       const types = await getLesionTypes();
@@ -139,17 +166,30 @@ const ValidationPanel = () => {
     }
   };
 
-  const loadEntities = async (datasetId) => {
-    setLoading(true);
-    setError(null);
+  const loadEntities = async (datasetId, opts = {}) => {
+    // Фоновое обновление не должно мигать спиннером и вешать баннер ошибки
+    // поверх того, что оператор сейчас разглядывает.
+    const silent = opts.silent === true;
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const data = await getValidationEntities(datasetId);
       setEntities(sortEntitiesByPatientSession(data.entities || []));
     } catch (err) {
       console.error('Ошибка загрузки сессий:', err);
-      setError('Не удалось загрузить список сессий');
+      // Назвать причину, а не сказать «не удалось»: пустой список и
+      // недоступная Kappa выглядят одинаково, и эксперт не отличит
+      // «датасет пуст» от «сервер не ответил».
+      if (!silent) {
+        setError(err.response?.status === 401
+          ? (err.response.data?.detail || 'Сессия Kappa истекла — войдите заново')
+          : 'Kappa не ответила — список сессий приходит оттуда. '
+            + 'Данные не потеряны, нажмите «Обновить» через минуту.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -218,7 +258,10 @@ const ValidationPanel = () => {
       title: 'Дата загрузки',
       dataIndex: 'createdOn',
       key: 'created',
-      render: (date) => (date ? new Date(date).toLocaleString('ru-RU') : '—'),
+      // createdOn приходит от Kappa, а не от нашего бэкенда, и пояс
+      // источника не проверен. Помощник уважает явное смещение, если Kappa
+      // его присылает; при отметке без смещения трактует её как UTC.
+      render: (date) => formatDateTime(date),
     },
     {
       title: 'Действия',

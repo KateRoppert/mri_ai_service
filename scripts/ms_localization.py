@@ -63,7 +63,11 @@ class MSZoneAnalyzer(AnatomicalAnalyzerBase):
         """
         try:
             mask_nii = nib.load(str(mask_path))
-            voxel_vol_mm3 = float(np.prod(mask_nii.header.get_zooms()[:3]))
+            # Тот же пересчёт, что в lesion_stats: зональный отчёт и
+            # статистика очагов обязаны показывать один объём.
+            from compute_volumes import native_volume_scale
+            volume_scale, _space = native_volume_scale(mask_path)
+            voxel_vol_mm3 = float(np.prod(mask_nii.header.get_zooms()[:3])) * volume_scale
             voxel_vol_cm3 = voxel_vol_mm3 / 1000.0
             target_affine = mask_nii.affine
             target_shape = mask_nii.shape[:3]

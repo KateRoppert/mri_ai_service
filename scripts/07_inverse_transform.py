@@ -26,6 +26,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from performance_monitor import PerformanceMonitor, BenchmarkLogger, ExperimentMetrics
 from preprocessing_steps.registration import inverse_transform_subject_masks
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import known_lesion_types
 from utils.nifti_integrity import is_complete_nifti
 
 logger = logging.getLogger(__name__)
@@ -102,7 +103,8 @@ def setup_logging(log_file: Optional[Path] = None, level: str = "INFO"):
     console = logging.StreamHandler(sys.stdout)
     console.setLevel(getattr(logging, level))
     formatter = logging.Formatter(
-        '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        # processName tells parallel workers apart (KI-032)
+        '%(asctime)s - %(processName)s - %(name)s - %(levelname)s - %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S'
     )
     console.setFormatter(formatter)
@@ -167,6 +169,42 @@ def process_one_mask(
     modalities: List[str],
     lesion_type: str,
 ) -> Dict:
+    """Process a single mask under a peak-memory meter (KI-058).
+
+    The largest native image of the session is the warp target that drives
+    memory, so its voxel count goes with the peak into the result.
+    """
+    from utils.resource_planner import format_task_peak, max_voxels, task_peak_meter
+
+    voxels = max_voxels(
+        nifti_dir / subject_id / session_id / "anat" / f"{subject_id}_{session_id}_{m}.nii.gz"
+        for m in modalities
+    )
+    with task_peak_meter() as meter:
+        result = _process_one_mask(
+            mask_path, subject_id, session_id, nifti_dir, transform_dir,
+            output_dir, reference_modality, modalities, lesion_type,
+        )
+    result["peak_line"] = format_task_peak(meter.peak_bytes, voxels)
+    return result
+
+
+def _peak_suffix(result: Dict) -> str:
+    line = result.get("peak_line") if isinstance(result, dict) else None
+    return f" — {line}" if line else ""
+
+
+def _process_one_mask(
+    mask_path: Path,
+    subject_id: str,
+    session_id: str,
+    nifti_dir: Path,
+    transform_dir: Path,
+    output_dir: Path,
+    reference_modality: str,
+    modalities: List[str],
+    lesion_type: str,
+) -> Dict:
     """Process a single mask — wrapper for parallel execution."""
     try:
         result = inverse_transform_subject_masks(
@@ -180,6 +218,19 @@ def process_one_mask(
             modalities=modalities,
             lesion_type=lesion_type,
         )
+
+        # Нативные маски только что созданы — значит впервые есть с чем
+        # сверить объём. Этап 06 считал отчёт раньше, когда сверяться было
+        # не с чем, и при аффинной регистрации его кубические сантиметры
+        # измерены в растянутом мозге. Без этого пересчёта разделы «объёмы»
+        # и «локализация» показывают разные числа для одного поражения.
+        if not result.get("error"):
+            try:
+                from compute_volumes import rescale_volume_report
+                rescale_volume_report(mask_path)
+            except Exception as exc:  # noqa: BLE001 — маски важнее отчёта
+                logger.warning(
+                    f"  Пересчёт отчёта объёмов для {mask_path.name} не удался: {exc}")
 
         # Early error return (no per-modality results)
         if "error" in result and "success" in result:
@@ -249,7 +300,7 @@ def main():
         "--lesion-type",
         type=str,
         default="glioblastoma",
-        choices=["glioblastoma", "multiple_sclerosis"],
+        choices=known_lesion_types(),
         help="Lesion type to process (determines output subfolder and inference service)"
     )
 
@@ -394,12 +445,14 @@ def main():
             all_results.append(result)
             if result["success"]:
                 successful += 1
-                logger.info(f"  ✓ {result['modalities_ok']}/{result['modalities_total']} modalities")
+                logger.info(f"  ✓ {result['modalities_ok']}/{result['modalities_total']} modalities{_peak_suffix(result)}")
             else:
                 failed += 1
-                logger.error(f"  ✗ Failed: {result.get('error', 'unknown')}")
+                logger.error(f"  ✗ Failed: {result.get('error', 'unknown')}{_peak_suffix(result)}")
     else:
-        with ProcessPoolExecutor(max_workers=actual_workers) as executor:
+        from utils.stage_logging import worker_initargs, worker_initializer
+        with ProcessPoolExecutor(initializer=worker_initializer,
+                                 initargs=worker_initargs(), max_workers=actual_workers) as executor:
             future_map = {
                 executor.submit(
                     process_one_mask,
@@ -418,10 +471,10 @@ def main():
                     all_results.append(result)
                     if result["success"]:
                         successful += 1
-                        logger.info(f"✓ [{idx}/{len(masks)}] {subj}/{sess}")
+                        logger.info(f"✓ [{idx}/{len(masks)}] {subj}/{sess}{_peak_suffix(result)}")
                     else:
                         failed += 1
-                        logger.error(f"✗ [{idx}/{len(masks)}] {subj}/{sess}")
+                        logger.error(f"✗ [{idx}/{len(masks)}] {subj}/{sess}{_peak_suffix(result)}")
                 except Exception as e:
                     failed += 1
                     logger.error(f"✗ [{idx}/{len(masks)}] {subj}/{sess}: {e}")

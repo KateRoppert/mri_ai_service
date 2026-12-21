@@ -12,7 +12,8 @@ import nibabel as nib
 from pathlib import Path
 from typing import Dict, Optional
 
-from atlas_resample import resample_to_grid
+from atlas_resample import labels_on_grid, same_grid
+from compute_volumes import native_volume_scale
 from anatomical_analyzer_base import AnatomicalAnalyzerBase
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
         logger.info(f"Loading lobar atlas: {atlas_path}")
         atlas_nii = nib.load(str(atlas_path))
         self.atlas_data = np.asarray(atlas_nii.dataobj).astype(int)
+        self.atlas_affine = atlas_nii.affine
         self.atlas_voxel_volume = float(np.prod(atlas_nii.header.get_zooms()[:3]))
         logger.info(f"Atlas shape: {self.atlas_data.shape}, "
                      f"voxel volume: {self.atlas_voxel_volume:.4f} mm³")
@@ -64,18 +66,6 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
             lobe_labels[lobe].add(int(label_str))
         return lobe_labels
 
-    def _resample_atlas_to_mask(self, mask_nii) -> Optional[np.ndarray]:
-        """Resample atlas to match mask grid using nearest-neighbor."""
-        resampled = resample_to_grid(
-            self.atlas_path,
-            target_affine=mask_nii.affine,
-            target_shape=mask_nii.shape[:3],
-        )
-        if resampled is not None:
-            logger.info(f"  Resampled atlas: {resampled.shape}, "
-                        f"non-zero: {(resampled > 0).sum()}")
-        return resampled
-
     def analyze_mask(self, mask_path: Path) -> Optional[Dict]:
         """
         Analyze a single segmentation mask against the lobar atlas.
@@ -91,14 +81,14 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
             mask_data = np.asarray(mask_nii.dataobj).astype(int)
             mask_voxel_volume = float(np.prod(mask_nii.header.get_zooms()[:3]))
 
-            # Resample atlas to mask grid if shapes differ
+            # Equal dimensions alone do not place atlas labels at the same mm coordinates.
             atlas_data = self.atlas_data
-            if mask_data.shape != atlas_data.shape:
+            if not same_grid(atlas_data.shape, self.atlas_affine, mask_data.shape, mask_nii.affine):
                 logger.info(
                     f"  Resampling atlas {atlas_data.shape} -> {mask_data.shape}")
-                atlas_data = self._resample_atlas_to_mask(mask_nii)
-                if atlas_data is None:
-                    return None
+                atlas_data = labels_on_grid(
+                    atlas_data, self.atlas_affine, mask_data.shape, mask_nii.affine,
+                )
 
             # Tumor Core mask (TC = all non-zero labels EXCEPT edema label 2).
             # Using TC here means total_lesion and percent_of_lesion are consistent
@@ -112,6 +102,28 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
             if total_lesion_voxels == 0:
                 logger.warning(f"No lesion voxels in {mask_path.name}")
                 return self._empty_report(mask_path, mask_voxel_volume)
+
+            # Абсолютные объёмы пересчитываются к нативной маске, доли — нет.
+            #
+            # Доли верны в любом пространстве: это отношение счётчиков вокселей
+            # внутри одного пространства, масштаб сокращается. А вот кубические
+            # сантиметры в растянутом аффинной регистрацией мозге — уже не объём
+            # опухоли пациента, и именно их читает врач.
+            #
+            # Пустая нативная маска (масштаб 0) — признак сбоя этапа 07, а не
+            # нулевой опухоли: такой множитель стёр бы объём из отчёта.
+            # Множитель считается по ПОЛНОЙ маске в обоих пространствах: это
+            # свойство преобразования, а не набора классов. Поделив ядро
+            # (без отёка) на полный нативный объём, мы получили бы отношение
+            # «всё к ядру» — на живом пациенте это дало 3.06 вместо 0.97.
+            # Общая функция с compute_volumes: два отчёта обязаны
+            # пересчитываться одним и тем же множителем, иначе в интерфейсе
+            # разделы «объёмы» и «локализация» разойдутся.
+            volume_scale, volume_space = native_volume_scale(mask_path)
+            atlas_total_mm3 = total_lesion_voxels * mask_voxel_volume
+
+            def _mm3(voxels: int) -> float:
+                return voxels * mask_voxel_volume * volume_scale
 
             # Per-lobe, per-class analysis
             lobe_results = {}
@@ -134,8 +146,8 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
                             "name_en": cls_info["name_en"],
                             "name_ru": cls_info["name_ru"],
                             "voxel_count": cls_voxels,
-                            "volume_mm3": round(cls_voxels * mask_voxel_volume, 2),
-                            "volume_cm3": round(cls_voxels * mask_voxel_volume / 1000, 4),
+                            "volume_mm3": round(_mm3(cls_voxels), 2),
+                            "volume_cm3": round(_mm3(cls_voxels) / 1000, 4),
                         }
 
                 if lobe_core_voxels == 0 and not class_breakdown:
@@ -146,8 +158,8 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
                     "name_ru": lobe_info["name_ru"],
                     "color": lobe_info["color"],
                     "total_voxels": lobe_core_voxels,
-                    "total_volume_mm3": round(lobe_core_voxels * mask_voxel_volume, 2),
-                    "total_volume_cm3": round(lobe_core_voxels * mask_voxel_volume / 1000, 4),
+                    "total_volume_mm3": round(_mm3(lobe_core_voxels), 2),
+                    "total_volume_cm3": round(_mm3(lobe_core_voxels) / 1000, 4),
                     "percent_of_lesion": round(lobe_core_voxels / total_lesion_voxels * 100, 2),
                     "classes": class_breakdown,
                 }
@@ -161,10 +173,17 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
             report = {
                 "mask_file": mask_path.name,
                 "atlas_name": self.mapping["atlas_name"],
+                "atlas_grid_checked": True,
+                "lesion_basis": "tumor_core",
                 "voxel_volume_mm3": round(mask_voxel_volume, 4),
                 "total_lesion_voxels": total_lesion_voxels,
-                "total_lesion_volume_mm3": round(total_lesion_voxels * mask_voxel_volume, 2),
-                "total_lesion_volume_cm3": round(total_lesion_voxels * mask_voxel_volume / 1000, 4),
+                "total_lesion_volume_mm3": round(_mm3(total_lesion_voxels), 2),
+                "total_lesion_volume_cm3": round(_mm3(total_lesion_voxels) / 1000, 4),
+                # Откуда взят объём и во сколько раз он отличается от атласного.
+                # Молча подменять единицу измерения нельзя: отчёт читает врач.
+                "volume_space": volume_space,
+                "volume_scale_factor": round(volume_scale, 4),
+                "atlas_space_volume_mm3": round(atlas_total_mm3, 2),
                 "lobes": lobe_results,
             }
 
@@ -181,6 +200,8 @@ class LobarAnalyzer(AnatomicalAnalyzerBase):
         return {
             "mask_file": mask_path.name,
             "atlas_name": self.mapping["atlas_name"],
+            "atlas_grid_checked": True,
+            "lesion_basis": "tumor_core",
             "voxel_volume_mm3": round(voxel_volume, 4),
             "total_lesion_voxels": 0,
             "total_lesion_volume_mm3": 0.0,

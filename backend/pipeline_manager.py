@@ -2,12 +2,15 @@
 Модуль для управления запуском и мониторингом pipeline
 """
 
+import os
 import re
 import subprocess
+import time
 import yaml
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Callable, Optional, Dict, Any, List, Union
 from datetime import datetime
 import logging
 import json
@@ -27,10 +30,55 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from utils.dicom_file_ops import find_dicom_files, copy_and_anonymize_series, MODALITY_BIDS_SUFFIX
+
+#: Файл базы сервиса, выведенный из настроек. Оркестратор получает его в
+#: runtime-конфиге и сам путь нигде не угадывает: запуск с другой базой
+#: (тесты, разработка) не должен попадать в рабочую.
+DATABASE_FILE = settings.database_url.split("sqlite:///", 1)[-1] or ""
+
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import pipeline_stages
+from utils.mgmt_report import (
+    MASK_SUFFIX, REPORT_SUFFIX, MgmtReport, brain_mask_path, input_fingerprint, write_json_atomic,
+)
+from utils.stage_reports import STAGE_REPORT_FILES
 from scripts.metadata_extractor import MetadataExtractor
 
 logger = logging.getLogger(__name__)
+
+# Script number in configs/lesion_types.yaml `pipeline_stages` -> the key
+# under `stages` in pipeline_config.yaml. Stage 02 is absent from every
+# disease's list on purpose (it re-reads tags stage 01 has already stripped).
+#: Output subdirectories MGMT reads when a run recorded none of its own.
+MGMT_DEFAULT_LAYOUT = {"stage_05_data": "preprocessed", "stage_06": "segmentation"}
+
+_STAGE_KEY_BY_SCRIPT = {
+    1: "stage_01_reorganize",
+    2: "stage_02_metadata",
+    3: "stage_03_convert",
+    4: "stage_04_quality",
+    5: "stage_05_preprocessing",
+    6: "stage_06_segmentation",
+    7: "stage_07_inverse_transform",
+    8: "stage_08_anatomical_analysis",
+}
+
+
+def _apply_lesion_stage_set(config: dict, lesion_type: str) -> None:
+    """Force `stages.*.enabled` from the disease's pipeline_stages list.
+
+    pipeline_config.yaml is per-machine and uncommitted, so it cannot be the
+    switch that turns preprocessing off for a chest radiograph. The same list
+    is applied on resume: a stopped run's snapshot must not bring back a
+    stage this disease does not have.
+    """
+    enabled = {
+        _STAGE_KEY_BY_SCRIPT[int(number)]
+        for number in pipeline_stages(lesion_type)
+    }
+    for name, stage in (config.get("stages") or {}).items():
+        if isinstance(stage, dict):
+            stage["enabled"] = name in enabled
 
 # run_id -> Popen of the orchestrator driving that run.
 #
@@ -53,13 +101,135 @@ _BIDS_SESSION_ID_PATTERN = re.compile(r'^ses-\d+$')
 # 01/03/04/05/06 into their own output directories, but never read by
 # anything (KI-054 in KNOWN_ISSUES.md). Stages 07/08 don't write this
 # report yet — not covered here.
-_LOSS_REPORT_FILES = [
-    ("01_reorganize", "bids_organized/incomplete_data/01_reorganize_folders_incomplete_data.json"),
-    ("03_convert", "nifti/incomplete_data/03_convert_to_nifti_incomplete_data.json"),
-    ("04_quality", "quality_reports/incomplete_data/04_assess_quality_incomplete_data.json"),
-    ("05_preprocessing", "preprocessed/incomplete_data/preprocessing_incomplete_data.json"),
-    ("06_segmentation", "segmentation/incomplete_data/segmentation_incomplete_data.json"),
-]
+# Пути к отчётам этапов живут в utils/stage_reports.py: их читает не только
+# бэкенд, но и оркестратор — он по ним решает, есть ли смысл идти дальше.
+# Две копии разъехались бы в день, когда этап сменит каталог вывода.
+_LOSS_REPORT_FILES = STAGE_REPORT_FILES
+
+
+# Номер этапа в интерфейсе для каждого отчёта о потерях. Маппинг тот же, что
+# в parse_log_for_progress: оркестратор пишет stage_01/03/04/05/06 (02
+# отключён), интерфейс показывает 1-5. Этапы 07 и 08 своих отчётов не пишут —
+# известный пробел, и отсутствие строки честнее нуля.
+_STAGE_REPORT_TO_DISPLAY = {
+    "01_reorganize": 1,
+    "03_convert": 2,
+    "04_quality": 3,
+    "05_preprocessing": 4,
+    "06_segmentation": 5,
+}
+
+
+# Что считать признаком того, что сессия прошла этап, и сколько таких
+# артефактов должно быть. None в третьем поле — «по одному на обязательную
+# модальность», число — фиксированное количество на сессию.
+#
+# Правило неизбежно разное: этап 03 делает по тому на модальность, а этап
+# 06 из четырёх входов делает одну маску. Единой формулы здесь нет, и
+# выдумывать её значило бы врать в одну или другую сторону.
+_STAGE_LIVE_ARTIFACTS = {
+    1: ("bids_organized", "*/", None),
+    2: ("nifti", "*.nii.gz", None),
+    3: ("quality_reports", "*.json", None),
+    4: ("preprocessed", "*.nii.gz", None),
+    5: ("segmentation", "*_segmask.nii.gz", 1),
+    6: ("segmentation", "*_segmask_native*.nii.gz", 1),
+    7: ("segmentation", "*_report.json", 1),
+}
+
+
+# ---------------------------------------------------------------------------
+# Stall timeout (KI-052)
+#
+# The backend kills a run for being stuck, not for being long. A duration
+# limit sized from the input folder count killed a healthy 3-patient /
+# 11-session MS run mid-stage 05 on 2026-09-28: it counted folders, not
+# sessions, and a SibBMS session costs minutes, not 90 s. A healthy run keeps
+# writing files under its output_path; a hung one does not.
+#
+# The whole tree is watched, not only logs/: in parallel mode worker logs do
+# not reach the stage log file (KI-032), but every stage writes per-session
+# outputs.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PipelineWaitResult:
+    returncode: Optional[int]
+    stdout: str
+    stderr: str
+    stalled: bool = False
+    idle_seconds: float = 0.0
+
+
+def newest_mtime(root: Union[str, Path]) -> Optional[float]:
+    """Latest modification time of anything under `root` (files and dirs),
+    or None if `root` does not exist."""
+    root = str(root)
+    if not os.path.isdir(root):
+        return None
+    newest = os.stat(root).st_mtime
+    stack = [root]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue  # removed mid-walk (temp files) — skip
+                    if st.st_mtime > newest:
+                        newest = st.st_mtime
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        except OSError:
+            continue
+    return newest
+
+
+def wait_for_pipeline(
+    process,
+    output_path: Union[str, Path],
+    stall_seconds: float,
+    poll_seconds: float = 60,
+    clock: Callable[[], float] = time.time,
+) -> PipelineWaitResult:
+    """Wait for the orchestrator; give up only when output_path goes quiet.
+
+    communicate() is retried after each TimeoutExpired — documented to lose
+    no output — so the stdout/stderr pipes keep draining the whole time.
+    The run's start counts as activity, so a reused output folder with old
+    files does not look stalled at once. The caller does the kill.
+    """
+    last_activity = clock()
+    while True:
+        try:
+            stdout, stderr = process.communicate(timeout=poll_seconds)
+            return PipelineWaitResult(process.returncode, stdout, stderr)
+        except subprocess.TimeoutExpired:
+            pass
+        latest = newest_mtime(output_path)
+        if latest is not None and latest > last_activity:
+            last_activity = latest
+        idle = clock() - last_activity
+        if idle >= stall_seconds:
+            return PipelineWaitResult(None, "", "", stalled=True, idle_seconds=idle)
+
+
+def append_master_log_note(output_path: Union[str, Path], message: str) -> None:
+    """Add an ERROR line to the run's pipeline_master.log, in its format.
+
+    Used before the backend kills a run: a SIGKILL leaves the orchestrator no
+    chance to log anything, and without this the run just stops mid-line.
+    """
+    log_path = Path(output_path) / "logs" / "pipeline_master.log"
+    if not log_path.parent.is_dir():
+        return
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"{stamp} | ERROR   | {message}\n")
+    except OSError as e:
+        logger.warning("Could not write to %s: %s", log_path, e)
 
 
 class PipelineManager:
@@ -90,6 +260,8 @@ class PipelineManager:
         input_path: str,
         output_path: str,
         lesion_type: str = "glioblastoma",
+        numbering_scope: Optional[str] = None,
+        kappa_user_name: Optional[str] = None,
     ) -> Path:
         """
         Создаёт runtime конфигурацию для запуска pipeline
@@ -98,6 +270,13 @@ class PipelineManager:
             run_id: ID запуска
             input_path: Путь к входным данным
             output_path: Путь для сохранения результатов
+            numbering_scope: BIDS numbering space Stage 01 allocates within
+                (backend/numbering.py resolves it at run start); None for a
+                run with no Kappa session, which falls back to lesion_type-
+                scoped numbering
+            kappa_user_name: логин Kappa, от имени которого стартовал прогон.
+                По нему событие СИГМА выбирает организацию. None — прогон
+                без учётки, организацию не выдумываем.
             
         Returns:
             Путь к созданному конфиг-файлу
@@ -119,6 +298,17 @@ class PipelineManager:
         # Пробрасываем lesion_type — для stages 06/07/08 (диспетчеризация сервиса +
         # подпапка выхода). Дефолт — glioblastoma для обратной совместимости.
         config['general']['lesion_type'] = lesion_type
+        _apply_lesion_stage_set(config, lesion_type)
+
+        # Numbering space for Stage 01 (utils.bids_allocator) — the Kappa
+        # dataset this run uploads to, fixed once here so numbering and
+        # upload cannot target different datasets.
+        config['general']['numbering_scope'] = numbering_scope
+        config['general']['kappa_user_name'] = kappa_user_name
+        # База сервиса называется явно, а не ищется оркестратором по
+        # соглашению о путях: при поиске от корня проекта тесты находили
+        # рабочую базу и писали в неё журнал событий.
+        config['general']['database_path'] = str(DATABASE_FILE)
         
         # ВАЖНО: Преобразуем относительные пути к скриптам в абсолютные
         # Иначе они будут искаться относительно runtime_configs директории
@@ -160,12 +350,16 @@ class PipelineManager:
         snapshot_config_path: Path,
         lesion_type: str = "glioblastoma",
         preprocessing_snapshot: Optional[Path] = None,
+        numbering_scope: Optional[str] = None,
+        kappa_user_name: Optional[str] = None,
     ) -> Path:
         """
         Build a new run's runtime YAML from a stopped run's retained config.
 
-        Paths and lesion_type are overwritten for the requeue; stage enablement
-        and other settings stay as they were when the original run was stopped.
+        Paths and lesion_type are overwritten for the requeue. Stage
+        enablement is taken from the disease's pipeline_stages list, not
+        from the snapshot: a stopped run must not resurrect a stage this
+        disease does not run. Other settings stay as they were.
         When a preprocessing snapshot exists, stage args that still name
         configs/preprocessing_config.yaml are rewritten to that absolute path
         so stages 05/07/08 use the saved steps — the live file is left alone.
@@ -185,6 +379,18 @@ class PipelineManager:
         config["general"]["root_input_dir"] = input_path
         config["general"]["root_output_dir"] = output_path
         config["general"]["lesion_type"] = lesion_type
+        _apply_lesion_stage_set(config, lesion_type)
+        # Overwritten even if the snapshot already had one — resume inherits
+        # the PARENT run's dataset (backend/numbering.scope_from_dataset_id),
+        # not whatever this stopped run itself last numbered into.
+        config["general"]["numbering_scope"] = numbering_scope
+        # This run's starter, not whoever started the stopped run. A resume
+        # without a session must not keep the previous login.
+        config["general"]["kappa_user_name"] = kappa_user_name
+        # База сервиса называется явно, а не ищется оркестратором по
+        # соглашению о путях: при поиске от корня проекта тесты находили
+        # рабочую базу и писали в неё журнал событий.
+        config["general"]['database_path'] = str(DATABASE_FILE)
 
         for stage_name, stage_config in config.get("stages", {}).items():
             if not isinstance(stage_config, dict):
@@ -289,25 +495,6 @@ class PipelineManager:
             logger.error(f"Ошибка создания выходной директории {output_path}: {e}")
             return False
     
-    def estimate_pipeline_timeout(self, input_path: str) -> int:
-        """
-        Estimate a generous timeout for the whole multi-stage pipeline,
-        scaled by how many patients are in the input directory — see
-        KI-052 in KNOWN_ISSUES.md. Counts non-hidden top-level
-        subdirectories, mirroring DatasetScanner.scan_dataset's own simple
-        patient-counting convention in scripts/01_reorganize_folders.py
-        (not imported here — that scanner also handles nested single-patient
-        layouts, which the backend doesn't need just to size a timeout).
-        """
-        path = Path(input_path)
-        if not path.is_dir():
-            return settings.pipeline_timeout_base_seconds
-
-        patient_count = sum(
-            1 for entry in path.iterdir()
-            if entry.is_dir() and not entry.name.startswith('.')
-        )
-        return settings.pipeline_timeout_base_seconds + settings.pipeline_timeout_per_patient_seconds * patient_count
 
     def start_pipeline(
         self,
@@ -317,6 +504,8 @@ class PipelineManager:
         lesion_type: str = "glioblastoma",
         snapshot_runtime_config: Optional[Path] = None,
         preprocessing_snapshot: Optional[Path] = None,
+        numbering_scope: Optional[str] = None,
+        kappa_user_name: Optional[str] = None,
     ) -> Optional[subprocess.Popen]:
         """
         Запускает pipeline как subprocess
@@ -370,13 +559,20 @@ class PipelineManager:
                     snapshot_config_path=snap,
                     lesion_type=lesion_type,
                     preprocessing_snapshot=preprocessing_snapshot,
+                    numbering_scope=numbering_scope,
+                    kappa_user_name=kappa_user_name,
                 )
             else:
                 # Создаём runtime конфиг from the live template
                 config_path = self.create_runtime_config(
-                    run_id, input_path, output_path, lesion_type=lesion_type
+                    run_id, input_path, output_path, lesion_type=lesion_type,
+                    numbering_scope=numbering_scope,
+                    kappa_user_name=kappa_user_name,
                 )
             
+            if lesion_type == "glioblastoma":
+                self.pin_mgmt_layout(output_path, run_id, config_path)
+
             # Формируем команду запуска
             cmd = [
                 "python",
@@ -447,7 +643,7 @@ class PipelineManager:
         try:
             with open(log_path, 'r', encoding='utf-8') as f:
                 lines = f.readlines()
-            
+
             for line in lines:
                 if "[stage_" in line and "STARTED" in line:
                     try:
@@ -679,6 +875,74 @@ class PipelineManager:
         logger.info(f"Успешно загружено {len(reports)} лобарных отчётов")
         return reports
 
+    @staticmethod
+    def pin_mgmt_layout(output_path: str, run_id: str, config_path: Path) -> None:
+        """Keep only MGMT's layout after the general runtime YAML is cleaned up.
+
+        Written for every glioblastoma run, because the doctor can ask for the
+        analysis days later, when the runtime YAML is long gone and the live
+        config describes different directories.
+        """
+        try:
+            config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            structure = config.get("output_structure") or {}
+            layout = {"stage_05_data": structure.get("stage_05_data", "preprocessed"),
+                      "stage_06": structure.get("stage_06", "segmentation")}
+            path = Path(output_path) / ".mgmt" / f"{run_id}.json"
+            path.parent.mkdir(exist_ok=True)
+            write_json_atomic(path, json.dumps(layout))
+        except (OSError, ValueError, yaml.YAMLError):
+            logger.warning("Cannot record MGMT output layout for run %s", run_id)
+
+    @staticmethod
+    def get_mgmt_layout(output_path: str, run_id: str) -> dict:
+        """Directory names this run used, falling back to the documented defaults.
+
+        Runs finished before 18.12.2026 recorded nothing, and guessing is safe
+        precisely because a wrong guess is loud: the analysis then reports the
+        session as missing, naming the directory it looked in.
+        """
+        try:
+            path = Path(output_path) / ".mgmt" / f"{run_id}.json"
+            layout = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(layout, dict) and all(isinstance(layout.get(key), str)
+                                                for key in ("stage_05_data", "stage_06")):
+                return layout
+        except (OSError, ValueError):
+            pass
+        return dict(MGMT_DEFAULT_LAYOUT)
+
+    def get_mgmt_reports(self, output_path: str, layout: dict) -> list[MgmtReport]:
+        """Only return complete, session-matched MGMT reports; prefer the current layout."""
+        root = Path(output_path) / layout.get("stage_06", "segmentation")
+        input_dir = Path(output_path) / layout.get("stage_05_data", "preprocessed")
+        modalities = load_lesion_type_config("glioblastoma")["required_modalities"]
+        reports = {}
+        for pattern in (
+            f"sub-*/ses-*/anat/glioblastoma/*{REPORT_SUFFIX}",
+            f"sub-*/ses-*/anat/*{REPORT_SUFFIX}",
+        ):
+            for path in sorted(root.glob(pattern)):
+                patient, session, *_ = path.relative_to(root).parts
+                if (patient, session) in reports:
+                    continue
+                try:
+                    report = MgmtReport.model_validate_json(path.read_text(encoding="utf-8"))
+                    if (report.patient_id, report.session_id) != (patient, session):
+                        raise ValueError("Report identifiers do not match its directory")
+                    case = f"{patient}_{session}"
+                    anat = input_dir / patient / session / "anat"
+                    mask = path.with_name(path.name.removesuffix(REPORT_SUFFIX) + MASK_SUFFIX)
+                    if path.parent.name == "anat" and (path.parent / "glioblastoma" / mask.name).is_file():
+                        continue  # The legacy mask is no longer the active mask.
+                    brain_mask = brain_mask_path(input_dir, anat, case)
+                    if report.input_fingerprint != input_fingerprint(anat, case, modalities, mask, brain_mask):
+                        raise ValueError("Report inputs changed since inference")
+                    reports[patient, session] = report
+                except (OSError, ValueError):
+                    logger.warning("Skipping invalid MGMT report: %s", path.name)
+        return [reports[key] for key in sorted(reports)]
+
     def get_mcdonald_reports(self, output_path: str) -> Optional[List[Dict[str, Any]]]:
         """
         Получить все отчёты о McDonald-классификации очагов МС из segmentation/
@@ -723,6 +987,25 @@ class PipelineManager:
     def _dataset_mapping_path(self, output_path: str) -> Path:
         return Path(output_path) / "bids_organized" / "dataset_mapping.json"
 
+    def get_validation_errors(self, output_path: str) -> Optional[Dict[str, Any]]:
+        """Отчёт этапа 01 об отклонённых входных файлах.
+
+        None — отчёта нет: либо этап 01 ещё не завершён, либо прогон старше
+        самой проверки. Это не то же самое, что «отклонённых файлов нет»:
+        при пройденной проверке отчёт существует и содержит нулевой счётчик.
+        """
+        report_path = (Path(output_path) / "bids_organized"
+                       / "01_validation_errors.json")
+        if not report_path.is_file():
+            logger.info(f"Отчёт о проверке входных данных не найден: {report_path}")
+            return None
+        try:
+            with open(report_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.error(f"Отчёт о проверке входных данных не читается: {exc}")
+            return None
+
     def _build_metadata_extractor(self) -> Optional['MetadataExtractor']:
         """
         Same anonymization config stage 01 uses (configs/dicom_tags.yaml, see
@@ -742,6 +1025,7 @@ class PipelineManager:
     def get_incomplete_patients(
         self, output_path: str, lesion_type: str = 'glioblastoma',
         current_run_id: Optional[str] = None,
+        scope: str = 'review',
     ) -> List[Dict[str, Any]]:
         """
         Read dataset_mapping.json and return the doctor-review queue for a
@@ -788,14 +1072,28 @@ class PipelineManager:
                     current_run_id is None
                     or session_data.get('merged_at_run_id') == current_run_id
                 )
-                needs_review = (
-                    status == 'incomplete'
-                    or (status == 'complete' and has_alternatives)
-                    or status == 'discarded'
-                    or is_visible_merge
-                    or manually_reviewed
-                )
-                if not needs_review:
+                # Одна причина на сессию, в порядке убывания срочности: по ней
+                # интерфейс раскладывает сессии на группы, и правило должно
+                # жить здесь, а не повторяться на фронте. Терминальные статусы
+                # старше неполноты: решение по ним уже принято, внимания они
+                # не требуют.
+                if status == 'discarded':
+                    review_reason = 'discarded'
+                elif is_visible_merge:
+                    review_reason = 'merged'
+                elif status == 'incomplete':
+                    review_reason = 'incomplete'
+                elif status == 'complete' and has_alternatives:
+                    review_reason = 'alternatives'
+                elif manually_reviewed:
+                    review_reason = 'reviewed'
+                else:
+                    review_reason = None
+
+                # scope='all' отдаёт все сессии прогона: ПМИ требует видеть
+                # присвоенную модальность по каждой серии, а не только у
+                # проблемных пациентов (таблица 4, шаг 3).
+                if scope != 'all' and review_reason is None:
                     continue
 
                 # manually_reviewed is the ONLY reason this session is
@@ -803,12 +1101,53 @@ class PipelineManager:
                 # to reconsider) — a one-shot confirmation, not a permanent
                 # audit-trail entry like "discarded". Clear it now so the
                 # NEXT fetch (doctor reopens the queue later) excludes it.
-                if manually_reviewed and status == 'complete' and not has_alternatives:
+                if (scope == 'review' and manually_reviewed
+                        and status == 'complete' and not has_alternatives):
+                    # Просмотр всех сессий не должен тратить подтверждение:
+                    # врач, пролиставший список, потерял бы «стала полной».
                     session_data['manually_reviewed'] = False
                     mapping_changed = True
 
                 available = sorted(session_data.get('series', {}).keys())
+                series = session_data.get('series', {}) or {}
+                # What the algorithm actually picked, with the protocol name
+                # already stored alongside it. Without this the doctor can
+                # only act on an empty slot — a modality picked WRONGLY is
+                # invisible, and so cannot be argued with.
+                selected = [
+                    {
+                        "modality": modality,
+                        "series_description": (series[modality] or {}).get(
+                            'series_description', ''),
+                        "original_path": (series[modality] or {}).get(
+                            'original_path', ''),
+                        "slice_count": (series[modality] or {}).get(
+                            'slice_count', 0),
+                    }
+                    for modality in sorted(required)
+                    if modality in series
+                ]
+                # Таблица сопоставления строится по этому полю: selected
+                # перечисляет только обязательные модальности, и серия,
+                # присвоенная необязательной (t1c в исследовании РС), была бы
+                # не видна вовсе.
+                all_series = sorted(
+                    (
+                        {
+                            "modality": modality,
+                            "series_description": (info or {}).get(
+                                'series_description', ''),
+                            "original_path": (info or {}).get('original_path', ''),
+                            "slice_count": (info or {}).get('slice_count', 0),
+                            "required": modality in required,
+                        }
+                        for modality, info in series.items()
+                    ),
+                    key=lambda item: (not item["required"], item["modality"]),
+                )
                 results.append({
+                    "review_reason": review_reason,
+                    "all_series": all_series,
                     "patient_id": patient_id,
                     "original_id": patient_data.get('original_id', ''),
                     "session_id": session_id,
@@ -816,6 +1155,10 @@ class PipelineManager:
                     "status": status,
                     "available": available,
                     "missing": sorted(required - set(available)),
+                    "selected": selected,
+                    # Lesion-type-aware, so the frontend can stop hardcoding
+                    # glioblastoma's four modalities and offering t1c to MS.
+                    "required": sorted(required),
                     "excluded_series": session_data.get('excluded_series', []),
                     "merged_into_session_id": session_data.get('merged_into_session_id'),
                 })
@@ -825,6 +1168,101 @@ class PipelineManager:
                 json.dump(mapping_data, f, indent=2, ensure_ascii=False)
 
         return results
+
+    def get_stage_statistics(self, output_path: str) -> Dict[int, Dict[str, Any]]:
+        """Сколько сессий вошло в этап и сколько вышло полными.
+
+        Ничего не считает заново: каждый этап уже прогоняет
+        InputOutputValidator и кладёт итог в свой *_incomplete_data.json —
+        те же файлы, что читает get_pipeline_losses. Здесь они только
+        раскладываются по номерам этапов, как их показывает интерфейс.
+
+        Этап, у которого отчёта нет (07, 08 или ещё не дошла очередь), в
+        ответе отсутствует. Ноль прочитался бы как «всё потеряно».
+        """
+        stats: Dict[int, Dict[str, Any]] = {}
+        base = Path(output_path)
+
+        for stage_label, relative_path in _LOSS_REPORT_FILES:
+            display = _STAGE_REPORT_TO_DISPLAY.get(stage_label)
+            if display is None:
+                continue
+            report_file = base / relative_path
+            if not report_file.exists():
+                continue
+            try:
+                with open(report_file, 'r', encoding='utf-8') as f:
+                    report = json.load(f)
+            except (OSError, json.JSONDecodeError) as exc:
+                # Один нечитаемый отчёт не должен прятать остальные.
+                logger.warning(f"Отчёт этапа не читается ({report_file}): {exc}")
+                continue
+
+            block = report.get('statistics')
+            if not isinstance(block, dict) or 'total_sessions' not in block:
+                logger.warning(f"В отчёте {report_file} нет статистики")
+                continue
+
+            complete = int(block.get('complete_sessions') or 0)
+            total = int(block.get('total_sessions') or 0)
+            stats[display] = {
+                "stage": stage_label,
+                "complete_sessions": complete,
+                "total_sessions": total,
+                "lost_sessions": max(total - complete, 0),
+                "complete_patients": block.get('complete_patients'),
+                "total_patients": block.get('total_patients'),
+                "success_rate_percent": block.get('success_rate_percent'),
+            }
+        return stats
+
+    def count_live_sessions(
+        self, output_path: str, display_stage: int,
+        required_modalities: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Сколько сессий уже прошло этап, по артефактам на диске.
+
+        Нужно, пока этап идёт: отчёт валидатора появляется только в конце.
+        Правило то же, что у валидатора, поэтому к концу этапа число
+        сходится с тем, что он напишет — измерено на прогоне в 500
+        пациентов, 0,02 с на этап.
+
+        Этап, для которого правила нет, возвращает None: показать ноль
+        там, где считать нечем, хуже, чем промолчать.
+        """
+        rule = _STAGE_LIVE_ARTIFACTS.get(display_stage)
+        if rule is None:
+            return None
+        subdir, pattern, fixed_count = rule
+        required = list(required_modalities or ['t1', 't1c', 't2', 't2fl'])
+        expected_per_session = fixed_count if fixed_count else len(required)
+
+        root = Path(output_path) / subdir
+        if not root.is_dir():
+            return {"complete_sessions": 0, "seen_sessions": 0,
+                    "expected_per_session": expected_per_session}
+
+        per_session: Dict[tuple, int] = {}
+        # Этап 01 кладёт DICOM — их сотни тысяч, обходить файлами нельзя.
+        # Там считаются каталоги модальностей, их единицы на сессию.
+        entries = (p for p in root.rglob("*") if p.is_dir()) \
+            if display_stage == 1 else root.rglob(pattern)
+        for item in entries:
+            parts = item.parts
+            sub = next((x for x in parts if x.startswith("sub-")), None)
+            ses = next((x for x in parts if x.startswith("ses-")), None)
+            if not sub or not ses:
+                continue
+            if display_stage == 1 and item.name not in required:
+                continue
+            per_session[(sub, ses)] = per_session.get((sub, ses), 0) + 1
+
+        complete = sum(1 for n in per_session.values() if n >= expected_per_session)
+        return {
+            "complete_sessions": complete,
+            "seen_sessions": len(per_session),
+            "expected_per_session": expected_per_session,
+        }
 
     def get_pipeline_losses(self, output_path: str) -> List[Dict[str, Any]]:
         """
@@ -1143,6 +1581,151 @@ class PipelineManager:
         return {
             'status': session_data['status'],
             'available': sorted(session_data['series'].keys()),
+        }
+
+    def apply_assignment(
+        self,
+        output_path: str,
+        patient_id: str,
+        session_id: str,
+        assignments: Dict[str, str],
+        lesion_type: str = 'glioblastoma',
+    ) -> Dict[str, Any]:
+        """Apply a desired modality set to a session, all at once.
+
+        Takes the FINAL set the doctor wants, not a list of operations, so
+        the whole thing can be checked before a single file is written and
+        the order edits were made in cannot change the outcome.
+
+        dataset_mapping.json is written exactly once, at the end. If any copy
+        fails it is not written at all, so the file every stage reads either
+        describes the new set completely or is untouched.
+        """
+        from session_assignment import plan_changes, validate
+
+        if not _BIDS_PATIENT_ID_PATTERN.match(patient_id):
+            raise ValueError(f"Invalid patient_id: {patient_id!r}")
+        if not _BIDS_SESSION_ID_PATTERN.match(session_id):
+            raise ValueError(f"Invalid session_id: {session_id!r}")
+
+        mapping_file = self._dataset_mapping_path(output_path)
+        with open(mapping_file, 'r', encoding='utf-8') as f:
+            mapping_data = json.load(f)
+
+        try:
+            session_data = mapping_data['patients'][patient_id]['sessions'][session_id]
+        except KeyError:
+            raise ValueError(f"No such session: {patient_id}/{session_id}")
+
+        try:
+            required = list(load_lesion_type_config(lesion_type)['required_modalities'])
+        except KeyError:
+            required = ['t1', 't1c', 't2', 't2fl']
+
+        # Everything that can be judged without touching the disk, judged now.
+        validate(session_data, assignments, required)
+        changes = plan_changes(session_data, assignments)
+
+        bids_dir = Path(output_path) / "bids_organized"
+        was_incomplete = session_data.get('status') == 'incomplete'
+        current_root = (bids_dir / "_incomplete") if was_incomplete else bids_dir
+
+        series = session_data.setdefault('series', {})
+        excluded = list(session_data.get('excluded_series', []))
+
+        def _to_excluded(modality: str, entry: Dict[str, Any], reason: str):
+            excluded.append({
+                'original_path': (entry or {}).get('original_path', ''),
+                'series_description': (entry or {}).get('series_description', ''),
+                'slice_count': (entry or {}).get('slice_count', 0),
+                'detected_modality': modality,
+                'reason': reason,
+            })
+
+        for modality in changes.clear:
+            _to_excluded(modality, series.pop(modality), 'cleared_by_doctor')
+            stale_dir = current_root / patient_id / session_id / "anat" / modality
+            if stale_dir.is_dir():
+                shutil.rmtree(stale_dir)
+
+        for modality, original_path in changes.assign.items():
+            source_entry = next(
+                (e for e in excluded if e['original_path'] == original_path), None
+            )
+            target_dir = current_root / patient_id / session_id / "anat" / modality
+            target_dir.mkdir(parents=True, exist_ok=True)
+            # Clear first: a replacement with FEWER files than the previous
+            # occupant would otherwise overwrite only the first N and leave
+            # the old tail behind, so the directory would silently hold a mix
+            # of two series while the mapping calls it one.
+            for stale_file in target_dir.iterdir():
+                if stale_file.is_file():
+                    stale_file.unlink()
+
+            metadata_extractor = self._build_metadata_extractor()
+            if metadata_extractor is None:
+                raise ValueError(
+                    "Anonymization config (configs/dicom_tags.yaml) not found — "
+                    "refusing to copy patient DICOM data without anonymizing it"
+                )
+            source_files = find_dicom_files(Path(original_path))
+            copied = copy_and_anonymize_series(
+                source_files, target_dir, patient_id, session_id, modality,
+                metadata_extractor=metadata_extractor, logger=logger,
+            )
+            if copied != len(source_files):
+                raise ValueError(
+                    f"Copy failed: only {copied}/{len(source_files)} files copied "
+                    f"for {patient_id}/{session_id}/{modality} (source: {original_path})"
+                )
+
+            previous = series.get(modality)
+            if previous is not None:
+                _to_excluded(modality, previous, 'replaced_by_manual_relabel')
+            excluded = [e for e in excluded if e['original_path'] != original_path]
+            series[modality] = {
+                'original_path': original_path,
+                'slice_count': len(source_files),
+                'series_description': (source_entry or {}).get(
+                    'series_description', ''),
+            }
+
+        session_data['excluded_series'] = excluded
+        is_complete = set(required).issubset(series.keys())
+        session_data['status'] = 'complete' if is_complete else 'incomplete'
+        session_data['manually_reviewed'] = True
+        if not changes.is_empty():
+            session_data['needs_reprocess'] = True
+
+        # Move the session between _incomplete/ and the main tree if its
+        # completeness flipped. Only the incomplete -> complete direction
+        # existed before; clearing a modality needs the other one.
+        session_src = current_root / patient_id / session_id
+        target_root = bids_dir if is_complete else (bids_dir / "_incomplete")
+        session_dst = target_root / patient_id / session_id
+        if session_src != session_dst and session_src.is_dir():
+            session_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(session_src), str(session_dst))
+            leftover = current_root / patient_id
+            if leftover.is_dir() and not any(leftover.iterdir()):
+                leftover.rmdir()
+
+        with open(mapping_file, 'w', encoding='utf-8') as f:
+            json.dump(mapping_data, f, indent=2, ensure_ascii=False)
+
+        return {
+            'status': session_data['status'],
+            'selected': [
+                {
+                    'modality': m,
+                    'series_description': (series[m] or {}).get('series_description', ''),
+                    'original_path': (series[m] or {}).get('original_path', ''),
+                    'slice_count': (series[m] or {}).get('slice_count', 0),
+                }
+                for m in sorted(required) if m in series
+            ],
+            'excluded_series': excluded,
+            'needs_reprocess': bool(session_data.get('needs_reprocess')),
         }
 
     def get_segmask_label_path(self, output_path: str, subject_id: str, session_id: str) -> Optional[Path]:

@@ -29,6 +29,12 @@ export const startPipeline = async (inputPath, outputPath, useDefaultOutput = fa
   return response.data;
 };
 
+/** Папки машины, на которой выполняется сервис. Пустой path — корни. */
+export const listDirectories = async (path = '') => {
+  const response = await apiClient.get('/fs/directories', { params: { path } });
+  return response.data;
+};
+
 /**
  * Получить статус выполнения pipeline
  */
@@ -68,6 +74,20 @@ export const getLobarReports = async (runId) => {
   return response.data;
 };
 
+export const getMgmtReports = async (runId) => {
+  const response = await apiClient.get(`/mgmt-report/${runId}`);
+  return { ...response.data, pending: response.status === 202 };
+};
+
+/**
+ * Запустить исследовательский расчёт MGMT для одной сессии.
+ * Готовый отчёт возвращается сразу, без повторного счёта.
+ */
+export const runMgmtReport = async (runId, patientId, sessionId) => {
+  const response = await apiClient.post(`/mgmt-report/${runId}/${patientId}/${sessionId}`);
+  return response.data;
+};
+
 /**
  * Локализация очагов МС по McDonald-зонам (periventricular/juxtacortical/infratentorial)
  */
@@ -94,11 +114,15 @@ export const getPatientMap = async (runId) => {
 };
 
 /**
- * Лонгитюдная динамика пациента по типу поражения
+ * Лонгитюдная динамика пациента по типу поражения.
+ *
+ * runId (опционально) — даёт бэкенду датасет запуска, чтобы "sub-001"
+ * резолвился внутри правильного аккаунта, а не по всей базе (см.
+ * docs/superpowers/specs/2026-09-21-bids-numbering-per-dataset-design.md).
  */
-export const getLongitudinalReport = async (patientId, lesionType = 'multiple_sclerosis') => {
+export const getLongitudinalReport = async (patientId, lesionType = 'multiple_sclerosis', runId = null) => {
   const response = await apiClient.get(`/longitudinal/${patientId}`, {
-    params: { lesion_type: lesionType },
+    params: { lesion_type: lesionType, ...(runId ? { run_id: runId } : {}) },
   });
   return response.data;
 };
@@ -106,9 +130,68 @@ export const getLongitudinalReport = async (patientId, lesionType = 'multiple_sc
 /**
  * Детекция новых/растущих/разрешившихся очагов между сессиями (МС)
  */
-export const getLongitudinalDiff = async (patientId, lesionType = 'multiple_sclerosis') => {
+export const getLongitudinalDiff = async (patientId, lesionType = 'multiple_sclerosis', runId = null) => {
   const response = await apiClient.get(`/longitudinal/${patientId}/diff`, {
-    params: { lesion_type: lesionType },
+    params: { lesion_type: lesionType, ...(runId ? { run_id: runId } : {}) },
+  });
+  return response.data;
+};
+
+/**
+ * Сколько сессий вошло в каждый этап и сколько вышло полными (ПМИ, таблица 5).
+ * Числа берутся из отчётов, которые этапы уже пишут, а не считаются заново.
+ */
+export const getStageStatistics = async (runId) => {
+  const response = await apiClient.get(`/stage-statistics/${runId}`);
+  return response.data;
+};
+
+/**
+ * Проверка деперсонализации сформированного исследования (ПМИ, таблица 3).
+ * Сканирует дерево заново по запросу; список атрибутов у сканера свой,
+ * по DICOM PS3.15, а не из конфига анонимизации.
+ */
+export const getDeidentificationCheck = async (runId, { sample = false } = {}) => {
+  const response = await apiClient.get(`/deidentification/${runId}`, {
+    params: { sample, with_source: true },
+  });
+  return response.data;
+};
+
+/**
+ * Входные файлы, отклонённые как некорректные (этап 01, ПМИ таблица 19).
+ * 404 означает, что отчёта нет: этап ещё не завершён или прогон старше проверки.
+ */
+export const getValidationErrors = async (runId) => {
+  const response = await apiClient.get(`/validation-errors/${runId}`);
+  return response.data;
+};
+
+/**
+ * Количественная оценка динамики объёма поражения между сессиями (ГБМ).
+ * У глиобластомы очаг один, поэтому мерой изменения служит объём по
+ * клиническим классам, а не сопоставление отдельных очагов, как у МС.
+ */
+// Сколько вкладок динамики показывать. Интерфейс обязан знать это ДО запроса
+// траекторий: иначе выключение режима сравнения убирало бы только подпись,
+// оставляя врачу две расходящиеся вкладки без объяснения.
+export const getMsTrackingConfig = async () => {
+  const response = await apiClient.get('/ms-tracking-config');
+  return response.data;
+};
+
+// Сквозные траектории очагов РС: строка на очаг, а не на пару сессий.
+// Второй метод динамики рядом с getLongitudinalDiff, который остаётся как был.
+export const getLesionTracks = async (patientId, lesionType = 'multiple_sclerosis', runId = null) => {
+  const response = await apiClient.get(`/longitudinal/${patientId}/tracks`, {
+    params: { lesion_type: lesionType, ...(runId ? { run_id: runId } : {}) },
+  });
+  return response.data;
+};
+
+export const getLongitudinalVolumeDiff = async (patientId, lesionType = 'glioblastoma', runId = null) => {
+  const response = await apiClient.get(`/longitudinal/${patientId}/volume-diff`, {
+    params: { lesion_type: lesionType, ...(runId ? { run_id: runId } : {}) },
   });
   return response.data;
 };
@@ -133,15 +216,33 @@ export const getNIfTIFileUrl = (url) => {
 /**
  * Получить URL лобарного атласа
  */
-export const getLobarAtlasUrl = (runId) => {
-  return `http://localhost:8000/api/lobar-atlas/${runId}`;
+export const getLobarAtlasUrl = (runId, style = 'outline', filename = null) => {
+  const params = new URLSearchParams({ style, ...(filename ? { filename } : {}) });
+  return getNIfTIFileUrl(`/api/lobar-atlas/${encodeURIComponent(runId)}?${params}`);
+};
+
+export const getLobarPalette = async () => {
+  const response = await apiClient.get('/lobar-atlas/palette');
+  return response.data;
+};
+
+export const getLesionByLobeUrl = (runId, subjectId, sessionId, maskFilename) => {
+  const params = new URLSearchParams({
+    subject_id: subjectId,
+    session_id: sessionId,
+    ...(maskFilename ? { mask_filename: maskFilename } : {}),
+  });
+  return getNIfTIFileUrl(`/api/lesion-by-lobe/${encodeURIComponent(runId)}?${params}`);
 };
 
 /**
  * Получить список типов поражений
  */
 export const getLesionTypes = async () => {
-  const response = await apiClient.get('/kappa/lesion-types');
+  const kappaSessionId = localStorage.getItem('kappa_session_id');
+  const response = await apiClient.get('/kappa/lesion-types', {
+    params: { kappa_session_id: kappaSessionId },
+  });
   return response.data;
 };
 
@@ -274,10 +375,13 @@ export const getEntityRunInfo = async (entityId) => {
 
 /**
  * Список сессий текущего запуска, требующих внимания врача
- * (неполные + полные с непустым excluded_series)
+ * scope='all' — все сессии прогона с присвоенными модальностями по
+ * каждой серии (ПМИ, таблица 4); без scope — только требующие внимания.
  */
-export const getIncompletePatients = async (runId) => {
-  const response = await apiClient.get(`/incomplete-patients/${runId}`);
+export const getIncompletePatients = async (runId, { scope } = {}) => {
+  const response = await apiClient.get(`/incomplete-patients/${runId}`, {
+    params: scope ? { scope } : undefined,
+  });
   return response.data;
 };
 
@@ -296,6 +400,18 @@ export const relabelSeries = async (runId, patientId, sessionId, originalPath, m
   const response = await apiClient.post(
     `/incomplete-patients/${runId}/${patientId}/${sessionId}/relabel`,
     { original_path: originalPath, modality }
+  );
+  return response.data;
+};
+
+/**
+ * Сохранить итоговый набор модальностей сессии целиком.
+ * assignments: { t1: '<original_path>', t2: '<original_path>', ... }
+ */
+export const saveAssignment = async (runId, patientId, sessionId, assignments) => {
+  const response = await apiClient.put(
+    `/incomplete-patients/${runId}/${patientId}/${sessionId}/assignment`,
+    { assignments },
   );
   return response.data;
 };
@@ -323,10 +439,27 @@ export const mergeSessions = async (runId, patientId, primarySessionId, donorSes
 };
 
 /**
- * Перезапустить pipeline на тех же путях (skip_existing обработает только новое)
+ * Перезапустить pipeline на тех же путях (skip_existing обработает только новое).
+ *
+ * Сессия Kappa обязательна для выгрузки: без неё бэкенд не создаёт загрузчик,
+ * и прогон завершается, не попав в Kappa.
  */
 export const requeuePipelineRun = async (runId) => {
-  const response = await apiClient.post(`/pipeline-runs/${runId}/requeue`);
+  const response = await apiClient.post(`/pipeline-runs/${runId}/requeue`, {
+    kappa_session_id: localStorage.getItem('kappa_session_id'),
+    // Путь может быть занят идущим прогоном — тогда запуск надо поставить
+    // в очередь, а не получить отказ. Возобновление остановленного прогона
+    // ходит в этот же эндпоинт и такого не просит.
+    queue_if_busy: true,
+  });
+  return response.data;
+};
+
+/**
+ * Снять отложенный запуск с очереди.
+ */
+export const cancelQueuedRequeue = async (runId) => {
+  const response = await apiClient.delete(`/pipeline-runs/${runId}/requeue`);
   return response.data;
 };
 
@@ -338,7 +471,58 @@ export const requeuePipelineRun = async (runId) => {
 export const resumePipelineRun = async (runId, useSnapshot = false) => {
   const response = await apiClient.post(`/pipeline-runs/${runId}/requeue`, {
     use_snapshot: useSnapshot,
+    kappa_session_id: localStorage.getItem('kappa_session_id'),
   });
+  return response.data;
+};
+
+/**
+ * Повторить выгрузку результатов запуска в Kappa вручную.
+ */
+export const retryKappaUpload = async (runId) => {
+  const response = await apiClient.post(
+    `/kappa/retry-upload/${runId}`,
+    null,
+    { params: { session_id: localStorage.getItem('kappa_session_id') } },
+  );
+  return response.data;
+};
+
+/**
+ * Заменить содержимое сущности пациента в Kappa результатами переобработки.
+ */
+export const replaceKappaEntity = async (runId, patientId, sessionId) => {
+  const response = await apiClient.post(
+    `/kappa/replace-entity/${runId}/${patientId}/${sessionId}`,
+    null,
+    { params: { kappa_session_id: localStorage.getItem('kappa_session_id') } },
+  );
+  return response.data;
+};
+
+/**
+ * Отвечает ли Kappa прямо сейчас.
+ */
+export const getKappaHealth = async () => {
+  const response = await apiClient.get('/kappa/health');
+  return response.data;
+};
+
+/**
+ * Проверить сохранённую сессию Kappa.
+ */
+export const getKappaMe = async (sessionId) => {
+  const response = await apiClient.get('/kappa/me', {
+    params: { session_id: sessionId },
+  });
+  return response.data;
+};
+
+/**
+ * Сколько запусков ещё не доехали до Kappa.
+ */
+export const getKappaDeliverySummary = async () => {
+  const response = await apiClient.get('/kappa/delivery/summary');
   return response.data;
 };
 
@@ -348,6 +532,26 @@ export const resumePipelineRun = async (runId, useSnapshot = false) => {
  */
 export const stopPipelineRun = async (runId) => {
   const response = await apiClient.post(`/pipeline-runs/${runId}/stop`);
+  return response.data;
+};
+
+/**
+ * Удалить записи истории запусков.
+ *
+ * Список, а не один идентификатор, даже когда удаляется одна строка: так
+ * «удалить выбранные» и «очистить историю» идут одной веткой, а очистка не
+ * превращается в сотни запросов.
+ *
+ * Удаляется только запись — файлы результатов на диске остаются.
+ *
+ * Возвращает {deleted: [...], refused: [{run_id, reason}]}. Отказ по одной
+ * строке не делает неуспешным весь вызов, поэтому разбирать надо ответ, а не
+ * только код HTTP.
+ */
+export const deleteRuns = async (runIds) => {
+  const response = await apiClient.post('/pipeline-runs/delete', {
+    run_ids: runIds,
+  });
   return response.data;
 };
 
@@ -436,10 +640,14 @@ export default {
   getQualityReport,
   getVolumeReports,
   getLobarReports,
+  getMgmtReports,
+  runMgmtReport,
   getMcdonaldReports,
   getLesionStatsReports,
   getLongitudinalReport,
   getLongitudinalDiff,
+  getLesionTracks,
+  getMsTrackingConfig,
   getNIfTIFiles,
   getNIfTIFileUrl,
   getLesionTypes,
@@ -456,10 +664,17 @@ export default {
   getIncompletePatients,
   getPipelineLosses,
   relabelSeries,
+  saveAssignment,
   discardSession,
   mergeSessions,
   requeuePipelineRun,
+  cancelQueuedRequeue,
   resumePipelineRun,
+  retryKappaUpload,
+  replaceKappaEntity,
+  getKappaDeliverySummary,
+  getKappaHealth,
+  getKappaMe,
   stopPipelineRun,
   getSlicerPackageUrl,
   uploadMask,

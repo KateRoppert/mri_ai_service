@@ -35,7 +35,9 @@ import yaml
 from scripts.metadata_extractor import MetadataExtractor
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.config_loader import load_lesion_type_config, load_series_scoring_config
+from utils.lesion_type_registry import dicom_modality_map, known_lesion_types
 from utils.dicom_file_ops import is_dicom_file, find_dicom_files, MODALITY_BIDS_SUFFIX, copy_and_anonymize_series
+from utils.dicom_validation import validate_dicom_file
 
 # Single source of truth for modalities the pipeline knows how to process.
 # Maps internal modality name → BIDS suffix used in output filenames.
@@ -216,12 +218,62 @@ class ModalityDetector:
         }
     }
 
-    def __init__(self, logger: logging.Logger, scoring_config: Optional[Dict] = None):
+    def __init__(self, logger: logging.Logger, scoring_config: Optional[Dict] = None,
+                 lesion_type: Optional[str] = None):
         self.logger = logger
+        self._lesion_type = lesion_type
         self._cache: Dict[Path, Tuple[Optional[str], str, Dict]] = {}  # series_path -> (modality, description, tech_meta)
         self._anatomy_exclude_keywords: List[str] = (
             (scoring_config or {}).get('anatomy_exclude', {}).get('keywords', [])
         )
+        # Non-anatomical sequences (diffusion, perfusion). Separate list
+        # from anatomy so the log line and the config key each say what they
+        # mean, but the same hard filter — see _is_excluded_sequence.
+        self._sequence_exclude_keywords: List[str] = (
+            (scoring_config or {}).get('sequence_exclude', {}).get('keywords', [])
+        )
+
+    def _mapped_dicom_modalities(self) -> Dict[str, str]:
+        """Uppercased DICOM `Modality` tag -> our name. Empty keeps the MRI path."""
+        if not self._lesion_type:
+            return {}
+        raw = dicom_modality_map(self._lesion_type)
+        return {str(key).strip().upper(): value for key, value in raw.items()}
+
+    def _detect_from_modality_tag(
+        self, series_path: Path, mapping: Dict[str, str],
+    ) -> Tuple[Optional[str], str, Dict]:
+        """Name the modality from the DICOM tag alone.
+
+        A tag the map does not contain stays unrecognized. Guessing `cxr`
+        for it would hide a CT series inside a tuberculosis run.
+        """
+        dicom_files = find_dicom_files(series_path)
+        if not dicom_files:
+            self.logger.warning(f"No DICOM files found in {series_path}")
+            return None, "", {}
+        try:
+            dcm = pydicom.dcmread(
+                str(dicom_files[0]), stop_before_pixels=True, force=True)
+        except Exception as e:
+            self.logger.warning(f"Failed to read {dicom_files[0]}: {e}")
+            return None, "", {}
+
+        tag = str(dcm.get("Modality", "")).strip().upper()
+        modality = mapping.get(tag)
+        protocol = str(dcm.get("ProtocolName", "") or "").strip()
+        series_desc = str(dcm.get("SeriesDescription", "") or "").strip()
+        readable_desc = f"{protocol or 'N/A'} | {series_desc or 'N/A'}"
+        if modality:
+            self.logger.info(
+                f"    {series_path.name}: {modality} "
+                f"[dicom_modality_map: {tag}] ({readable_desc})")
+        else:
+            self.logger.info(
+                f"    {series_path.name}: NO MATCH "
+                f"[Modality={tag or 'absent'} is not in dicom_modality_map] "
+                f"({readable_desc})")
+        return modality, readable_desc, {}
 
     def detect_modality(self, series_path: Path) -> Tuple[Optional[str], str, Dict]:
         """
@@ -247,6 +299,15 @@ class ModalityDetector:
         # Check cache
         if series_path in self._cache:
             return self._cache[series_path]
+
+        # A disease that names its DICOM Modality tags (chest radiographs)
+        # must not fall through to the MRI description / TR-TE cascade:
+        # those descriptions are empty, and the heuristics mis-label them.
+        mapped = self._mapped_dicom_modalities()
+        if mapped:
+            result = self._detect_from_modality_tag(series_path, mapped)
+            self._cache[series_path] = result
+            return result
 
         # ------------------------------------------------------------------
         # Level 0: Detect modality from folder name
@@ -313,6 +374,19 @@ class ModalityDetector:
                 self.logger.info(
                     f"    {series_path.name}: EXCLUDED "
                     f"[non-brain anatomy: '{excluded_keyword}'] ({readable_desc})")
+                return None, readable_desc, {}
+
+            # Hard sequence exclusion — diffusion/DTI/perfusion are brain
+            # series but not anatomical acquisitions. Must come before
+            # _detect_by_technical_params below, which would otherwise call
+            # them t2 on TR/TE alone (UPENN-GBM: TR 4200-5800, TE 83-91).
+            excluded_sequence = self._is_excluded_sequence(combined_text)
+            if excluded_sequence:
+                self._cache[series_path] = (None, readable_desc, {})
+                self.logger.info(
+                    f"    {series_path.name}: EXCLUDED "
+                    f"[non-anatomical sequence: '{excluded_sequence}'] "
+                    f"({readable_desc})")
                 return None, readable_desc, {}
 
             # Derived reconstructions (e.g. multi-planar reformats) should
@@ -472,6 +546,22 @@ class ModalityDetector:
             return None
         return max(matches, key=len)
 
+    def _is_excluded_sequence(self, combined_text: str) -> Optional[str]:
+        """
+        Check whether combined_text indicates a non-anatomical sequence this
+        pipeline must never treat as t1/t1c/t2/t2fl (diffusion, DTI,
+        perfusion). Returns the matched keyword, or None.
+
+        Kept apart from _is_excluded_anatomy because the two answer different
+        questions — wrong body part versus wrong kind of image — and the
+        operator reading the log needs to know which. Longest match wins, as
+        there too, so a more specific keyword is reported over a generic one.
+        """
+        matches = [kw for kw in self._sequence_exclude_keywords if kw in combined_text]
+        if not matches:
+            return None
+        return max(matches, key=len)
+
     def _match_modality(self, combined_text: str, has_contrast: bool = False) -> Optional[str]:
         """
         Match combined text (ProtocolName + SeriesDescription) against patterns.
@@ -537,19 +627,31 @@ class ModalityDetector:
 class IDMapper:
     """Maps original patient IDs to stable BIDS subject IDs.
 
-    When a ``lesion_type`` is given, allocation is delegated to the persistent,
-    concurrency-safe SQLite allocator (utils.bids_allocator), so the same patient
-    keeps the same sub-NNN across runs and new patients continue the numbering
-    (scoped per lesion_type = per Kappa dataset). Without a lesion_type it falls
-    back to the legacy in-memory counter — used only where no DB is available
-    (e.g. isolated unit tests).
+    ``scope`` is the numbering space: a Kappa dataset ("ds:337"), or a value
+    built with utils.bids_allocator.local_scope()/pending_scope(). When given,
+    allocation is delegated to the persistent, concurrency-safe SQLite
+    allocator (utils.bids_allocator), so the same patient keeps the same
+    sub-NNN across runs and new patients continue the numbering within that
+    scope. Numbering used to be scoped by lesion_type alone, on the assumption
+    that lesion_type maps 1:1 to a Kappa dataset — the per-user Kappa change
+    ended that (see docs/superpowers/specs/2026-09-21-bids-numbering-per-dataset-design.md).
+
+    ``lesion_type`` without ``scope`` is the CLI path (no Kappa session to
+    resolve a dataset from): it is turned into utils.bids_allocator.local_scope()
+    so it keeps its own numbering space, separate from any dataset's.
+
+    Neither given falls back to a legacy in-memory counter — no persistence,
+    no cross-run stability — used only where no DB is available (e.g. isolated
+    unit tests).
     """
 
-    def __init__(self, lesion_type: Optional[str] = None, db_path=None):
+    def __init__(self, lesion_type: Optional[str] = None, db_path=None,
+                 scope: Optional[str] = None):
         self._patient_counter = 0
         self._patient_map = {}  # original_id -> new_id (per-run cache)
         self._lesion_type = lesion_type
         self._db_path = db_path
+        self._scope = scope
 
     def get_patient_id(self, original_id: str) -> str:
         """
@@ -564,10 +666,15 @@ class IDMapper:
         if original_id in self._patient_map:
             return self._patient_map[original_id]
 
-        if self._lesion_type:
+        scope = self._scope
+        if scope is None and self._lesion_type:
+            from utils.bids_allocator import local_scope
+            scope = local_scope(self._lesion_type)
+
+        if scope:
             # Authoritative, cross-run, collision-proof allocation.
             from utils.bids_allocator import get_or_allocate
-            new_id = get_or_allocate(self._lesion_type, original_id, self._db_path)
+            new_id = get_or_allocate(scope, original_id, self._db_path)
         else:
             # Legacy in-memory fallback (no persistence, no cross-run stability).
             self._patient_counter += 1
@@ -611,7 +718,7 @@ class DatasetScanner:
         # dropbox_33/117-152 batch's KA117/{t1ce,t2w,t1w,flair}) are fragments
         # of that ONE patient, not separate patients — verify with the DICOM
         # patient identity tag before trusting folder depth.
-        if self._looks_like_single_patient(patient_dirs):
+        if self._looks_like_single_patient(input_dir, patient_dirs):
             self.logger.info(
                 f"All {len(patient_dirs)} subdirectories of '{input_dir.name}' share the same "
                 f"DICOM patient identity — treating '{input_dir.name}' itself as one patient, "
@@ -622,20 +729,30 @@ class DatasetScanner:
         self.logger.info(f"Found {len(patient_dirs)} patients")
         return patient_dirs
 
-    def _looks_like_single_patient(self, candidate_dirs: List[Path]) -> bool:
+    def _looks_like_single_patient(
+        self, input_dir: Path, candidate_dirs: List[Path]
+    ) -> bool:
         """
         True if candidate_dirs are better explained as fragments (sessions or
         modality folders) of ONE real patient than as separate patients —
         i.e. every one of them contains DICOM files reporting the same
         patient identity (PatientID, falling back to PatientName).
 
-        Requires at least 2 candidates: with only one, there's nothing to
-        compare, and the existing single-child behavior (treat it as the
-        patient) is already correct. Fails open (returns False, "these are
-        separate patients", the pre-existing behavior) whenever identity
-        can't be read for one of the candidates — never guesses.
+        With 2+ candidates a shared identity settles it. With exactly ONE
+        candidate the structure alone is ambiguous — input_dir could be a
+        patient folder holding its single study/session folder, or a cohort
+        folder holding its single patient — so the identity decides: it names
+        the patient, so whichever folder name it matches is the patient's own
+        folder. Real case this covers: <patient>/<study-description>/<series>,
+        where the study folder is named from StudyDescription and is
+        therefore IDENTICAL across patients ("Nr Gruppe Mrnc3"), which made
+        every such patient collapse onto one original_id.
+
+        Fails open (returns False, "these are separate patients", the
+        pre-existing behavior) whenever identity can't be read, or when it
+        matches neither folder name — never guesses.
         """
-        if len(candidate_dirs) < 2:
+        if not candidate_dirs:
             return False
 
         identities = set()
@@ -645,7 +762,23 @@ class DatasetScanner:
                 return False
             identities.add(identity)
 
-        return len(identities) == 1
+        if len(identities) > 1:
+            return False
+
+        if len(candidate_dirs) >= 2:
+            return True
+
+        identity = identities.pop()
+        if self._names_match(identity, input_dir.name):
+            return True          # input_dir is the patient; the child is its study
+        return False             # child is the patient, or naming tells us nothing
+
+    @staticmethod
+    def _names_match(identity: str, folder_name: str) -> bool:
+        """Case- and whitespace-insensitive comparison of a DICOM identity to
+        a folder name. Real data differs in case (DICOM "KA01" vs folder
+        "ka01") and in padding."""
+        return identity.strip().casefold() == folder_name.strip().casefold()
 
     @staticmethod
     def _read_patient_identity(directory: Path) -> Optional[str]:
@@ -1056,18 +1189,43 @@ class CompletenessChecker:
         }
 
 
+def _acceptable_dicom_modalities(lesion_type: str) -> Optional[Set[str]]:
+    """DICOM tags this disease accepts, or None to keep the MR-only check.
+
+    Driven by `dicom_modality_map`: MRI types have none, so they stay on MR.
+    Tuberculosis names CR and DX; without this every radiograph is refused
+    as the wrong modality and the run copies nothing.
+    """
+    mapping = dicom_modality_map(lesion_type)
+    if not mapping:
+        return None
+    return {str(key).strip().upper() for key in mapping}
+
+
 class FileOrganizer:
     """Create BIDS structure and copy files."""
 
     def __init__(self, output_dir: Path, logger: logging.Logger, dry_run: bool = False,
              metadata_extractor: Optional['MetadataExtractor'] = None,
-             metadata_dir: Optional[Path] = None):
+             metadata_dir: Optional[Path] = None,
+             allowed_dicom_modalities: Optional[Set[str]] = None):
         self.output_dir = output_dir
         self.logger = logger
         self.dry_run = dry_run
+        # None keeps the historical check (MR only). A disease with a DICOM
+        # modality map passes that map's tags, or every radiograph is refused.
+        self.allowed_dicom_modalities = allowed_dicom_modalities
         self.files_copied = 0
         self.files_would_copy = 0
         self.validation_failed = []
+        # Files refused by validate_dicom_file, with the operator-facing
+        # reason. Separate from validation_failed, which is the slice-count
+        # check on a series that WAS copied.
+        self.rejected_files: List[Dict[str, str]] = []
+        # Per source directory, how many files were deliberately refused —
+        # validate_copy subtracts these, or every patient with one broken
+        # file would be reported as a slice-count mismatch.
+        self._rejected_by_dir: Dict[str, int] = {}
         self.metadata_extractor = metadata_extractor
         self.metadata_dir = metadata_dir
         self.metadata_saved = 0
@@ -1123,6 +1281,18 @@ class FileOrganizer:
             self.logger.warning(f"No DICOM files in {source_dir}")
             return 0
 
+        # Acceptance protocol, table 19: a corrupted file gets an explicit
+        # error and is not processed further, while the valid files of the
+        # same series are processed as usual. is_dicom_file trusts the .dcm
+        # extension (KI-029), so a broken file reaches this point unexamined.
+        source_files = self._refuse_broken_files(
+            source_files, source_dir, patient_id, session_id, modality)
+        if not source_files:
+            self.logger.error(
+                f"    {patient_id}/{session_id}/{modality}: все файлы серии "
+                f"отклонены как некорректные, серия не скопирована")
+            return 0
+
         if self.dry_run:
             count = len(source_files)
             self.files_would_copy += count
@@ -1168,6 +1338,40 @@ class FileOrganizer:
             self.logger.debug(f"    Metadata saved for {patient_id}/{session_id}/{modality}")
         return success
 
+    def _refuse_broken_files(
+        self,
+        source_files: List[Path],
+        source_dir: Path,
+        patient_id: str,
+        session_id: str,
+        modality: str,
+    ) -> List[Path]:
+        """Keep the usable files; record each refusal with its reason."""
+        accepted: List[Path] = []
+        for source_file in source_files:
+            reason = validate_dicom_file(
+                source_file, allowed_modalities=self.allowed_dicom_modalities)
+            if reason is None:
+                accepted.append(source_file)
+                continue
+            self.logger.error(
+                f"    {patient_id}/{session_id}/{modality}: "
+                f"{source_file.name} отклонён — {reason}")
+            self.rejected_files.append({
+                "patient_id": patient_id,
+                "session_id": session_id,
+                "modality": modality,
+                "file": source_file.name,
+                "path": str(source_file),
+                "reason": reason,
+            })
+
+        refused = len(source_files) - len(accepted)
+        if refused:
+            self._rejected_by_dir[str(source_dir)] = (
+                self._rejected_by_dir.get(str(source_dir), 0) + refused)
+        return accepted
+
     def validate_copy(
         self,
         source_dir: Path,
@@ -1187,7 +1391,10 @@ class FileOrganizer:
             # Skip validation in dry run
             return True
         
-        source_count = len(find_dicom_files(source_dir))
+        # Files refused as corrupted were never meant to be copied, so they
+        # are not a mismatch. Anything else missing still is.
+        source_count = (len(find_dicom_files(source_dir))
+                        - self._rejected_by_dir.get(str(source_dir), 0))
         # Target is always written by copy_series() with a .dcm extension —
         # only the source side can have non-.dcm/extensionless DICOM (KI-029).
         target_count = len(list(target_dir.glob("*.dcm")))
@@ -1205,35 +1412,10 @@ class FileOrganizer:
 
 
 def setup_logging(log_file: Optional[Path] = None) -> logging.Logger:
-    """Setup logging configuration."""
-    logger = logging.getLogger('reorganize_folders')
-    logger.setLevel(logging.DEBUG)
-
-    # Remove existing handlers if re-running in same interpreter
-    if logger.handlers:
-        logger.handlers = []
-
-    # Console handler
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(logging.INFO)
-    console_formatter = logging.Formatter(
-        '%(asctime)s - %(levelname)s - %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S'
-    )
-    console_handler.setFormatter(console_formatter)
-    logger.addHandler(console_handler)
-
-    # File handler
-    if log_file:
-        file_handler = logging.FileHandler(log_file)
-        file_handler.setLevel(logging.DEBUG)
-        file_formatter = logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-        )
-        file_handler.setFormatter(file_formatter)
-        logger.addHandler(file_handler)
-
-    return logger
+    """Stage logger "reorganize_folders"; handlers live on the root logger so worker and
+    helper-module logs reach the stage log file too (KI-032)."""
+    from utils.stage_logging import configure_stage_logging
+    return configure_stage_logging(log_file, name="reorganize_folders")
 
 
 def save_mapping_file(mapping_data: Dict, output_dir: Path):
@@ -1241,6 +1423,56 @@ def save_mapping_file(mapping_data: Dict, output_dir: Path):
     mapping_file = output_dir / 'dataset_mapping.json'
     with open(mapping_file, 'w') as f:
         json.dump(mapping_data, f, indent=2)
+
+
+def save_validation_errors_report(rejected_files: List[Dict], output_dir: Path) -> Path:
+    """Write the list of refused input files beside the other stage-01 reports.
+
+    Written even when nothing was refused: an empty report states that the
+    check ran and found nothing, which is not the same as no check at all.
+    """
+    report = {
+        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'stage': '01_reorganize_folders',
+        'total_rejected': len(rejected_files),
+        'rejected_files': rejected_files,
+    }
+    report_path = output_dir / '01_validation_errors.json'
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(report_path, 'w', encoding='utf-8') as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+    return report_path
+
+
+def save_deidentification_report(output_dir: Path, logger=None) -> Path:
+    """Independent check that the formed study carries no personal data.
+
+    Acceptance protocol, table 3, step 3. Sampled (one file per directory):
+    every file of a series goes through the same de-identification call, and
+    re-reading all ~440k files of a 500-patient run would cost minutes for
+    no extra certainty. The on-demand check behind
+    GET /api/deidentification/{run_id} scans everything.
+
+    The watch list is the scanner's own (DICOM PS3.15), not the anonymiser's
+    config — otherwise a tag forgotten in the config would be invisible to
+    both, and the check would confirm itself.
+    """
+    from utils.deidentification import scan_tree, summarize
+
+    report = scan_tree(output_dir, limit_per_dir=1)
+    report = {
+        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'stage': '01_reorganize_folders',
+        **report,
+    }
+    report_path = output_dir / '01_deidentification_report.json'
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(report_path, 'w', encoding='utf-8') as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+    if logger:
+        line = summarize(report)
+        (logger.error if report['violations_total'] else logger.info)(line)
+    return report_path
 
 
 def save_completeness_report(completeness_data: Dict, output_dir: Path) -> Path:
@@ -1361,6 +1593,13 @@ def print_summary(
     else:
         print(f"  ✗ {len(file_organizer.validation_failed)} series failed validation")
         print("    See log file for details")
+
+    rejected = getattr(file_organizer, 'rejected_files', [])
+    if not rejected:
+        print("  ✓ Все входные файлы прошли проверку корректности DICOM")
+    else:
+        print(f"  ✗ Отклонено файлов как некорректные: {len(rejected)}")
+        print("    Подробности: 01_validation_errors.json")
 
     print("\n⚡ Performance:")
     print(f"  • Total time: {total_time:.1f}s")
@@ -1495,6 +1734,7 @@ def _process_one_patient_core(
     files_before = file_organizer.files_copied
     metadata_before = file_organizer.metadata_saved
     val_failed_before = len(file_organizer.validation_failed)
+    rejected_before = len(file_organizer.rejected_files)
 
     # Group by date into sessions
     sessions = grouper.group_by_date(series_list)
@@ -1567,6 +1807,7 @@ def _process_one_patient_core(
     patient_data['files_copied'] = file_organizer.files_copied - files_before
     patient_data['metadata_saved'] = file_organizer.metadata_saved - metadata_before
     patient_data['validation_failed'] = list(file_organizer.validation_failed[val_failed_before:])
+    patient_data['rejected_files'] = list(file_organizer.rejected_files[rejected_before:])
 
     return patient_data
 
@@ -1599,15 +1840,11 @@ def process_single_patient(
     """
     original_patient_id = patient_dir.name
 
-    # Setup logging for this process
-    logger = logging.getLogger(f'patient_{original_patient_id}')
+    # A child of the stage logger with no handler of its own: its lines reach
+    # the stage log file. It used to have its own StreamHandler and wrote to
+    # stderr only, so per-patient detail never reached the log (KI-032).
+    logger = logging.getLogger(f'reorganize_folders.patient_{original_patient_id}')
     logger.setLevel(log_level)
-    if not logger.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-        ))
-        logger.addHandler(handler)
 
     try:
         new_patient_id = patient_mapping[original_patient_id]
@@ -1624,7 +1861,8 @@ def process_single_patient(
 
         # Initialize fresh components for this process
         scoring_config = load_series_scoring_config()
-        modality_detector = ModalityDetector(logger, scoring_config=scoring_config)
+        modality_detector = ModalityDetector(
+            logger, scoring_config=scoring_config, lesion_type=lesion_type)
         scanner = DatasetScanner(logger)
         grouper = SessionGrouper(logger)
         deduplicator = SeriesDeduplicator(logger, scoring_config=scoring_config)
@@ -1636,6 +1874,7 @@ def process_single_patient(
         file_organizer = FileOrganizer(
             output_dir, logger, dry_run=dry_run,
             metadata_extractor=_metadata_extractor, metadata_dir=metadata_dir,
+            allowed_dicom_modalities=_acceptable_dicom_modalities(lesion_type),
         )
 
         logger.info(f"Processing {original_patient_id} -> {new_patient_id}")
@@ -1833,7 +2072,8 @@ def run_sequential(
     """
     # Initialize components
     scoring_config = load_series_scoring_config()
-    modality_detector = ModalityDetector(logger, scoring_config=scoring_config)
+    modality_detector = ModalityDetector(
+        logger, scoring_config=scoring_config, lesion_type=lesion_type)
     # Use provided id_mapper or create new one
     if id_mapper is None:
         id_mapper = IDMapper()
@@ -1848,7 +2088,8 @@ def run_sequential(
     
     file_organizer = FileOrganizer(
         output_dir, logger, dry_run=dry_run,
-        metadata_extractor=_metadata_extractor, metadata_dir=metadata_dir
+        metadata_extractor=_metadata_extractor, metadata_dir=metadata_dir,
+        allowed_dicom_modalities=_acceptable_dicom_modalities(lesion_type),
     )
 
     # Initialize mapping data - load existing or create new
@@ -1921,6 +2162,7 @@ def run_sequential(
         patient_data.pop('files_copied', None)
         patient_data.pop('metadata_saved', None)
         patient_data.pop('validation_failed', None)
+        patient_data.pop('rejected_files', None)
 
         mapping_data['patients'][new_patient_id] = patient_data
         patients_processed_this_run += 1
@@ -2033,7 +2275,9 @@ def run_parallel(
         input_dir=input_dir,
         output_dir=output_dir,
         patient_mapping=patient_mapping,
-        log_level=logging.WARNING,
+        # INFO: one 'Processing'/'Completed' pair per patient in the stage log,
+        # tagged with the worker's process name (KI-032).
+        log_level=logging.INFO,
         force=force,
         dry_run=dry_run,
         tags_config=tags_config,
@@ -2050,7 +2294,9 @@ def run_parallel(
     counters = {"successful": 0, "skipped": 0, "failed": 0}
     failed_patients: List[Tuple[str, str]] = []  # (original_id, reason)
 
-    with mp.Pool(processes=workers) as pool:
+    from utils.stage_logging import worker_initargs, worker_initializer
+    with mp.Pool(processes=workers, initializer=worker_initializer,
+                 initargs=worker_initargs()) as pool:
         for pr in pool.imap_unordered(process_func, patient_dirs):
             results.append(pr)
             status = pr.get("status", "failed")
@@ -2078,6 +2324,7 @@ def run_parallel(
     total_files_copied = 0
     total_metadata_saved = 0
     all_validation_failed: List[str] = []
+    all_rejected_files: List[Dict] = []
 
     for pr in results:
         if pr.get("status") != "ok":
@@ -2091,23 +2338,28 @@ def run_parallel(
         files_copied = patient_data.pop('files_copied', 0)
         metadata_saved = patient_data.pop('metadata_saved', 0)
         validation_failed = patient_data.pop('validation_failed', [])
+        rejected_files = patient_data.pop('rejected_files', [])
 
         total_duplicates_removed += duplicates
         total_files_copied += files_copied
         total_metadata_saved += metadata_saved
         all_validation_failed.extend(validation_failed)
+        all_rejected_files.extend(rejected_files)
 
         mapping_data['patients'][new_patient_id] = patient_data
 
     # Create a mock FileOrganizer for stats (parallel doesn't use single organizer)
     class FileOrganizerStats:
-        def __init__(self, files_copied, validation_failed, metadata_saved):
+        def __init__(self, files_copied, validation_failed, metadata_saved,
+                     rejected_files):
             self.files_copied = files_copied
             self.validation_failed = validation_failed
             self.metadata_saved = metadata_saved
+            self.rejected_files = rejected_files
 
     file_organizer = FileOrganizerStats(
-        total_files_copied, all_validation_failed, total_metadata_saved
+        total_files_copied, all_validation_failed, total_metadata_saved,
+        all_rejected_files
     )
 
     run_counters = {**counters, "failed_patients": failed_patients}
@@ -2214,9 +2466,19 @@ def main():
         '--lesion-type',
         type=str,
         default='glioblastoma',
-        choices=['glioblastoma', 'multiple_sclerosis'],
-        help='Lesion type — affects which modalities are considered required '
-             '(glio: T1+T1c+T2+FLAIR; MS: T1+T2+FLAIR).'
+        choices=known_lesion_types(),
+        help='Lesion type from configs/lesion_types.yaml. It decides which '
+             'modalities are required and which stages run.'
+    )
+    parser.add_argument(
+        '--numbering-scope',
+        type=str,
+        default=None,
+        help='BIDS numbering space (utils.bids_allocator): "ds:<id>" for a '
+             'Kappa dataset, "local:<lesion_type>"/"pending:<run_id>" '
+             'otherwise. Set by the web backend (backend/numbering.py) at '
+             'run start. Omitted for a bare CLI run, which falls back to '
+             'lesion_type-scoped numbering.'
     )
 
     args = parser.parse_args()
@@ -2288,11 +2550,12 @@ def main():
     # = per Kappa dataset). The legacy per-run json restore is bypassed in this
     # mode — restoring it would re-seed the in-memory cache and shadow the DB.
     if args.lesion_type:
-        id_mapper = IDMapper(lesion_type=args.lesion_type)
-        from utils.bids_allocator import get_allocations
-        already = get_allocations(args.lesion_type)
+        id_mapper = IDMapper(lesion_type=args.lesion_type, scope=args.numbering_scope)
+        from utils.bids_allocator import get_allocations, local_scope
+        scope = args.numbering_scope or local_scope(args.lesion_type)
+        already = get_allocations(scope)
         logger.info(
-            f"BIDS allocator (lesion_type={args.lesion_type}): "
+            f"BIDS allocator (scope={scope}): "
             f"{len(already)} patient(s) already allocated; new patients continue "
             f"from the next free number")
     else:
@@ -2380,6 +2643,15 @@ def main():
 
         logger.info("Saving completeness report...")
         save_completeness_report(completeness_data, args.output_dir)
+
+        # Refused input files (acceptance protocol, table 19). Written even
+        # when empty: that states the check ran and found nothing.
+        logger.info("Saving input validation report...")
+        save_validation_errors_report(
+            list(getattr(file_organizer, 'rejected_files', [])), args.output_dir)
+
+        logger.info("Checking de-identification of the formed study...")
+        save_deidentification_report(args.output_dir, logger)
 
     # Save benchmark metrics
     if args.benchmark and performance_metrics:

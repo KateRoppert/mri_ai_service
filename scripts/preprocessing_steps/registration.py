@@ -14,6 +14,15 @@ from typing import Tuple, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
+# _SINGLE_PRECISION_NOTE: ants.apply_transforms defaults to double: it
+# clones fixed and moving to double and allocates the output as another clone
+# of moving, all at the moving image's size. On a 3D 0.35 mm original
+# (231 Mvox) that was a +5.6 GB transient, the largest stage-05 peak once N4
+# ran on a 1 mm copy (and the same for stage 07, where the native image is
+# the fixed one). Float halves it; measured difference ~1e-5 of the intensity
+# range (2026-10-12, SibBMS ses-005 t2fl).
+
+
 def load_ants_image(path: Path):
     """
     Load image with ANTsPy (compatible with different versions).
@@ -110,10 +119,18 @@ def register_to_atlas(
     convergence_window_size: int = 10,
     smoothing_sigmas: list = [3, 2, 1, 0],
     shrink_factors: list = [8, 4, 2, 1],
-    use_histogram_matching: bool = True
+    use_histogram_matching: bool = True,
+    moving_override: Optional[Path] = None,
+    atlas_override: Optional[Path] = None,
+    random_seed: Optional[int] = None,
 ) -> dict:
     """
     Register moving image to atlas using ANTsPy.
+
+    Skull stripping before registration (KI-062 experiment): pass the
+    stripped brain as `moving_override` and the brain template as
+    `atlas_override`; the transform is computed brain-to-brain. With the
+    defaults (None) the call is exactly today's skull-on registration.
     
     Args:
         moving_path: Path to moving image (will be registered to atlas)
@@ -141,8 +158,9 @@ def register_to_atlas(
         logger.info(f"Registering {moving_path.name} to atlas")
         
         # Load images with ANTs
-        fixed = load_ants_image(str(atlas_path))
-        moving = load_ants_image(str(moving_path))
+        fixed = load_ants_image(str(atlas_override or atlas_path))
+        moving = load_ants_image(str(moving_override or moving_path))
+        extra = {} if random_seed is None else {"random_seed": int(random_seed)}
         
         logger.debug(f"Fixed (atlas) shape: {fixed.shape}, spacing: {fixed.spacing}")
         logger.debug(f"Moving image shape: {moving.shape}, spacing: {moving.spacing}")
@@ -165,7 +183,8 @@ def register_to_atlas(
             aff_iterations=(number_of_iterations,) * len(shrink_factors),
             aff_shrink_factors=tuple(shrink_factors),
             aff_smoothing_sigmas=tuple(smoothing_sigmas),
-            verbose=False
+            verbose=False,
+            **extra,
         )
         
         # Get registered image
@@ -268,7 +287,8 @@ def apply_transform(
             moving=moving,
             transformlist=[str(transform_path)],
             interpolator=ants_interpolator,
-            whichtoinvert=[False]
+            whichtoinvert=[False],
+            singleprecision=True,  # see _SINGLE_PRECISION_NOTE
         )
         
         # Create output directory
@@ -291,33 +311,114 @@ def apply_transform(
         }
 
 
+def registration_spacing(spacing, max_mm: float) -> Tuple[float, ...]:
+    """Spacing to register at: each axis coarsened to `max_mm`, never refined."""
+    return tuple(max(float(s), float(max_mm)) for s in spacing)
+
+
+def _downsample_for_registration(img, max_mm: float):
+    """A <=`max_mm` copy of `img` for computing a transform, or `img` itself
+    when no axis is finer than that. Only the fine axes are coarsened: a 2D
+    scan with 0.47 mm in-plane and 5 mm slices registers at 1 x 1 x 5 mm.
+
+    Why: SibBMS P000067 ses-005/006 are 3D 0.35 mm (t1 231 Mvox, t2fl up to
+    186 Mvox); registering them at native resolution needed >9.2 GB and the
+    stage-05 worker was OOM-killed. A rigid transform is in mm, and every
+    stage-05 output is resampled onto the 1 mm atlas grid, so the transform
+    found on the copy applies unchanged to the original.
+    """
+    target = registration_spacing(img.spacing, max_mm)
+    if all(abs(t - s) < 1e-6 for t, s in zip(target, img.spacing)):
+        return img
+    # interp_type 0 = linear
+    return ants.resample_image(img, target, use_voxels=False, interp_type=0)
+
+
+def resolve_brain_template(atlas_path: Path) -> Path:
+    """The skull-stripped version of the atlas: `<name>_brain.nii.gz` next to
+    it, else FSL's `data/standard` copy (MNI152 ships there), else an error."""
+    import os
+    atlas_path = Path(atlas_path)
+    stem = atlas_path.name
+    for ext in (".nii.gz", ".nii"):
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    name = f"{stem}_brain.nii.gz"
+    candidates = [atlas_path.with_name(name)]
+    fsl = os.environ.get("FSLDIR")
+    if fsl:
+        candidates.append(Path(fsl) / "data" / "standard" / name)
+    for c in candidates:
+        if c.exists():
+            return c
+    raise FileNotFoundError(
+        f"Brain template {name} not found (looked in: "
+        + ", ".join(str(c.parent) for c in candidates)
+        + "). Needed for skull_stripping.position: before_registration."
+    )
+
+
+def warp_mask_to_atlas(native_mask: Path, atlas_path: Path, transform_path: Path,
+                       output_path: Path) -> Path:
+    """Carry a native-space binary brain mask onto the atlas grid with the
+    reference's atlas transform.
+
+    Linear interpolation + 0.5 threshold, not nearest neighbour: a mask made
+    on 6 mm 2D slices, carried voxel-by-voxel, comes out as slice-thick stair
+    steps in atlas space (seen on SibBMS P000067 ses-001, 2026-10-07). The
+    threshold keeps it binary with a smooth edge."""
+    atlas = load_ants_image(str(atlas_path))
+    mask = load_ants_image(str(native_mask))
+    warped = ants.apply_transforms(fixed=atlas, moving=mask,
+                                   transformlist=[str(transform_path)],
+                                   interpolator="linear")
+    warped = warped.new_image_like((warped.numpy() > 0.5).astype("float32"))
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    save_ants_image(warped, str(output_path))
+    return Path(output_path)
+
+
 def register_modalities(
     reference_path: Path,
     moving_path: Path,
     output_path: Path,
     transform_path: Path,
-    registration_type: str = "Rigid"
+    registration_type: str = "Rigid",
+    max_registration_spacing_mm: float = 1.0,
 ) -> dict:
     """
     Register one modality to another (e.g., T1 to T1c).
-    
+
     Args:
         reference_path: Path to reference (fixed) image
         moving_path: Path to moving image
         output_path: Path to save registered image
         transform_path: Path to save transformation
         registration_type: Type of registration (default: "Rigid")
-    
+        max_registration_spacing_mm: images finer than this are registered
+            on copies resampled to it (see _downsample_for_registration)
+
     Returns:
         dict: Information about the registration
     """
     try:
         logger.info(f"Registering {moving_path.name} to {reference_path.name}")
-        
-        # Load images
-        fixed = load_ants_image(str(reference_path))
-        moving = load_ants_image(str(moving_path))
-        
+
+        # Load images; register on <=1 mm copies when finer than that
+        fixed_full = load_ants_image(str(reference_path))
+        moving_full = load_ants_image(str(moving_path))
+        fixed = _downsample_for_registration(fixed_full, max_registration_spacing_mm)
+        moving = _downsample_for_registration(moving_full, max_registration_spacing_mm)
+        if fixed is not fixed_full or moving is not moving_full:
+            logger.info(
+                "  Registering on %.1f mm copies: fixed %s -> %s, moving %s -> %s",
+                max_registration_spacing_mm,
+                fixed_full.shape, fixed.shape, moving_full.shape, moving.shape,
+            )
+        # Only the copies are needed from here on
+        del fixed_full, moving_full
+
         # Perform registration
         registration_result = ants.registration(
             fixed=fixed,
@@ -358,6 +459,43 @@ def register_modalities(
         }
 
 
+#: Умолчание для обеих регистраций, сохраняющее прежнее поведение.
+_DEFAULT_REGISTRATION_TYPE = "Rigid"
+
+
+def atlas_registration_type(params: dict) -> str:
+    """Тип регистрации ОПОРНОЙ МОДАЛЬНОСТИ К ШАБЛОНУ.
+
+    Разные люди, разные головы: мозг пациента занимает 67-89% объёма MNI152
+    (замерено на пяти наших субъектах), а `Rigid` масштаб не правит вовсе.
+    Отсюда систематический промах ленты коры на 3-10 мм при её собственной
+    толщине 2-4 мм — атлас стоит не на коре. `Affine` поднимает согласие с
+    шаблоном с 0.79-0.85 до 0.95 и стоит две секунды на субъекта.
+
+    Ключ `atlas_registration_type` задаётся отдельно от межмодального
+    намеренно — см. `modality_registration_type`. Без него берётся общий
+    `registration_type`, то есть прежнее поведение.
+    """
+    return params.get("atlas_registration_type",
+                      params.get("registration_type", _DEFAULT_REGISTRATION_TYPE))
+
+
+def modality_registration_type(params: dict) -> str:
+    """Тип регистрации ОСТАЛЬНЫХ МОДАЛЬНОСТЕЙ К ОПОРНОЙ.
+
+    Один человек, одна сессия, одна и та же голова: между сериями только
+    движение, и масштабу с сдвигом здесь взяться неоткуда. Разрешив их, мы
+    позволим растянуть одну модальность относительно другой — а сегментация
+    принимает модальности стопкой и держится на их взаимном соответствии.
+
+    Поэтому ключ свой: включение `Affine` к шаблону НЕ должно молча делать
+    аффинной и эту регистрацию. До разделения обе читали один
+    `registration_type`.
+    """
+    return params.get("modality_registration_type",
+                      params.get("registration_type", _DEFAULT_REGISTRATION_TYPE))
+
+
 def process_subject_registration(
     subject_dir: Path,
     output_dir: Path,
@@ -365,10 +503,17 @@ def process_subject_registration(
     atlas_path: Path,
     modalities: list,
     params: dict,
-    bias_corrected_dir: Path = None
+    bias_corrected_dir: Path = None,
+    atlas_registration_overrides: Optional[dict] = None,
 ) -> dict:
     """
     Process all modalities for a subject (registration step).
+
+    atlas_registration_overrides (skull stripping before registration,
+    KI-062 experiment): {"moving_override", "atlas_override", "random_seed"}
+    for the reference -> atlas registration. The registered reference is then
+    always rebuilt from the original image, because the registration itself
+    ran on the stripped brain.
     
     Workflow (following UPENN-GBM protocol):
     1. Register T1c (bias-corrected) to atlas
@@ -429,13 +574,14 @@ def process_subject_registration(
         atlas_path=atlas_path,
         output_path=ref_output,
         transform_path=ref_transform,
-        registration_type=params.get("registration_type", "Rigid"),
+        registration_type=atlas_registration_type(params),
         output_resolution=params.get("output_resolution", [1.0, 1.0, 1.0]),
         metric=params.get("metric", "MI"),
         number_of_iterations=params.get("number_of_iterations", 1000),
         smoothing_sigmas=params.get("smoothing_sigmas", [3, 2, 1, 0]),
         shrink_factors=params.get("shrink_factors", [8, 4, 2, 1]),
-        use_histogram_matching=params.get("use_histogram_matching", True)
+        use_histogram_matching=params.get("use_histogram_matching", True),
+        **(atlas_registration_overrides or {}),
     )
     
     results[reference_modality] = ref_result
@@ -470,7 +616,8 @@ def process_subject_registration(
             moving_path=modal_file,
             output_path=modal_output_temp,
             transform_path=modal_transform,
-            registration_type=params.get("registration_type", "Rigid")
+            registration_type=modality_registration_type(params),
+            max_registration_spacing_mm=params.get("max_registration_spacing_mm", 1.0),
         )
         
         if not modal_result["success"]:
@@ -503,7 +650,8 @@ def process_subject_registration(
                 str(modal_transform)     # Applied FIRST: modality → T1c
             ],
             interpolator="linear",
-            whichtoinvert=[False, False]  # Don't invert any transforms
+            whichtoinvert=[False, False],  # Don't invert any transforms
+            singleprecision=True,  # see _SINGLE_PRECISION_NOTE
         )
 
         # Save final result
@@ -523,7 +671,7 @@ def process_subject_registration(
         }
     
     # Also apply reference transformation to original (non-bias-corrected) reference image
-    if bias_corrected_dir is not None:
+    if bias_corrected_dir is not None or atlas_registration_overrides:
         logger.info(f"Applying transform to original {reference_modality}")
         original_ref = subject_dir / ref_pattern
         apply_transform(
@@ -583,7 +731,8 @@ def inverse_transform_mask(
             moving=mask_img,
             transformlist=reversed_transforms,
             interpolator="nearestNeighbor",
-            whichtoinvert=invert_flags
+            whichtoinvert=invert_flags,
+            singleprecision=True,  # see _SINGLE_PRECISION_NOTE; labels stay exact
         )
         
         # Save result

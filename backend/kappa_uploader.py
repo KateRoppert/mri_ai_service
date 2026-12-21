@@ -13,16 +13,57 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from kappa_client import (
-    create_dataset,
     get_dataset_entities,
     list_user_datasets,
     update_entity_status,
     upload_entity,
 )
-from kappa_dataset_mapping import get_dataset_id, set_dataset_id
+import session_identity
+from kappa_dataset_mapping import get_dataset_id
 from preprocessing_version import compute_preprocessing_id
+from utils.config_loader import load_lesion_type_config
 
 logger = logging.getLogger(__name__)
+
+# Same fallback as pipeline_manager when lesion_types.yaml has no entry.
+_DEFAULT_REQUIRED_MODALITIES = ["t1", "t1c", "t2", "t2fl"]
+
+
+def session_file_paths(session_data: Dict[str, Any]) -> List[Path]:
+    """The files that make up one session's Kappa entity.
+
+    Both the upload and the replacement need this set. Keeping one
+    definition is what stops them drifting apart — a report added to the
+    entity has to reach a replaced entity too.
+
+    The native-space mask is deliberately excluded: it lives in the
+    patient's own geometry and is not part of what the dataset holds.
+    """
+    paths = list(session_data["preprocessed"])
+    paths.extend(m for m in session_data["masks"] if "_native_" not in m.name)
+    if session_data.get("lesion_labels_mask"):
+        paths.append(session_data["lesion_labels_mask"])
+    return paths
+
+
+def _entity_info(entity: Dict[str, Any]) -> Dict[str, Any]:
+    info = entity.get("dsEntityInfo") or {}
+    if isinstance(info, str):
+        try:
+            info = json.loads(info)
+        except ValueError:
+            info = {}
+    return info if isinstance(info, dict) else {}
+
+
+class KappaUnavailable(Exception):
+    """The dataset listing could not be read (KI-069).
+
+    Every duplicate and name-clash check reads that listing; treating a failed
+    read as an empty dataset switched them off — attempts re-POSTed delivered
+    sessions (dataset 353: 29 entities for 13 names), or flagged them all as
+    name clashes. A failed read ends the attempt as a network failure instead.
+    """
 
 
 class KappaUploader:
@@ -40,6 +81,9 @@ class KappaUploader:
         user_type_id: int,
         lesion_type: str,
         preprocessing_config_path: str,
+        dataset_id: Optional[int] = None,
+        superseding_sessions=frozenset(),
+        preprocessing_id: Optional[str] = None,
     ):
         self.run_id = run_id
         self.output_path = Path(output_path)
@@ -48,9 +92,25 @@ class KappaUploader:
         self.user_type_id = user_type_id
         self.lesion_type = lesion_type
         self.preprocessing_config_path = preprocessing_config_path
+        # Fixed by backend/numbering.py at run start, when the run has a Kappa
+        # session. None for CLI runs, and for runs started before this existed.
+        self.dataset_id = dataset_id
 
-        # Вычисляем preprocessing_id
-        self.preprocessing_id = compute_preprocessing_id(preprocessing_config_path)
+        # Sessions rebuilt from a corrected modality set. They hash the same
+        # as what Kappa holds (study_hash covers the DICOM study, not the
+        # images), so without this they would pass as duplicates and the
+        # correction would never arrive.
+        self.superseding_sessions = set(superseding_sessions or ())
+
+        # Pinned at run start (backend/numbering.py) and read off the run row
+        # by both build sites. Recomputed from the file ONLY when the run
+        # predates that column: the path points at the LIVE config, and a
+        # deferred delivery can run days or months after the processing it
+        # labels (KI-085). Same shape of fallback as dataset_id above.
+        self.preprocessing_id = (
+            preprocessing_id
+            or compute_preprocessing_id(preprocessing_config_path)
+        )
         logger.info(
             "KappaUploader: run=%s, lesion=%s, prep_id=%s",
             run_id, lesion_type, self.preprocessing_id,
@@ -66,22 +126,141 @@ class KappaUploader:
         if dataset_id is None:
             return {"error": "Failed to resolve dataset_id"}
 
-        # 2. Находим все сессии
+        # Numbers issued while Kappa was unreachable (pending:<run_id>) belong
+        # to this dataset now that it exists — move them before anything else
+        # touches the dataset, so a name-clash check below sees the true state.
+        self._bind_pending_scope(dataset_id)
+
+        # 2. Находим все сессии. Знаменатель — всё, что вышло из этапа 01, а
+        # загружается только готовое: сессия, потерянная на 05/06, не должна
+        # ни уехать в Kappa без маски, ни выпасть из счёта.
         sessions = self._discover_sessions()
-        if not sessions:
+        universe = self._session_universe(sessions)
+        if not universe:
             logger.warning("No sessions found in %s", self.output_path)
             return {"uploaded": 0, "sessions": []}
 
-        # 3. Проверяем дубликаты
-        existing_hashes = await self._get_existing_study_hashes(dataset_id)
-
-        # 4. Загружаем каждую сессию
         results = []
+        ready_sessions: Dict[str, Dict[str, Any]] = {}
+        for session_key in universe:
+            ready, reason = self._readiness(session_key, sessions.get(session_key))
+            if ready:
+                ready_sessions[session_key] = sessions[session_key]
+                continue
+            logger.warning("Not uploading %s: %s", session_key, reason)
+            results.append({
+                "session": session_key,
+                "success": False,
+                "error": "not_processed",
+                "message": reason,
+            })
+        sessions = ready_sessions
+
+        if not sessions:
+            return {
+                "dataset_id": dataset_id,
+                "uploaded": 0,
+                "total": len(universe),
+                "sessions": results,
+            }
+
+        # 3. Проверяем дубликаты. Hashes and names come from one listing per
+        # attempt, so they cannot disagree; without a listing nothing is
+        # decided (KI-069).
+        self._attempt_entities = None
+        try:
+            existing_hashes = await self._get_existing_study_hashes(dataset_id)
+            # Same sub-NNN, different study: two machines numbered into this
+            # dataset independently while both were offline. Cannot renumber —
+            # the id is already in the file names — so refuse loudly instead of
+            # silently pairing a number with the wrong patient's files.
+            existing_names = await self._get_existing_entity_names(dataset_id)
+        except KappaUnavailable:
+            logger.warning(
+                "Dataset %d listing unavailable — nothing uploaded, the "
+                "attempt is retried (run=%s)", dataset_id, self.run_id,
+            )
+            return {
+                "dataset_id": dataset_id,
+                "error": "entities_unavailable",
+                "uploaded": 0,
+                "total": len(universe),
+                "sessions": results,
+            }
+
+        # 4. Загружаем каждую готовую сессию
         for session_key, session_data in sessions.items():
+            self._reconciled_name = None
             # Вычисляем study_hash для дедупликации
             study_hash = self._compute_study_hash(session_data)
 
+            if session_key in existing_names and study_hash not in existing_hashes:
+                logger.warning(
+                    "Name clash in dataset %d: %s already exists with a "
+                    "different study — numbers were issued twice for this "
+                    "dataset", dataset_id, session_key,
+                )
+                results.append({
+                    "session": session_key,
+                    "success": False,
+                    "error": "name_clash",
+                    "message": (
+                        f"В датасете уже есть {session_key} с другими данными "
+                        f"— номер выдан дважды, загрузка пропущена"
+                    ),
+                })
+                continue
+
+            if (study_hash and study_hash in existing_hashes
+                    and session_key in self.superseding_sessions):
+                logger.warning(
+                    "Session %s supersedes what dataset %d holds — needs a "
+                    "human decision, not a silent skip", session_key, dataset_id,
+                )
+                results.append({
+                    "session": session_key,
+                    "success": False,
+                    "error": "supersedes",
+                    "message": (
+                        f"{session_key} пересчитан с исправленным набором "
+                        f"модальностей — в Kappa лежит прежняя версия"
+                    ),
+                })
+                continue
+
             if study_hash and study_hash in existing_hashes:
+                # KI-035: the entity may predate _readiness and lack a
+                # modality and the mask. A complete rerun completes it
+                # instead of passing as a duplicate.
+                entity, state = self._entity_completeness(study_hash)
+                if state in ("incomplete", "incomplete_expert") \
+                        and entity.get("dsEntityName") != session_key:
+                    # Files carry the local name; written into an entity
+                    # named otherwise, it would look incomplete again on
+                    # every attempt and be rewritten forever.
+                    state = "incomplete_expert"
+                if state == "incomplete":
+                    results.append(await self._complete_entity(
+                        dataset_id, session_key, session_data, entity))
+                    continue
+                if state == "incomplete_expert":
+                    logger.warning(
+                        "Session %s would complete entity %s, which carries an "
+                        "expert mask — needs a human decision",
+                        session_key, entity.get("dsEntityId"),
+                    )
+                    results.append({
+                        "session": session_key,
+                        "success": False,
+                        "error": "supersedes",
+                        "message": (
+                            f"В Kappa лежит неполная версия {session_key} с "
+                            f"экспертной маской — дополнение заменит снимки, "
+                            f"на которых она нарисована"
+                        ),
+                    })
+                    continue
+
                 logger.warning(
                     "Duplicate detected, skipping upload: %s (study_hash=%s already in dataset %d)",
                     session_key, study_hash, dataset_id,
@@ -96,16 +275,21 @@ class KappaUploader:
                     attempts=1,
                 )
 
+                actual = getattr(self, "_reconciled_name", None) or session_key
                 results.append({
                     "session": session_key,
+                    "kappa_name": actual,
                     "success": bool(reconciled_id),
                     "skipped_upload": True,
                     "reconciled": bool(reconciled_id),
                     "entity_id": reconciled_id,
                     "error": None if reconciled_id else "duplicate",
                     "message": (
-                        f"Сессия {session_key} уже в датасете; локальная запись "
-                        f"{'восстановлена' if reconciled_id else 'не найдена'}"
+                        (f"Эти данные уже в датасете под именем {actual}"
+                         if actual != session_key
+                         else f"Сессия {session_key} уже в датасете")
+                        + f"; локальная запись "
+                        + f"{'восстановлена' if reconciled_id else 'не найдена'}"
                     ),
                 })
                 continue
@@ -119,58 +303,43 @@ class KappaUploader:
         uploaded = sum(1 for r in results if r.get("success"))
         logger.info(
             "Upload complete: %d/%d sessions, run=%s",
-            uploaded, len(results), self.run_id,
+            uploaded, len(universe), self.run_id,
         )
 
         return {
             "dataset_id": dataset_id,
             "uploaded": uploaded,
-            "total": len(results),
+            "total": len(universe),
             "sessions": results,
         }
 
     async def _resolve_dataset_id(self) -> Optional[int]:
-        """Получить dataset_id из маппинга или создать новый."""
-        dataset_id = get_dataset_id(self.lesion_type, self.preprocessing_id)
+        """Dataset this run uploads to.
 
-        if dataset_id is not None:
-            logger.info(
-                "Using existing dataset: lesion=%s, prep=%s, id=%d",
-                self.lesion_type, self.preprocessing_id, dataset_id,
-            )
-            return dataset_id
+        Prefers the one fixed at run start (backend/numbering.py) — resolving
+        again here could pick a different dataset if `current` moved in
+        configs/kappa_datasets.yaml while the run was in flight, splitting
+        numbering and upload across two datasets. Falls back to resolving now
+        for runs started before dataset_id existed, and for CLI/legacy paths.
+        """
+        if self.dataset_id is not None:
+            return self.dataset_id
 
         # Warn if Kappa already has an empty dataset for this lesion_type —
         # that usually means an operator created one manually and forgot to
         # register it in kappa_datasets.yaml (KI-015 operational footgun).
-        await self._warn_if_empty_dataset_exists()
+        # Only worth checking when we are about to create one ourselves.
+        if get_dataset_id(self.user_id, self.lesion_type, self.preprocessing_id) is None:
+            await self._warn_if_empty_dataset_exists()
 
-        # Создаём новый датасет в Каппе
-        logger.info(
-            "Creating new dataset: lesion=%s, prep=%s",
-            self.lesion_type, self.preprocessing_id,
-        )
-        short_id = self.preprocessing_id[:8]
-        dataset_name = f"{self.lesion_type}_{short_id}"
-
-        new_id = await create_dataset(
+        from kappa_dataset_resolver import resolve_or_create
+        return await resolve_or_create(
             token=self.token,
             user_id=self.user_id,
             user_type_id=self.user_type_id,
-            dataset_name=dataset_name,
-            dataset_short_info=(
-                f"Lesion: {self.lesion_type}, "
-                f"Preprocessing: {self.preprocessing_id}"
-            ),
-            dataset_type=1,  # Image dataset
-            dataset_tags=f"mri,{self.lesion_type},segmentation",
+            lesion_type=self.lesion_type,
+            preprocessing_id=self.preprocessing_id,
         )
-
-        if new_id is not None:
-            set_dataset_id(self.lesion_type, self.preprocessing_id, new_id)
-            logger.info("New dataset created: id=%d", new_id)
-
-        return new_id
 
     async def _warn_if_empty_dataset_exists(self) -> None:
         """
@@ -314,6 +483,58 @@ class KappaUploader:
 
         return sessions
 
+    def _session_universe(self, discovered: Dict[str, Dict[str, Any]]) -> List[str]:
+        """Every session this run was supposed to deliver, sorted.
+
+        That is every complete session stage 01 produced
+        (bids_organized/sub-*/ses-*), plus anything found downstream (layouts
+        without bids_organized/, e.g. old or CLI runs). bids_organized/
+        _incomplete/ is left out: those sessions wait in the doctor's
+        incomplete-patients queue and never entered processing.
+        """
+        keys = set(discovered)
+        bids_dir = self.output_path / "bids_organized"
+        if bids_dir.is_dir():
+            for sub in bids_dir.glob("sub-*"):
+                if not sub.is_dir():
+                    continue
+                for ses in sub.glob("ses-*"):
+                    if ses.is_dir():
+                        keys.add(f"{sub.name}_{ses.name}")
+        return sorted(keys)
+
+    def _readiness(
+        self, session_key: str, session_data: Optional[Dict[str, Any]]
+    ) -> Tuple[bool, Optional[str]]:
+        """Is the session complete enough for Kappa, and if not, why not.
+
+        Complete = every required modality of the lesion type is preprocessed
+        and the main (atlas-space) segmentation mask exists. Checked by file
+        name only, so it costs no disk access.
+        """
+        preprocessed = (session_data or {}).get("preprocessed") or []
+        if not preprocessed:
+            return False, "нет данных после предобработки"
+
+        try:
+            required = load_lesion_type_config(self.lesion_type)["required_modalities"]
+        except KeyError:
+            required = _DEFAULT_REQUIRED_MODALITIES
+        names = {p.name for p in preprocessed}
+        missing = [m for m in required if f"{session_key}_{m}.nii.gz" not in names]
+        has_mask = any(
+            "_native_" not in m.name for m in (session_data.get("masks") or [])
+        )
+
+        if not missing and has_mask:
+            return True, None
+        parts = []
+        if missing:
+            parts.append(", ".join(missing))
+        if not has_mask:
+            parts.append("маски сегментации")
+        return False, "нет " + " и ".join(parts)
+
     def _extract_session_key(self, filepath: Path) -> Optional[str]:
         """Извлечь session_key (sub-XXX_ses-XXX) из пути или имени файла."""
         # Ищем в частях пути, ИСКЛЮЧАЯ имя файла (последний элемент)
@@ -342,50 +563,191 @@ class KappaUploader:
         return None
 
     def _compute_study_hash(self, session_data: Dict[str, Any]) -> Optional[str]:
-        """
-        Вычислить стабильный хэш сессии из DICOM-метаданных.
-        Используем PatientID + StudyInstanceUID.
-        """
-        metadata_dir = self.output_path / "metadata"
-        if not metadata_dir.exists():
-            return None
+        """Стабильный хэш сессии: sha256 от PatientID:StudyInstanceUID.
 
-        # Ищем JSON в metadata по той же структуре sub/ses
-        for prep_file in session_data.get("preprocessed", []):
-            session_key = self._extract_session_key(prep_file)
-            if not session_key:
+        Делегирует в session_identity: этот же хэш считает локальный
+        регистратор при завершении прогона, а register_patient апсертит по
+        нему. Две реализации разошлись бы молча и раздвоили каждую сессию в
+        реестре.
+        """
+        return session_identity.study_hash(
+            self.output_path, session_data.get("preprocessed", [])
+        )
+
+    def _bind_pending_scope(self, dataset_id: int) -> None:
+        """Move numbers issued under pending:<run_id> onto the real dataset.
+
+        A pending scope exists only when Kappa was unreachable (or the
+        mapping had nothing) at run start (backend/numbering.py); this binds
+        those numbers to whichever dataset upload_results() resolves, which
+        for a pending scope is always a dataset CREATED for this run — never
+        merged into one that already holds numbers, which could collide with
+        them. A no-op when nothing was pending (the common case: the scope
+        was already a real dataset at run start).
+        """
+        from utils.bids_allocator import dataset_scope, pending_scope, rebind_scope
+        moved = rebind_scope(pending_scope(self.run_id), dataset_scope(dataset_id),
+                             getattr(self, "_allocation_db", None))
+        if moved:
+            logger.info("Bound %d pending allocations of run %s to dataset %d",
+                        moved, self.run_id, dataset_id)
+
+    async def _get_existing_entity_names(self, dataset_id: int) -> set:
+        """Entity names already in the dataset (e.g. "sub-001_ses-001").
+
+        Used for the name-clash check: two machines can each number into this
+        dataset while both are offline, and would otherwise silently upload
+        two different patients under the same sub-NNN.
+        """
+        entities = await self._fetch_dataset_entities(dataset_id)
+        return {e.get("dsEntityName") for e in entities if e.get("dsEntityName")}
+
+    def _entity_completeness(self, study_hash: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """What Kappa holds for this study (KI-035), from this attempt's listing.
+
+        Returns (entity, state): "complete", "incomplete" (a required modality
+        or the AI mask is missing, no expert mask), "incomplete_expert", or
+        "unknown" when there is no listing or no file list — never rewrite an
+        entity on missing information.
+        """
+        entities = [
+            e for e in (getattr(self, "_attempt_entities", None) or [])
+            if _entity_info(e).get("study_hash") == study_hash
+        ]
+        if not entities:
+            return None, "unknown"
+        try:
+            required = load_lesion_type_config(self.lesion_type)["required_modalities"]
+        except KeyError:
+            required = _DEFAULT_REQUIRED_MODALITIES
+        from kappa_entity_files import EXPERT_MASK_RE
+
+        verdicts = []
+        for entity in entities:
+            files = entity.get("files")
+            if not isinstance(files, list):
+                verdicts.append((entity, "unknown"))
                 continue
-            sub, ses = session_key.split("_", 1)
-            modality = prep_file.stem.replace(".nii", "").split("_")[-1]
+            name = entity.get("dsEntityName") or ""
+            names = {f.get("fileName") or "" for f in files}
+            expert = any(EXPERT_MASK_RE.search(n) for n in names)
+            ai_mask = any("_segmask" in n and "_native_" not in n
+                          and not EXPERT_MASK_RE.search(n) for n in names)
+            complete = ai_mask and all(f"{name}_{m}.nii.gz" in names for m in required)
+            if complete:
+                verdicts.append((entity, "complete"))
+            else:
+                verdicts.append((entity, "incomplete_expert" if expert else "incomplete"))
+        # Any complete copy settles it; otherwise the most cautious verdict.
+        for wanted in ("complete", "unknown", "incomplete_expert", "incomplete"):
+            for entity, state in verdicts:
+                if state == wanted:
+                    return entity, state
+        return None, "unknown"
 
-            meta_pattern = metadata_dir / sub / ses / "anat" / modality
-            if meta_pattern.exists():
-                for meta_file in meta_pattern.glob("*.json"):
-                    try:
-                        with open(meta_file, "r") as f:
-                            meta = json.load(f)
-                        ident = meta.get("identification", {})
-                        patient_id = ident.get("PatientID", "")
-                        study_uid = ident.get("StudyInstanceUID", "")
-                        if patient_id and study_uid:
-                            raw = f"{patient_id}:{study_uid}"
-                            return hashlib.sha256(raw.encode()).hexdigest()[:16]
-                    except Exception as e:
-                        logger.warning("Failed to read metadata %s: %s", meta_file, e)
-                        continue
+    async def _complete_entity(
+        self, dataset_id: int, session_key: str,
+        session_data: Dict[str, Any], entity: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Make an incomplete entity hold this run's whole session (KI-035).
 
-        return None
+        Every file is replaced, not only the missing ones: the entity's images
+        come from an earlier run, and this run's mask belongs to this run's
+        images. Expert masks are never touched (replace_entity_contents).
+        No POST: the study is already in the dataset.
+        """
+        import kappa_entity_files
+
+        entity_id = entity.get("dsEntityId")
+        name = entity.get("dsEntityName") or session_key
+        files = session_file_paths(session_data)
+        logger.warning(
+            "Completing incomplete entity %s (%s) in dataset %d with %d files of %s",
+            entity_id, name, dataset_id, len(files), session_key,
+        )
+        try:
+            outcome = await kappa_entity_files.replace_entity_contents(
+                self.token, self.user_id, self.user_type_id,
+                dataset_id, entity_id, files,
+            )
+        except Exception as exc:  # noqa: BLE001 — reported, retried next attempt
+            logger.exception("Completing %s failed: %s", entity_id, exc)
+            outcome = {"failed": [type(exc).__name__], "delete_job": None}
+
+        if outcome.get("failed") or outcome.get("delete_job") == "failed":
+            return {
+                "session": session_key,
+                "kappa_name": name,
+                "success": False,
+                "error": "upload failed",
+                "entity_id": entity_id,
+                "message": (
+                    f"Не удалось дополнить {name}: "
+                    f"{', '.join(outcome.get('failed') or ['удаление устаревших файлов'])}"
+                ),
+            }
+
+        status = entity.get("dsEntityStatus")
+        if isinstance(status, int) and status < 3:
+            try:
+                await update_entity_status(
+                    token=self.token, user_id=self.user_id,
+                    user_type_id=self.user_type_id, dataset_id=dataset_id,
+                    entity_id=entity_id, status=3,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to set status after completing %s: %s",
+                               entity_id, exc)
+        # The description still lists the first upload's files and
+        # preprocessing; the files are the truth, but keep the two in step.
+        try:
+            info = {**_entity_info(entity),
+                    **self._build_entity_info(session_key, session_data)}
+            updated = await kappa_entity_files.update_entity_info(
+                self.token, self.user_id, self.user_type_id, dataset_id, entity_id,
+                info, remark=f"KI-035: completed by run {self.run_id[:8]}",
+            )
+        except Exception as exc:  # noqa: BLE001 — the files are already in place
+            logger.warning("Building/sending dsEntityInfo for %s failed: %s",
+                           entity_id, exc)
+            updated = False
+        if not updated:
+            logger.warning("Entity %s completed, but its dsEntityInfo was not updated",
+                           entity_id)
+        self._do_local_registration(name, session_data, entity_id, dataset_id)
+        return {
+            "session": session_key,
+            "kappa_name": name,
+            "success": True,
+            "completed": True,
+            "entity_id": entity_id,
+            "files": len(files),
+            "message": f"Неполная сущность {name} дополнена данными этого прогона",
+        }
+
+    async def _fetch_dataset_entities(self, dataset_id: int) -> list:
+        """The dataset listing, read once per upload attempt.
+
+        Raises KappaUnavailable when Kappa did not answer: an unread listing
+        is not an empty dataset (KI-069).
+        """
+        cached = getattr(self, "_attempt_entities", None)
+        if cached is not None:
+            return cached
+        import kappa_client
+
+        entities = await kappa_client.get_dataset_entities(
+            token=self.token, user_id=self.user_id,
+            user_type_id=self.user_type_id, dataset_id=dataset_id,
+        )
+        if entities is None:
+            raise KappaUnavailable(f"dataset {dataset_id} listing unavailable")
+        self._attempt_entities = entities
+        return entities
 
     async def _get_existing_study_hashes(self, dataset_id: int) -> set:
         """Получить множество study_hash уже загруженных сущностей."""
-        from kappa_client import get_dataset_entities
-
-        entities = await get_dataset_entities(
-            token=self.token,
-            user_id=self.user_id,
-            user_type_id=self.user_type_id,
-            dataset_id=dataset_id,
-        )
+        entities = await self._fetch_dataset_entities(dataset_id)
 
         if not entities:
             return set()
@@ -421,25 +783,17 @@ class KappaUploader:
     ) -> Dict[str, Any]:
         """Загрузить одну сессию как сущность."""
 
-        # Собираем файлы: preprocessed + основная маска
-        file_paths = list(session_data["preprocessed"])
-
-        # Добавляем только основную маску (без native)
-        main_masks = [
-            m for m in session_data["masks"]
-            if "_native_" not in m.name
-        ]
-        file_paths.extend(main_masks)
-
-        # Include the labeled lesion mask so validation hover works Kappa-only
-        if session_data.get("lesion_labels_mask"):
-            file_paths.append(session_data["lesion_labels_mask"])
+        # Собираем файлы: preprocessed + основная маска + labels.
+        # Правило одно для выгрузки и для замены — см. session_file_paths.
+        file_paths = session_file_paths(session_data)
 
         if not file_paths:
             return {"session": session_key, "success": False, "error": "no files"}
 
         # Формируем dsEntityInfo
         entity_info = self._build_entity_info(session_key, session_data)
+
+        from kappa_entity_files import file_category
 
         result = await upload_entity(
             token=self.token,
@@ -449,6 +803,7 @@ class KappaUploader:
             entity_name=session_key,
             file_paths=file_paths,
             entity_info=entity_info,
+            files_category={p.name: file_category(p.name) for p in file_paths},
         )
 
         entity_id = self._extract_entity_id(result) if result is not None else None
@@ -601,8 +956,21 @@ class KappaUploader:
                         except Exception as e:
                             logger.warning("Failed to set status on reconcile: %s", e)
 
+                    # Под каким именем сущность лежит в Kappa — то и есть
+                    # правда. Регистрация под локальным session_key плодила
+                    # в реестре второго «sub-001» для другого пациента:
+                    # ровно та двусмысленность, ради устранения которой
+                    # нумерация и делалась по датасетам.
+                    actual_name = entity.get("dsEntityName") or session_key
+                    if actual_name != session_key:
+                        logger.warning(
+                            "Session %s is in dataset %d under the name %s — "
+                            "registering it under the dataset's name",
+                            session_key, dataset_id, actual_name,
+                        )
+                    self._reconciled_name = actual_name
                     self._do_local_registration(
-                        session_key, session_data, entity_id, dataset_id
+                        actual_name, session_data, entity_id, dataset_id
                     )
                     return entity_id
 
@@ -610,6 +978,15 @@ class KappaUploader:
                 await asyncio.sleep(delay)
 
         return None
+
+    def _kappa_labels(self) -> List[str]:
+        """dsEntityInfo.labels for this lesion type (configs/lesion_types.yaml
+        kappa_labels, i.e. the segmentation service's mask classes)."""
+        try:
+            labels = load_lesion_type_config(self.lesion_type).get("kappa_labels")
+        except KeyError:
+            labels = None
+        return list(labels) if labels else [self.lesion_type]
 
     def _build_entity_info(
         self,
@@ -620,6 +997,8 @@ class KappaUploader:
 
         info: Dict[str, Any] = {
             "bids_id": session_key,
+            # Mask classes; Kappa refuses statuses 3 and 5 without them (KI-075).
+            "labels": self._kappa_labels(),
             "study_hash": self._compute_study_hash(session_data),
             "pipeline_run_id": self.run_id[:8],
             "lesion_type": self.lesion_type,
@@ -698,6 +1077,10 @@ class KappaUploader:
                         for lobe_id, lobe_data in lr.get("lobes", {}).items()
                     },
                 }
+                if lr.get("atlas_grid_checked") is True:
+                    info["lobar_report"]["atlas_grid_checked"] = True
+                if lr.get("lesion_basis") == "tumor_core":
+                    info["lobar_report"]["lesion_basis"] = "tumor_core"
             except Exception as e:
                 logger.warning("Failed to read lobar report: %s", e)
 
@@ -825,35 +1208,7 @@ class KappaUploader:
             logger.error("Failed to register patient: %s", e, exc_info=True)
 
     def _read_session_metadata(self, session_data: Dict[str, Any]) -> Dict[str, str]:
-        """Прочитать DICOM-метаданные сессии из папки metadata/."""
-        metadata_dir = self.output_path / "metadata"
-        if not metadata_dir.exists():
-            return {}
-
-        for prep_file in session_data.get("preprocessed", []):
-            session_key = self._extract_session_key(prep_file)
-            if not session_key:
-                continue
-            sub, ses = session_key.split("_", 1)
-            modality = prep_file.stem.replace(".nii", "").split("_")[-1]
-
-            meta_dir = metadata_dir / sub / ses / "anat" / modality
-            if meta_dir.exists():
-                for meta_file in meta_dir.glob("*.json"):
-                    try:
-                        with open(meta_file, "r") as f:
-                            meta = json.load(f)
-                        ident = meta.get("identification", {})
-                        # PatientName может быть списком символов
-                        patient_name = ident.get("PatientName", "")
-                        if isinstance(patient_name, list):
-                            patient_name = "".join(str(c) for c in patient_name)
-                        return {
-                            "PatientID": ident.get("PatientID", ""),
-                            "PatientName": patient_name,
-                            "StudyDate": ident.get("StudyDate", ""),
-                            "StudyInstanceUID": ident.get("StudyInstanceUID", ""),
-                        }
-                    except Exception:
-                        continue
-        return {}
+        """Поля DICOM-метаданных сессии. См. session_identity."""
+        return session_identity.registry_fields(
+            self.output_path, session_data.get("preprocessed", [])
+        )

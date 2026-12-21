@@ -14,7 +14,7 @@ import time
 import json
 import shutil
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Optional
 import yaml
 from datetime import datetime
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -22,6 +22,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 # Allow imports from the project root (utils/)
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.config_loader import load_lesion_type_config
+from utils.lesion_type_registry import known_lesion_types
 from utils.nifti_integrity import is_complete_nifti
 from performance_monitor import PerformanceMonitor, BenchmarkLogger, ExperimentMetrics
 from pipeline_validator import InputOutputValidator
@@ -30,11 +31,15 @@ from pipeline_validator import InputOutputValidator
 from preprocessing_steps.reorient import process_subject_reorient
 from preprocessing_steps.bias_correction import process_subject_bias_correction
 from preprocessing_steps.registration import (
+    resolve_brain_template,
+    warp_mask_to_atlas,
     download_sri24_atlas,
     process_subject_registration,
     load_ants_image
 )
 from preprocessing_steps.skull_stripping import (
+    create_native_brain_mask,
+    skull_strip_position,
     setup_fsl_environment,
     check_fsl_installed,
     process_subject_skull_stripping
@@ -107,6 +112,10 @@ def setup_logging(log_file: Path = None, level: str = "INFO"):
         log_file.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(logging.FileHandler(log_file))
     
+    # Worker lines are told apart by process name (KI-032); the format comes
+    # from preprocessing_config.yaml, so add it there rather than replace it.
+    if "%(processName)s" not in log_format:
+        log_format = log_format.replace("%(levelname)s", "%(processName)s - %(levelname)s", 1)
     logging.basicConfig(
         level=numeric_level,
         format=log_format,
@@ -138,13 +147,50 @@ def load_config(config_path: Path) -> dict:
     return config
 
 
+def limit_to_patients(
+    subjects: List[Tuple[Path, str, str]], max_subjects: Optional[int]
+) -> List[Tuple[Path, str, str]]:
+    """The first `max_subjects` PATIENTS, with all of their sessions.
+
+    The list holds one entry per (subject, session), so slicing it counted
+    sessions: a limit of 1 on an MS patient with two visits took one visit
+    and the second never reached preprocessing, segmentation or the
+    longitudinal view — while the log said "Limited to first 1 subjects".
+    Every other stage counts patients; so does this now.
+
+    Raises ValueError on a limit below 1. `if not max_subjects` treated 0 as
+    "no limit", so a cap of 0 — or a typo of 0 for 10 — opened the gate on
+    the whole dataset instead of closing it, and a negative silently kept
+    nothing at all. Neither value has a use, and a limiter must not fail in
+    the permissive direction.
+    """
+    if max_subjects is None:
+        return subjects
+    if max_subjects < 1:
+        raise ValueError(
+            f"max_subjects must be >= 1 or null, got {max_subjects!r}"
+        )
+
+    keep = []
+    seen = []
+    for entry in subjects:
+        subject_id = entry[1]
+        if subject_id not in seen:
+            if len(seen) >= max_subjects:
+                continue
+            seen.append(subject_id)
+        keep.append(entry)
+    return keep
+
+
 def find_subjects(input_dir: Path, max_subjects: int = None) -> List[Tuple[Path, str, str]]:
     """
     Find all subjects and sessions in input directory.
     
     Args:
         input_dir: Input directory with BIDS structure
-        max_subjects: Maximum number of subjects to process
+        max_subjects: Maximum number of PATIENTS to process (all their
+            sessions are kept)
     
     Returns:
         List of tuples: (anat_dir, subject_id, session_id)
@@ -174,16 +220,12 @@ def find_subjects(input_dir: Path, max_subjects: int = None) -> List[Tuple[Path,
                 continue
             
             subjects.append((anat_dir, subject_id, session_id))
-            
-            if max_subjects and len(subjects) >= max_subjects:
-                break
-        
-        if max_subjects and len(subjects) >= max_subjects:
-            break
-    
+
     logger.info(f"Found {len(subjects)} subject/session pairs")
-    
-    return subjects
+
+    # Through the same helper as the CLI flag, so the parameter cannot come
+    # to mean something different from the flag that feeds it.
+    return limit_to_patients(subjects, max_subjects)
 
 
 # Named presets for atlas.name — maps the human-picked label to the
@@ -443,7 +485,12 @@ def process_single_subject(
                 output_dir=temp_bias_corrected,
                 modalities=modalities,
                 params=step_params,
-                temp_dir=temp_bias_corrected
+                temp_dir=temp_bias_corrected,
+                # The N4 output only feeds registration, which works on
+                # copies no finer than this anyway; running N4 at native
+                # 0.35 mm took ~7 GB on SibBMS 3D sessions.
+                max_spacing_mm=steps_config.get("registration", {}).get(
+                    "params", {}).get("max_registration_spacing_mm", 1.0),
             )
             
             results['steps']['bias_correction'] = {
@@ -457,6 +504,40 @@ def process_single_subject(
             logger.info("Step 2/4: Bias Correction - SKIPPED (disabled in config)")
             temp_bias_corrected = None
         
+        # STEP 2.5 (KI-062 experiment): skull strip BEFORE registration.
+        # The skull-on t1 -> MNI152 registration lands wrong; registering the
+        # stripped brain to the brain template does not. This is the default
+        # since 2026-10-14; position: after_registration restores the old order.
+        ss_cfg = steps_config.get("skull_stripping", {})
+        ss_params = ss_cfg.get("params", {}) or {}
+        ss_position = (skull_strip_position(ss_params)
+                       if ss_cfg.get("enabled", True) else "after_registration")
+        native_mask = None
+        atlas_overrides = None
+        if ss_position == "before_registration":
+            logger.info("Step 2.5/4: Skull Stripping in native space (before registration)")
+            step_start = time.time()
+            reg_ref = steps_config.get("registration", {}).get("params", {}).get(
+                "reference_modality", reference_modality)
+            src_root = temp_bias_corrected if temp_bias_corrected else temp_reoriented
+            native_ref = (src_root / subject_id / session_id / "anat"
+                          / f"{subject_id}_{session_id}_{reg_ref}.nii.gz")
+            native = create_native_brain_mask(
+                native_ref, temp_dir / "native_brain" / subject_id / session_id,
+                ss_params, gpu_pool=gpu_pool)
+            results['steps']['skull_stripping_native'] = {**native, "time": time.time() - step_start}
+            if not native.get("success"):
+                raise RuntimeError(f"Native skull stripping failed: {native.get('error')}")
+            native_mask = Path(native["mask_path"])
+            atlas_overrides = {
+                "moving_override": Path(native["brain_path"]),
+                "atlas_override": resolve_brain_template(atlas_path),
+                "random_seed": int(ss_params.get("random_seed", 42)),
+            }
+            logger.info(f"✓ Native skull stripping ({native.get('method')}) in "
+                        f"{time.time() - step_start:.1f}s; registering brain to "
+                        f"{atlas_overrides['atlas_override'].name}")
+
         # STEP 3: Registration to Atlas
         step_name = "registration"
         if steps_config.get(step_name, {}).get('enabled', True):
@@ -475,7 +556,8 @@ def process_single_subject(
                 atlas_path=atlas_path,
                 modalities=modalities,
                 params=step_params,
-                bias_corrected_dir=temp_bias_corrected if temp_bias_corrected else None
+                bias_corrected_dir=temp_bias_corrected if temp_bias_corrected else None,
+                atlas_registration_overrides=atlas_overrides,
             )
             
             results['steps']['registration'] = {
@@ -535,20 +617,32 @@ def process_single_subject(
             # Get registered data
             registered_anat = output_dir / subject_id / session_id / "anat"
             
-            skull_strip_results = process_subject_skull_stripping(
-                subject_dir=registered_anat,
-                output_dir=output_dir,
-                transform_dir=transform_dir,
-                modalities=modalities,
-                params=step_params,
-                gpu_pool=gpu_pool,
-            )
+            if native_mask is not None:
+                # Before-registration mode: the mask exists already, in native
+                # space. Carry it to the atlas grid with the reference's
+                # transform and apply it — no second stripper run.
+                skull_strip_results = _apply_native_mask(
+                    native_mask, atlas_path, transform_dir, output_dir,
+                    subject_id, session_id, modalities, reg_ref)
+            else:
+                skull_strip_results = process_subject_skull_stripping(
+                    subject_dir=registered_anat,
+                    output_dir=output_dir,
+                    transform_dir=transform_dir,
+                    modalities=modalities,
+                    params=step_params,
+                    gpu_pool=gpu_pool,
+                )
             
             results['steps']['skull_stripping'] = {
-                "success": all(r.get('success', False) for r in skull_strip_results.values()),
+                "success": False,
                 "results": skull_strip_results,
                 "time": time.time() - step_start
             }
+            # KI-049: a failed mask used to leave the registered images, skull
+            # and all, as this session's output while it counted as a success.
+            _require_skull_strip_success(skull_strip_results)
+            results['steps']['skull_stripping']["success"] = True
             
             logger.info(f"✓ Skull stripping completed in {results['steps']['skull_stripping']['time']:.1f}s")
         else:
@@ -586,7 +680,80 @@ def process_single_subject(
     
     return results
 
+def _require_skull_strip_success(skull_strip_results: dict) -> None:
+    """Raise unless every modality came out skull-stripped (KI-049).
+
+    Two shapes reach here: per-modality results {modality: {"success", ...}},
+    and {"success": False, "error": ...} when no tool could run at all.
+    """
+    if not skull_strip_results:
+        raise RuntimeError("Skull stripping produced no result")
+    if "success" in skull_strip_results and not isinstance(
+            skull_strip_results.get("success"), dict):
+        if skull_strip_results.get("success"):
+            return
+        raise RuntimeError(
+            f"Skull stripping failed: {skull_strip_results.get('error', 'unknown error')}")
+    failed = {
+        modality: (r or {}).get("error", "unknown error")
+        for modality, r in skull_strip_results.items()
+        if not (isinstance(r, dict) and r.get("success"))
+    }
+    if failed:
+        raise RuntimeError("Skull stripping failed: " + "; ".join(
+            f"{m}: {err}" for m, err in failed.items()))
+
+
+def _apply_native_mask(native_mask, atlas_path, transform_dir, output_dir,
+                       subject_id, session_id, modalities, reference_modality):
+    """Warp the native brain mask to the atlas and apply it to every modality
+    (skull_stripping.position: before_registration). Same output names and
+    mask location as the after-registration step."""
+    from preprocessing_steps.skull_stripping import apply_brain_mask
+
+    anat = Path(output_dir) / subject_id / session_id / "anat"
+    tdir = Path(transform_dir) / subject_id / session_id / "anat"
+    ref_transform = tdir / f"{subject_id}_{session_id}_{reference_modality}_to_atlas.mat"
+    mask_path = tdir / f"{subject_id}_{session_id}_brain_mask.nii.gz"
+    warp_mask_to_atlas(native_mask, atlas_path, ref_transform, mask_path)
+    logger.info(f"Brain mask carried to atlas space: {mask_path.name}")
+
+    results = {}
+    for modality in modalities:
+        image = anat / f"{subject_id}_{session_id}_{modality}.nii.gz"
+        if not image.exists():
+            results[modality] = {"success": False, "error": "File not found"}
+            continue
+        results[modality] = apply_brain_mask(input_path=image, mask_path=mask_path,
+                                             output_path=image)
+    return results
+
+
 def process_subject_wrapper(args_tuple):
+    """Run one session under a peak-memory meter (KI-058).
+
+    The peak line travels back in the result and is logged by the parent:
+    worker-side log records do not reliably reach the stage log (KI-032).
+    """
+    from utils.resource_planner import format_task_peak, max_voxels, task_peak_meter
+
+    anat_dir, subject_id, session_id = args_tuple[0], args_tuple[1], args_tuple[2]
+    modalities = args_tuple[8]
+    voxels = max_voxels(
+        anat_dir / f"{subject_id}_{session_id}_{m}.nii.gz" for m in modalities
+    )
+    with task_peak_meter() as meter:
+        result = _process_subject_wrapper(args_tuple)
+    result["peak_line"] = format_task_peak(meter.peak_bytes, voxels)
+    return result
+
+
+def _peak_suffix(result: dict) -> str:
+    line = result.get("peak_line") if isinstance(result, dict) else None
+    return f" — {line}" if line else ""
+
+
+def _process_subject_wrapper(args_tuple):
     """
     Wrapper for parallel processing of subjects.
     Unpacks arguments and calls process_single_subject.
@@ -743,7 +910,7 @@ def main():
         '--lesion-type',
         type=str,
         default='glioblastoma',
-        choices=['glioblastoma', 'multiple_sclerosis'],
+        choices=known_lesion_types(),
         help='Type of brain lesion — determines which modalities to process'
     )
 
@@ -834,9 +1001,15 @@ def main():
             logger.error("No subjects found to process")
             return 1
 
-        if args.max_subjects and len(subjects) > args.max_subjects:
-            subjects = subjects[:args.max_subjects]
-            logger.info(f"Limited to first {args.max_subjects} subjects (--max-subjects)")
+        if args.max_subjects:
+            before = len(subjects)
+            subjects = limit_to_patients(subjects, args.max_subjects)
+            if len(subjects) != before:
+                logger.info(
+                    f"Limited to first {args.max_subjects} patient(s) "
+                    f"(--max-subjects): {len(subjects)} of {before} "
+                    f"subject/session pairs"
+                )
         
         # Process each subject
         all_results = []
@@ -925,6 +1098,8 @@ def main():
                 
                 result = process_subject_wrapper(args_tuple)
                 all_results.append(result)
+                if result.get("peak_line"):
+                    logger.info(f"{subject_id}/{session_id}: {result['peak_line']}")
                 
                 if result['success']:
                     successful += 1
@@ -1011,7 +1186,9 @@ def main():
                 # Inject the calculated thread count into every args tuple (last slot)
                 processing_args = [t[:-1] + (threads_per_worker,) for t in processing_args]
 
-                with ProcessPoolExecutor(max_workers=actual_workers) as executor:
+                from utils.stage_logging import worker_initargs, worker_initializer
+                with ProcessPoolExecutor(initializer=worker_initializer,
+                                         initargs=worker_initargs(), max_workers=actual_workers) as executor:
                     # Submit all jobs
                     future_to_subject = {
                         executor.submit(process_subject_wrapper, args_tuple): (args_tuple[1], args_tuple[2])
@@ -1028,13 +1205,13 @@ def main():
                             
                             if result['success']:
                                 successful += 1
-                                logger.info(f"✓ [{idx}/{len(processing_args)}] {subject_id}/{session_id} completed")
+                                logger.info(f"✓ [{idx}/{len(processing_args)}] {subject_id}/{session_id} completed{_peak_suffix(result)}")
                             elif result.get('skipped'):
                                 failed += 1
                                 logger.warning(f"⊙ [{idx}/{len(processing_args)}] {subject_id}/{session_id} skipped: {result.get('skip_reason', 'unknown')}")
                             else:
                                 failed += 1
-                                logger.error(f"✗ [{idx}/{len(processing_args)}] {subject_id}/{session_id} failed")
+                                logger.error(f"✗ [{idx}/{len(processing_args)}] {subject_id}/{session_id} failed{_peak_suffix(result)}")
                                 
                         except Exception as e:
                             failed += 1
