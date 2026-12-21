@@ -35,6 +35,14 @@ Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
   §4.3 (performance vs quality) cannot be written from this data at all. A fresh logged
   run is the only fix. (b) §4 refers to `report.py`, which does not exist; the analysis
   script is `analyze_matrix.py`.
+- **The calibration is now reproducible from the repository.**
+  `author_metrics.py` recomputes every figure §3.7 cites and prints them next to the
+  published values; five unit tests cover the pure functions, including the one
+  subtlety that bites — sensitivity counts per (subject, tool), never per image, because
+  a tool can fail on one modality of four. Verified: 1488/2440 clean pairs,
+  1385-2238 ml, old rule 40/48 at 57.5 % of controls, new rule 48/48 at 0 %. The CSVs
+  live at `/home/ubuntu/ss_experiment/author_metrics/` with a `SHA256SUMS`, outside git —
+  they carry subject-level identifiers of a private cohort.
 - **Next step:** the benchmark run itself. All four datasets of §3.1 are present locally
   (`data/MosMed` 3.1G, `data/MS_5` 4.8G, `data/NSK` 13G, `data/SibBMS` 18G,
   `data/UPENN-GBM` 993M, `data/dropbox_33` 19G, `data/clinical_dicom` 19G), so §4 is

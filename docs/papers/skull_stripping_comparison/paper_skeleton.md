@@ -217,6 +217,10 @@ axis measured:
 | 900–2000 ml, edge touch 0.05 | 40/48 | 57.5 % | 52.3 % |
 | **1200–2400 ml, edge touch 0.005** | **48/48** | **0 %** | **10.3 %** |
 
+Every figure above is recomputed by
+`research/skull_stripping_benchmark/author_metrics.py` from the three CSVs, which are kept
+outside the repository because they carry subject-level identifiers of a private cohort.
+
 The widening is not a loosening: catastrophes are extreme (34 ml, 98 ml, 179 ml), so the
 band catches them from any plausible width, and every millilitre of narrowing buys only
 false alarms. The old edge-touch ceiling of 0.05 fired on 0.1 % of 9760 masks — a gate
