@@ -247,8 +247,12 @@ def test_retry_on_review_can_be_switched_off(monkeypatch, tmp_path):
 
 def test_cascade_logs_metrics_and_accept_without_retry(monkeypatch, tmp_path, caplog):
     import logging
-    first = _FakeStripper("bet", False, _passing_mask())
-    second = _FakeStripper("hdbet", True, _passing_mask())
+    # Unlike its neighbours this test runs on the module defaults, so the mask
+    # must be clean against the real review band and not merely inside the hard
+    # gates: _passing_mask is 1000 ml, which the recalibrated 1200 ml floor
+    # flags, and a flagged mask makes the cascade try the next tool.
+    first = _FakeStripper("bet", False, _clean_mask())
+    second = _FakeStripper("hdbet", True, _clean_mask())
     _register(monkeypatch, {
         "bet": lambda: first,
         "hdbet": lambda: second,

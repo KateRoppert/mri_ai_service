@@ -39,26 +39,40 @@ DEFAULT_MAX_ML = 2500.0
 DEFAULT_MIN_DOMINANT_FRACTION = 0.70
 DEFAULT_SPECKLE_ML = 1.0
 
-# Review windows. Widened 2026-09-09 from the inherited 1000–1800 ml (private337
-# QA pipeline) after measuring both sides on dropbox_33 (12 subjects x 4 tools).
+# Review windows. The band is deliberately loose: it is a sanity check against
+# a wildly implausible brain volume, not a quality judgement. That matters
+# because review flags advance the cascade (since 2026-09-07), so a false alarm
+# discards a probably-correct mask in favour of the next tool.
 #
-# The old band had almost no discriminating power where it mattered: the best
-# correct mask in the sample was 1780 ml (SynthStrip) and the worst known-bad
-# one 1838 ml (mni_mask, the atlas envelope) — 58 ml apart, with the 1800 ml
-# gate landing between them by luck rather than design. It flagged nothing that
-# leakage did not already flag, while a large head or a tumour with oedema
-# would trip it for no reason. That stopped being free on 2026-09-07, when
-# review flags began advancing the cascade: a false alarm now discards a
-# correct mask in favour of the next tool.
+# History: inherited 1000–1800 ml from the private337 QA pipeline, widened to
+# 900–2000 on 2026-09-09 after measuring dropbox_33 (12 subjects x 4 tools),
+# where the best correct mask was 1780 ml and the worst known-bad one 1838 ml —
+# 58 ml apart, the gate landing between them by luck rather than design.
 #
-# So the band is deliberately loose — it is a sanity check against a wildly
-# implausible brain volume, not a quality judgement. Leakage (below) is the
-# metric that actually separates correct masks from skull-on ones: 0.007 % at
-# worst for correct HD-BET, 0.058 % at best for the known-bad atlas mask.
-DEFAULT_REVIEW_MIN_ML = 900.0
-DEFAULT_REVIEW_MAX_ML = 2000.0
+# Recalibrated 2026-12-21 on the MGMT author's cohort: 610 subjects x 4
+# modalities x 4 tools = 9760 masks in MNI152 1 mm, two orders of magnitude
+# more data than the twelve subjects above. Measured there, 900–2000 fired on
+# 57.5 % of CENTRAL_CONTROL pairs while catching 40 of 48 catastrophes — it
+# separated almost nothing, because the 2000 ml ceiling sat mid-distribution
+# (median mask ~1.9 l in atlas space, 32–40 % of masks above the ceiling).
+# 1200–2400 ml with the edge-touch ceiling below dominates it on every axis:
+# 48/48 catastrophes, 0 % of controls, 10.3 % of the cohort.
+#
+# Catastrophes were labelled by a signal independent of these gates — pairwise
+# Dice between one tool's own masks across the four modalities of one subject
+# (min < 0.5). The author's own selection manifest could not serve: it
+# nominated subjects BY threshold, so fitting thresholds to it would have been
+# circular. Caveats worth knowing before widening further: n=48 catastrophes
+# and n=40 control pairs are small, the cohort is glioblastoma only, and those
+# masks are post-processed (9755 of 9760 have exactly one component), so this
+# data says nothing about the component and hole gates.
+DEFAULT_REVIEW_MIN_ML = 1200.0
+DEFAULT_REVIEW_MAX_ML = 2400.0
 DEFAULT_REVIEW_MIN_DOMINANT_FRACTION = 0.95
-DEFAULT_REVIEW_MAX_EDGE_TOUCH = 0.05
+# Lowered 2026-12-21 from 0.05, which fired on 0.1 % of 9760 masks — a gate
+# that never fires. Real leaks on that cohort live at 0.002–0.005; at 0.005 the
+# gate catches 19 % of catastrophes and touches no control.
+DEFAULT_REVIEW_MAX_EDGE_TOUCH = 0.005
 # Enclosed background cavities (mask==0 completely surrounded by brain).
 # Adult ventricles belong *inside* a skull-strip mask as 1s; holes here
 # are swiss cheese, not CSF — so there is no legitimate middle ground and

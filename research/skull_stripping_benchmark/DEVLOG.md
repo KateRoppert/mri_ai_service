@@ -3,6 +3,63 @@
 Updated at the end of each working session: date · done · blockers · next step.
 Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
 
+## 2026-12-21 (gate recalibration on 610 subjects — Kate approved the numbers)
+
+- **Done:** review gates re-derived from the MGMT author's cohort and applied.
+  `DEFAULT_REVIEW_MIN_ML` 900 → 1200, `DEFAULT_REVIEW_MAX_ML` 2000 → 2400,
+  `DEFAULT_REVIEW_MAX_EDGE_TOUCH` 0.05 → 0.005. Three new regression tests pin
+  each change, the calibration comment in `validation.py` carries the evidence,
+  and paper §3.7 (EN+RU) is written.
+- **The data.** Three CSVs received 2026-12-15: 610 subjects (363 private — the
+  same clinical cohort we hold locally, 247 UPENN-GBM) × 4 modalities × 4 tools
+  (BET, DeepBET, HD-BET, SynthStrip) = 9760 masks in MNI152 1 mm, produced by
+  the author's `STAGEA_SKULLSTRIP_v2`. Internally consistent: the `ledger_*`
+  columns match the recomputed metrics on all 9760 rows.
+- **Measured: the 900–2000 ml band separated almost nothing.** It fired on
+  57.5 % of CENTRAL_CONTROL pairs while catching 40 of 48 catastrophes. Cause:
+  the 2000 ml ceiling sat mid-distribution — median mask 1.9 l in atlas space,
+  32–40 % of masks above the ceiling (SynthStrip 967 of 2440, BET 860,
+  DeepBET 770, HD-BET 314). **1200–2400 ml with edge touch 0.005 dominates it
+  on every axis: 48/48 catastrophes, 0 % of controls, 10.3 % of the cohort.**
+  No trade-off to weigh — it is better on all three counts at once.
+- **How catastrophes were labelled without a reference or visual review.** The
+  file carries pairwise Dice between one tool's own masks across the four
+  modalities of one subject (6 pairs). It took no part in the author's
+  selection manifest, so it is the one non-circular label available —
+  calibrating against the manifest would have been fitting thresholds to
+  thresholds. `min pairwise Dice < 0.5` gives 48 (subject, tool) pairs.
+- **What this cohort cannot calibrate, measured not assumed.** 9755 of 9760
+  masks have exactly one connected component and a largest-component fraction
+  of exactly 1.0 — the author's pipeline keeps the largest component, so the
+  speckle and hole gates see a cleaned-up input and nothing here bears on them.
+  There are no asymmetry, hole or leakage columns at all. `mask_fraction` is
+  the same metric as volume (corr = 1.0000000000 in a fixed grid), so two of
+  the manifest's five criteria are one criterion.
+- **Worth keeping for §4.** BET is self-consistent on only 6 of 610 subjects
+  under the author's settings (zero at a 0.97 cut). HD-BET fails in a way the
+  volume and component gates barely see: of its 19 catastrophes the hard gates
+  catch 1. Six broken subjects are absent from the 41-subject manifest
+  entirely — `KA38`/HD-BET at min Dice 0.070 trips no gate at all, old or new.
+- **One test fixture had to move, and it is worth knowing why.**
+  `test_cascade_logs_metrics_and_accept_without_retry` is the only cascade test
+  that runs on the module defaults; its `_passing_mask()` is 1000 ml, which the
+  old band admitted by accident and the 1200 ml floor now flags, so the cascade
+  correctly went on to the second tool. Switched to `_clean_mask()` (1331 ml).
+  The neighbouring `_flagged_mask` tests were unaffected — they pass their own
+  `validation` overrides, already with a 1200 ml floor.
+- **Blockers:** the cohort's masks and images are not reachable
+  (`/kailash-storage-2tb`), so none of this is confirmed by eye — the numbers
+  rest on self-consistency alone. v2 is **343 commits behind main** (not the
+  ~147 recorded in October), and `validation.py`, the cascade and the
+  synthstrip / mni_mask / deepbet wrappers exist only here: `git grep` for
+  validation under main's `skull_stripping/` is empty, so **production still
+  strips with HD-BET and never checks the mask**.
+- **Next step:** BrainMaGe probe (`--no-deps`, 30 min) — still pending from
+  2026-09-15 — then the SAM decision. Kate's order of work (2026-12-21):
+  finish the research for the paper first, then merge into main for
+  production; no rush on production, but it is the mandatory next step once
+  the research closes.
+
 ## 2026-09-15 (Phase E part 1 — deepbet)
 
 - **Done:** `deepbet.py` wrapper, `STRIPPERS["deepbet"]`, manifest, 10 unit

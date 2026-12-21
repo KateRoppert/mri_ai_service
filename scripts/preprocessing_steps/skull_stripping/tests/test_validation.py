@@ -398,7 +398,70 @@ def test_implausible_volumes_still_flagged(tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     small = validate_mask(_mask_of_ml(tmp_path / "a", 700))
-    large = validate_mask(_mask_of_ml(tmp_path / "b", 2300))
+    large = validate_mask(_mask_of_ml(tmp_path / "b", 2450, zooms=(1.5, 1.5, 1.5)))
 
+    # The cube helper rounds its side, so state the window the case must land
+    # in: above the review ceiling but below the hard gate, or the hard gate
+    # would return first and there would be no review flag to assert on.
+    assert 2400 < large["volume_ml"] < 2500
     assert "MASK_VOLUME_TOO_SMALL" in small["review_flags"]
     assert "MASK_VOLUME_TOO_LARGE" in large["review_flags"]
+
+
+# ---------------------------------------------------------------------------
+# Review band recalibrated 2026-12-21 on the MGMT author's cohort
+# (610 subjects x 4 modalities x 4 tools = 9760 masks, MNI152 1 mm).
+#
+# The 900-2000 ml band fired on 57.5 % of that cohort's CENTRAL_CONTROL pairs
+# while catching 40 of 48 catastrophes: it did not discriminate, because the
+# 2000 ml ceiling sat mid-distribution (median mask ~1.9 l in atlas space).
+# 1200-2400 ml with a 0.005 edge-touch ceiling dominates it on every axis —
+# 48/48 catastrophes, 0 % of controls, 10.3 % of the cohort.
+#
+# Catastrophes were labelled by a signal that took no part in choosing them:
+# pairwise Dice between one tool's own masks across the four modalities of one
+# subject (min < 0.5). Calibrating against the author's selection manifest
+# instead would have tuned thresholds to reproduce thresholds.
+# ---------------------------------------------------------------------------
+
+def test_a_2300_ml_mask_is_within_the_recalibrated_band(tmp_path):
+    """2300 ml is a large but real brain in atlas space, not a review case.
+
+    The 2000 ml ceiling flagged 32-40 % of a 610-subject cohort, controls
+    included. Since review flags advance the cascade, each of those discarded a
+    mask that was probably correct in favour of the next tool.
+    """
+    res = validate_mask(_mask_of_ml(tmp_path, 2300, zooms=(2.0, 2.0, 2.0)))
+
+    assert 2250 < res["volume_ml"] < 2350
+    assert res["valid"] is True
+    assert "MASK_VOLUME_TOO_LARGE" not in res["review_flags"]
+
+
+def test_the_lower_bound_rose_to_1200_ml(tmp_path):
+    """An 1100 ml mask is under-stripped and now says so.
+
+    The old 900 ml floor let it through: the clean subset's 0.5th percentile
+    is 1385 ml, so 1100 ml is well outside what a correct mask measured on
+    this cohort.
+    """
+    res = validate_mask(_mask_of_ml(tmp_path, 1100, zooms=(2.0, 2.0, 2.0)))
+
+    assert 1050 < res["volume_ml"] < 1150
+    assert "MASK_VOLUME_TOO_SMALL" in res["review_flags"]
+
+
+def test_edge_touch_is_caught_two_orders_of_magnitude_lower(tmp_path):
+    """A mask on the FOV edge at 1 % of its own volume is a review case.
+
+    The old 0.05 ceiling fired on 0.1 % of 9760 masks — effectively never,
+    while real leaks on that cohort live at 0.002-0.005. This mask is a
+    plausible volume touching one face, so only the edge gate may fire.
+    """
+    arr = np.zeros((102, 104, 104))
+    arr[0:100, 2:102, 2:102] = 1          # one face flush against the FOV
+    res = validate_mask(_write_mask(tmp_path, arr, zooms=(1.2, 1.2, 1.2)))
+
+    assert 1200 < res["volume_ml"] < 2400, "volume must not be what flags it"
+    assert 0.005 < res["edge_touch_ratio"] < 0.05
+    assert "EDGE_TOUCH" in res["review_flags"]

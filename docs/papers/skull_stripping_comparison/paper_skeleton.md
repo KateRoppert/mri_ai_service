@@ -88,7 +88,7 @@ a Stage 05 gate — atlas ≠ GT under mass effect.
 | Layer | Checks | Effect |
 |---|---|---|
 | Catastrophe | volume 300–2500 ml; dominant component ≥ 0.70 after dropping islands `< 1 ml`; enclosed hole volume `> 2` ml; empty/missing file | `valid=False` → try next stripper |
-| Review | volume 900–2000 ml; LCC ≥ 0.95; FOV `edge_touch_ratio` `> 0.05`; enclosed holes `> 0.5` ml; left/right `asymmetry` `> 0.05`; intensity `leak_fraction` `> 0.05 %` | try the next tool if one is untried; otherwise keep the mask and log `review_flags` |
+| Review | volume 1200–2400 ml; LCC ≥ 0.95; FOV `edge_touch_ratio` `> 0.005`; enclosed holes `> 0.5` ml; left/right `asymmetry` `> 0.05`; intensity `leak_fraction` `> 0.05 %` | try the next tool if one is untried; otherwise keep the mask and log `review_flags` |
 | Atlas (later) | MNI loose / very-loose outside-ratio | benchmark QA, not runtime retry |
 
 **Revision after the first production runs (2026-09-07).** As first written, review flags
@@ -137,20 +137,21 @@ The value of the sample is the distance between correct masks and the gates:
 | Gate | Worst correct mask | Threshold | Margin |
 |---|---|---|---|
 | enclosed holes | 0.00 ml | 0.5 ml | 100 % |
-| FOV edge touch | 0.000 | 0.05 | 100 % |
+| FOV edge touch | 0.000 | 0.005 | 100 % |
 | intensity leakage | 0.007 % | 0.05 % | 86 % |
-| volume, review band | 1677 ml | 1800 ml | **6.9 %** |
+| volume, review band | 1677 ml | 1800 ml (as gated then) | **6.9 %** |
 | left/right asymmetry | 0.045 | 0.05 | **10.5 %** |
 
 Holes, edge touch and leakage are far from firing on a correct mask, which is what a gate
 should look like. The volume band and the asymmetry gate are not: on twelve subjects from
-a single site one mask already sits within 7 % of a threshold. (The volume band was
-widened to 900–2000 ml on 2026-09-09 once the tool matrix supplied the other side of the
-measurement — see below.) Because review flags now
+a single site one mask already sits within 7 % of a threshold. Because review flags now
 advance the cascade, a false alarm is no longer free — it discards a correct HD-BET mask
-in favour of whatever comes next. Both are inherited defaults rather than measured values,
-and both need widening: a removed hemisphere scores 0.3–0.5 on asymmetry, so a gate at
-0.15 keeps the separation while leaving room for genuine pathological asymmetry.
+in favour of whatever comes next. Both were inherited defaults rather than measured
+values. The volume band stopped being one in two steps: widened to 900–2000 ml on
+2026-09-09 once the tool matrix supplied the other side of the measurement, then measured
+on 610 subjects and reset to 1200–2400 ml (§3.7). The asymmetry gate is still inherited
+and still needs widening: a removed hemisphere scores 0.3–0.5, so a gate at 0.15 keeps
+the separation while leaving room for genuine pathological asymmetry.
 
 The sample carries one structural weakness worth stating: it contains twelve positives and
 no negatives. Thresholds are anchored from below by correct masks and from above only by
@@ -160,6 +161,49 @@ before the numbers can be called measured rather than argued.
 
 <<Once the four-dataset run exists: fraction of subjects that retried BET, review-flag
 histogram, false-retry notes from KR visual QA.>>
+
+### 3.7 Gate recalibration on a 610-subject cohort
+
+The negatives the twelve-subject sample lacked arrived from outside it. The author of the
+MGMT classifier supplied reference-free mask metrics for **610 subjects** (363 from the
+private clinical cohort this project also holds, 247 from UPENN-GBM) × 4 modalities ×
+4 tools = **9760 masks**, all resampled to MNI152 1 mm. Two limits come with them: the
+masks themselves are not available, only the metrics, and the masks are post-processed —
+9755 of 9760 have exactly one connected component and a largest-component fraction of
+exactly 1.0 — so this cohort can say nothing about the component and hole gates.
+
+What it does carry is a label independent of every gate under test: pairwise Dice between
+one tool's *own* masks across the four modalities of one subject. A tool whose T1 and T2
+masks of the same head agree at Dice 0.07 is wrong on at least one of them, and that
+statement needs neither a reference mask nor visual review. Taking `min pairwise
+Dice < 0.5` as a catastrophe yields 48 (subject, tool) pairs. The cohort also arrived with
+a 41-subject selection manifest; it was deliberately *not* used for calibration, because it
+nominated subjects by threshold and fitting thresholds to it would have been circular.
+
+Scored over all 9760 masks, the 900–2000 ml band fired on 57.5 % of the manifest's
+CENTRAL_CONTROL pairs while catching 40 of the 48 catastrophes — it separated almost
+nothing, because the 2000 ml ceiling sat mid-distribution: the median mask measures 1.9 l
+in atlas space and 32–40 % of masks exceed the ceiling. Read off the self-consistent
+subset instead (1488 of 2440 pairs at mean pairwise Dice ≥ 0.95), the band is 1385–2238 ml
+between the 0.5th and 99.5th percentiles. The rule adopted — 1200–2400 ml with the
+FOV edge-touch ceiling lowered from 0.05 to 0.005 — dominates the previous one on every
+axis measured:
+
+| Rule | Catastrophes caught | Control pairs touched | Cohort flagged |
+|---|---|---|---|
+| 900–2000 ml, edge touch 0.05 | 40/48 | 57.5 % | 52.3 % |
+| **1200–2400 ml, edge touch 0.005** | **48/48** | **0 %** | **10.3 %** |
+
+The widening is not a loosening: catastrophes are extreme (34 ml, 98 ml, 179 ml), so the
+band catches them from any plausible width, and every millilitre of narrowing buys only
+false alarms. The old edge-touch ceiling of 0.05 fired on 0.1 % of 9760 masks — a gate
+that never fires — while real leaks on this cohort live at 0.002–0.005.
+
+Three caveats travel with these numbers. The catastrophe set (n=48) and the control set
+(n=40 pairs) are both small. Both cohorts are glioblastoma, so nothing here is validated
+for multiple sclerosis. And the tool configurations are the author's rather than this
+project's: under them BET is self-consistent on only 6 of 610 subjects, and HD-BET fails
+in a way volume and component gates barely see — the catastrophe gates catch 1 of its 19.
 
 ## 4. Results
 ### 4.1 Per-tool quality (table) <<auto from report.py>>
