@@ -38,6 +38,9 @@ DATABASE_FILE = settings.database_url.split("sqlite:///", 1)[-1] or ""
 
 from utils.config_loader import load_lesion_type_config
 from utils.lesion_type_registry import pipeline_stages
+from utils.mgmt_report import (
+    MASK_SUFFIX, REPORT_SUFFIX, MgmtReport, brain_mask_path, input_fingerprint, write_json_atomic,
+)
 from utils.stage_reports import STAGE_REPORT_FILES
 from scripts.metadata_extractor import MetadataExtractor
 
@@ -46,6 +49,9 @@ logger = logging.getLogger(__name__)
 # Script number in configs/lesion_types.yaml `pipeline_stages` -> the key
 # under `stages` in pipeline_config.yaml. Stage 02 is absent from every
 # disease's list on purpose (it re-reads tags stage 01 has already stripped).
+#: Output subdirectories MGMT reads when a run recorded none of its own.
+MGMT_DEFAULT_LAYOUT = {"stage_05_data": "preprocessed", "stage_06": "segmentation"}
+
 _STAGE_KEY_BY_SCRIPT = {
     1: "stage_01_reorganize",
     2: "stage_02_metadata",
@@ -564,6 +570,9 @@ class PipelineManager:
                     kappa_user_name=kappa_user_name,
                 )
             
+            if lesion_type == "glioblastoma":
+                self.pin_mgmt_layout(output_path, run_id, config_path)
+
             # Формируем команду запуска
             cmd = [
                 "python",
@@ -634,7 +643,7 @@ class PipelineManager:
         try:
             with open(log_path, 'r', encoding='utf-8') as f:
                 lines = f.readlines()
-            
+
             for line in lines:
                 if "[stage_" in line and "STARTED" in line:
                     try:
@@ -865,6 +874,74 @@ class PipelineManager:
         
         logger.info(f"Успешно загружено {len(reports)} лобарных отчётов")
         return reports
+
+    @staticmethod
+    def pin_mgmt_layout(output_path: str, run_id: str, config_path: Path) -> None:
+        """Keep only MGMT's layout after the general runtime YAML is cleaned up.
+
+        Written for every glioblastoma run, because the doctor can ask for the
+        analysis days later, when the runtime YAML is long gone and the live
+        config describes different directories.
+        """
+        try:
+            config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            structure = config.get("output_structure") or {}
+            layout = {"stage_05_data": structure.get("stage_05_data", "preprocessed"),
+                      "stage_06": structure.get("stage_06", "segmentation")}
+            path = Path(output_path) / ".mgmt" / f"{run_id}.json"
+            path.parent.mkdir(exist_ok=True)
+            write_json_atomic(path, json.dumps(layout))
+        except (OSError, ValueError, yaml.YAMLError):
+            logger.warning("Cannot record MGMT output layout for run %s", run_id)
+
+    @staticmethod
+    def get_mgmt_layout(output_path: str, run_id: str) -> dict:
+        """Directory names this run used, falling back to the documented defaults.
+
+        Runs finished before 18.12.2026 recorded nothing, and guessing is safe
+        precisely because a wrong guess is loud: the analysis then reports the
+        session as missing, naming the directory it looked in.
+        """
+        try:
+            path = Path(output_path) / ".mgmt" / f"{run_id}.json"
+            layout = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(layout, dict) and all(isinstance(layout.get(key), str)
+                                                for key in ("stage_05_data", "stage_06")):
+                return layout
+        except (OSError, ValueError):
+            pass
+        return dict(MGMT_DEFAULT_LAYOUT)
+
+    def get_mgmt_reports(self, output_path: str, layout: dict) -> list[MgmtReport]:
+        """Only return complete, session-matched MGMT reports; prefer the current layout."""
+        root = Path(output_path) / layout.get("stage_06", "segmentation")
+        input_dir = Path(output_path) / layout.get("stage_05_data", "preprocessed")
+        modalities = load_lesion_type_config("glioblastoma")["required_modalities"]
+        reports = {}
+        for pattern in (
+            f"sub-*/ses-*/anat/glioblastoma/*{REPORT_SUFFIX}",
+            f"sub-*/ses-*/anat/*{REPORT_SUFFIX}",
+        ):
+            for path in sorted(root.glob(pattern)):
+                patient, session, *_ = path.relative_to(root).parts
+                if (patient, session) in reports:
+                    continue
+                try:
+                    report = MgmtReport.model_validate_json(path.read_text(encoding="utf-8"))
+                    if (report.patient_id, report.session_id) != (patient, session):
+                        raise ValueError("Report identifiers do not match its directory")
+                    case = f"{patient}_{session}"
+                    anat = input_dir / patient / session / "anat"
+                    mask = path.with_name(path.name.removesuffix(REPORT_SUFFIX) + MASK_SUFFIX)
+                    if path.parent.name == "anat" and (path.parent / "glioblastoma" / mask.name).is_file():
+                        continue  # The legacy mask is no longer the active mask.
+                    brain_mask = brain_mask_path(input_dir, anat, case)
+                    if report.input_fingerprint != input_fingerprint(anat, case, modalities, mask, brain_mask):
+                        raise ValueError("Report inputs changed since inference")
+                    reports[patient, session] = report
+                except (OSError, ValueError):
+                    logger.warning("Skipping invalid MGMT report: %s", path.name)
+        return [reports[key] for key in sorted(reports)]
 
     def get_mcdonald_reports(self, output_path: str) -> Optional[List[Dict[str, Any]]]:
         """

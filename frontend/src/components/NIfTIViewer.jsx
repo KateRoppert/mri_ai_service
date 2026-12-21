@@ -2,7 +2,7 @@
  * Компонент для 3D визуализации NIfTI файлов с niivue
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Modal, Select, Spin, Alert, Space, Button, Slider, Row, Col, Popover, Radio, Checkbox, Tooltip, message } from 'antd';
+import { Modal, Select, Spin, Alert, Space, Button, Slider, Divider, Tag, Popover, Radio, Checkbox, Tooltip, message } from 'antd';
 import { 
   EyeOutlined, 
   EyeInvisibleOutlined,
@@ -20,6 +20,8 @@ import { getNIfTIFiles, getNIfTIFileUrl, getLobarAtlasUrl, getLobarPalette, getL
 import { replaceViewerVolumes } from '../services/viewerVolumes';
 import ValidationActions from './ValidationActions';
 import ClinicalReportContent from './ClinicalReportContent';
+import MgmtStatus from './MgmtStatus';
+import useMgmtStatus from '../hooks/useMgmtStatus';
 import TbVerdict from './TbVerdict';
 
 /**
@@ -72,6 +74,25 @@ async function loadLobarVolume({ url, ...options }) {
     throw new Error(typeof body?.detail === 'string' ? body.detail : `HTTP ${response.status}`);
   }
   return NVImage.loadFromUrl({ ...options, url: await response.arrayBuffer() });
+}
+
+/**
+ * Группа элементов панели с подписью: чем они управляют.
+ *
+ * Без подписи «Скрыть» и «Сброс» не отвечают на вопрос «что именно».
+ * `hint` объясняет, почему группа выключена, — иначе мёртвая кнопка молчит.
+ */
+function ToolGroup({ title, hint = '', children }) {
+  return (
+    <Space orientation="vertical" size={4}>
+      <Tooltip title={hint}>
+        <span style={{ fontSize: 12, color: '#999', cursor: hint ? 'help' : 'default' }}>
+          {title}
+        </span>
+      </Tooltip>
+      <Space wrap size={8} align="center">{children}</Space>
+    </Space>
+  );
 }
 
 function LobeLegend({ entries, selected = new Set(), onToggle = null }) {
@@ -204,6 +225,21 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
   const resolvedRunId = runId || (entityRun?.entityId === entityId ? entityRun?.runId : null);
   const atlasRunId = resolvedRunId;
   const canShowLobes = Boolean(atlasRunId && selectedFile && viewMode === 'atlas' && !isClassification);
+  // MGMT — только для глиобластомы и только по локальному прогону: на отчёте
+  // из Каппы входов (снимки этапа 05, маска этапа 06) нет, и сноска внизу
+  // отчёта там не появилась бы, то есть звёздочке не к чему было бы вести.
+  //
+  // Состояние живёт здесь, а не в двух кнопках по отдельности: кнопка в
+  // панели и кнопка в блоке сессии обязаны показывать одно и то же.
+  const mgmtStatus = useMgmtStatus(
+    !isClassification && lesionType === 'glioblastoma' && !kappaReport ? resolvedRunId : null,
+  );
+  const mgmtSession = mgmtStatus.enabled && selectedFile?.patient_id && selectedFile?.session_id
+    ? { patient: selectedFile.patient_id, session: selectedFile.session_id }
+    : null;
+  // Правленая версия маски: отчёт считается по канонической маске этапа 06,
+  // то есть ответ относился бы не к тому, что сейчас на экране.
+  const mgmtDisabledReason = activeMaskLabel ? 'Доступно для исходной маски сессии' : null;
   const showAtlas = lobarLayer?.kind === 'outline';
   const lesionByLobe = lobarLayer?.kind === 'lesion';
   const hoveredLobe = lobarLayer?.entries.find(({ index }) => index === hoverLobeIndex);
@@ -815,31 +851,35 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
 
       {files.length > 0 && (
         <>
-          {/* Панель управления */}
-          <div style={{ marginBottom: 8 }}>
-            <Row gutter={16} align="middle">
-              {/* Выбор файла */}
-              <Col span={6}>
-                <Space direction="vertical" style={{ width: '100%' }} size="small">
-                  <span style={{ fontSize: 12, color: '#999' }}>Выберите файл:</span>
-                  <Select
-                    value={selectedFile?.filename}
-                    onChange={handleFileChange}
-                    disabled={loading}
-                    style={{ width: '100%' }}
-                    options={files.map(f => ({
-                      label: fileLabel(f),
-                      value: f.filename,
-                    }))}
-                  />
-                </Space>
-              </Col>
+          {/* Панель управления.
 
-              {!isClassification && (<>
-              {/* Переключатель пространства */}
-              <Col flex="auto">
-                <Space direction="vertical" style={{ width: '100%' }} size="small">
-                  <span style={{ fontSize: 12, color: '#999' }}>Пространство:</span>
+              Сгруппирована по смыслу: чем управляет кнопка, написано прямо
+              над ней. «Скрыть» без подписи — скрыть что? «Сброс» — сброс
+              чего? Подпись отвечает на это дешевле, чем подсказка.
+
+              Раньше здесь был Row из колонок, две из которых делили
+              `flex="auto"`. Такая разметка делит ширину между колонками, и
+              любой добавленный элемент её перетягивает: слайдер прозрачности
+              уезжал к правому краю, а кнопки сваливались на вторую строку.
+              Space ширину не делит — укладывает группы подряд и переносит
+              целиком ту, что не поместилась. */}
+          <div style={{ marginBottom: 8 }}>
+            <Space
+              wrap
+              align="start"
+              size={[20, 12]}
+              split={<Divider type="vertical" style={{ height: 44, margin: 0 }} />}
+            >
+              <ToolGroup title="Снимок">
+                <Select
+                  value={selectedFile?.filename}
+                  onChange={handleFileChange}
+                  disabled={loading}
+                  size="small"
+                  style={{ width: 230 }}
+                  options={files.map((f) => ({ label: fileLabel(f), value: f.filename }))}
+                />
+                {!isClassification && (
                   <Radio.Group
                     value={viewMode}
                     onChange={handleViewModeChange}
@@ -856,55 +896,43 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                       Нативное
                     </Radio.Button>
                   </Radio.Group>
-                  {canShowLobes && (
-                    <Button size="small" type={lesionByLobe ? 'primary' : 'default'}
-                      aria-pressed={lesionByLobe}
-                      disabled={loading || lobarBusy || Boolean(activeMaskLabel)}
-                      title={activeMaskLabel ? 'Доступно для исходной маски сессии' : undefined}
-                      onClick={() => toggleLobarLayer('lesion')}>
-                      Поражение по долям
-                    </Button>
-                  )}
-                </Space>
-              </Col>
+                )}
+              </ToolGroup>
 
-              {/* Управление маской */}
-              <Col span={5}>
-                <Space direction="vertical" style={{ width: '100%' }} size="small">
-                  <span style={{ fontSize: 12, color: '#999' }}>Прозрачность маски:</span>
-                  <Slider
-                    min={0}
-                    max={1}
-                    step={0.1}
-                    value={maskOpacity}
-                    onChange={handleOpacityChange}
-                    disabled={loading || !showMask || lobarBusy}
-                  />
-                </Space>
-              </Col>
-
-              {/* Кнопки */}
-              <Col flex="auto">
-                <Space wrap>
+              {!isClassification && (
+                <ToolGroup title="Маска поражения">
                   <Button
+                    size="small"
                     icon={showMask ? <EyeInvisibleOutlined /> : <EyeOutlined />}
                     disabled={loading || lobarBusy}
                     onClick={toggleMask}
                   >
                     {showMask ? 'Скрыть' : 'Показать'}
                   </Button>
+                  <Slider
+                    ariaLabelForHandle="Прозрачность маски"
+                    min={0}
+                    max={1}
+                    step={0.1}
+                    value={maskOpacity}
+                    onChange={handleOpacityChange}
+                    disabled={loading || !showMask || lobarBusy}
+                    style={{ width: 96, margin: '0 4px' }}
+                    tooltip={{ formatter: (value) => `Прозрачность ${Math.round(value * 100)} %` }}
+                  />
                   {activeMaskLabel && (
-                    <span style={{ fontSize: 12, color: '#1890ff', fontWeight: 500 }}>
-                      Маска: {activeMaskLabel}
-                    </span>
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>{activeMaskLabel}</Tag>
                   )}
+                </ToolGroup>
+              )}
+
+              {!isClassification && (
+                <ToolGroup
+                  title="Доли мозга"
+                  hint={canShowLobes ? '' : 'Доступно в пространстве атласа для выбранного снимка'}
+                >
                   <Button
-                    icon={<RotateLeftOutlined />}
-                    onClick={resetView}
-                  >
-                    Сброс
-                  </Button>
-                  <Button
+                    size="small"
                     icon={<EnvironmentOutlined />}
                     onClick={() => toggleLobarLayer('outline')}
                     disabled={!canShowLobes || loading}
@@ -913,38 +941,73 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                   >
                     {showAtlas ? 'Скрыть доли' : 'Показать доли'}
                   </Button>
-                </Space>
-              </Col>
-              </>)}
-            </Row>
+                  {/* Обёртка в span обязательна: заблокированная кнопка не
+                      отдаёт события мыши, и подсказка на ней не всплыла бы. */}
+                  <Tooltip title={activeMaskLabel ? 'Доступно для исходной маски сессии' : ''}>
+                    <span>
+                      <Button
+                        size="small"
+                        type={lesionByLobe ? 'primary' : 'default'}
+                        aria-pressed={lesionByLobe}
+                        disabled={!canShowLobes || loading || lobarBusy || Boolean(activeMaskLabel)}
+                        onClick={() => toggleLobarLayer('lesion')}
+                      >
+                        Поражение по долям
+                      </Button>
+                    </span>
+                  </Tooltip>
+                </ToolGroup>
+              )}
+
+              {mgmtStatus.enabled && (
+                <ToolGroup title="Анализ">
+                  <MgmtStatus
+                    report={mgmtSession && mgmtStatus.reportFor(mgmtSession.patient, mgmtSession.session)}
+                    job={mgmtSession && mgmtStatus.jobFor(mgmtSession.patient, mgmtSession.session)}
+                    onRun={() => mgmtSession && mgmtStatus.run(mgmtSession.patient, mgmtSession.session)}
+                    disabledReason={mgmtSession ? mgmtDisabledReason : 'Снимок ещё загружается'}
+                  />
+                </ToolGroup>
+              )}
+
+              <ToolGroup title="Вид">
+                <Button size="small" icon={<RotateLeftOutlined />} onClick={resetView}>
+                  Сброс
+                </Button>
+              </ToolGroup>
+            </Space>
           </div>
 
-          {canShowLobes && (
+          {/* Вторая строка — только когда доли действительно нарисованы.
+              Раньше она висела всегда с намертво выключенным слайдером. */}
+          {lobarLayer && (
             <Space wrap size={16} style={{ marginBottom: 8 }}>
-              <div style={{ width: 180 }}>
-                <span style={{ fontSize: 12, color: '#666' }}>Прозрачность долей:</span>
-                <Slider ariaLabelForHandle="Прозрачность долей" min={0} max={1} step={0.1}
-                  value={atlasOpacity} onChange={handleAtlasOpacity} disabled={loading || !showAtlas || lobarBusy} />
-              </div>
               {showAtlas && (
-                <Space wrap size={[12, 4]}>
-                  <Tooltip title={canFilterByAffected(lobarLayer) ? '' :
-                    'Для этого снимка нет отчёта о локализации, поэтому какие '
-                    + 'доли затронуты — неизвестно. Показаны все.'}>
-                    <Checkbox
-                      checked={canFilterByAffected(lobarLayer) && onlyAffectedLobes}
-                      disabled={!canFilterByAffected(lobarLayer)}
-                      onChange={(e) => handleOnlyAffected(e.target.checked)}
-                    >
-                      Только затронутые
-                    </Checkbox>
-                  </Tooltip>
-                  <LobeLegend
-                    entries={lobarLayer.entries}
-                    selected={selectedLobes}
-                    onToggle={handleToggleLobe}
-                  />
-                </Space>
+                <>
+                  <div style={{ width: 180 }}>
+                    <span style={{ fontSize: 12, color: '#666' }}>Прозрачность долей:</span>
+                    <Slider ariaLabelForHandle="Прозрачность долей" min={0} max={1} step={0.1}
+                      value={atlasOpacity} onChange={handleAtlasOpacity} disabled={loading || lobarBusy} />
+                  </div>
+                  <Space wrap size={[12, 4]}>
+                    <Tooltip title={canFilterByAffected(lobarLayer) ? '' :
+                      'Для этого снимка нет отчёта о локализации, поэтому какие '
+                      + 'доли затронуты — неизвестно. Показаны все.'}>
+                      <Checkbox
+                        checked={canFilterByAffected(lobarLayer) && onlyAffectedLobes}
+                        disabled={!canFilterByAffected(lobarLayer)}
+                        onChange={(e) => handleOnlyAffected(e.target.checked)}
+                      >
+                        Только затронутые
+                      </Checkbox>
+                    </Tooltip>
+                    <LobeLegend
+                      entries={lobarLayer.entries}
+                      selected={selectedLobes}
+                      onToggle={handleToggleLobe}
+                    />
+                  </Space>
+                </>
               )}
               {lesionByLobe && showMask && (
                 // В этом режиме нарисованы ВСЕ доли, и легенда обязана это
@@ -1128,6 +1191,7 @@ const NIfTIViewer = ({ runId, visible, onClose, customFiles = null, validationRe
                 lesionType={lesionType}
                 kappaEntityInfo={kappaReport}
                 selectedPatientId={kappaReport ? undefined : selectedFile?.patient_id}
+                mgmt={mgmtStatus}
               />
             </div>
           )}

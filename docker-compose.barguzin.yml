@@ -24,10 +24,9 @@
 #   3. Mounts the shared dataset storage /mnt/datastorage at the SAME path
 #      inside every container. Because the path is identical inside and out,
 #      an absolute path from the UI/config (e.g. /mnt/datastorage/ms60/...)
-#      resolves the same everywhere — no translation. Needed by ALL THREE
-#      services: stage 06 hands segmentation the file *paths* (path-based
-#      /predict contract; files read via the shared volume), so web, gbm-seg,
-#      ms-seg and tb-clf must all see the same location. Volume lists are
+#      resolves the same everywhere — no translation. Stages 06 and 09 hand
+#      inference services the file *paths* (path-based /predict contract),
+#      so web and the inference containers must see the same location. Volume lists are
 #      merged by mount target, so this appends and the base mounts are
 #      preserved.
 #
@@ -79,3 +78,10 @@ services:
     restart: unless-stopped
     volumes:
       - /mnt/datastorage:/mnt/datastorage:rw
+
+  service-mgmt-clf:
+    ports: !override
+      - "127.0.0.1:5003:5003"
+    restart: unless-stopped
+    volumes:
+      - /mnt/datastorage:/mnt/datastorage:ro

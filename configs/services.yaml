@@ -31,3 +31,11 @@ services:
     url: http://service-tb-clf:5002
     description: "Tuberculosis classification on a chest radiograph (RAD-DINO + logistic head)"
     enabled: true
+
+# Additional analyses, keyed by analysis rather than by disease.
+analysis_services:
+  mgmt:
+    service_id: mgmt-clf
+    url: http://service-mgmt-clf:5003
+    description: "Research-only MGMT promoter methylation classification from brain MRI"
+    enabled: true

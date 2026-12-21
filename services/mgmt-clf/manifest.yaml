@@ -1,0 +1,77 @@
+# Service manifest for mgmt-clf (MGMT promoter methylation classification).
+# Served at GET /manifest. The backend reads output.kind and expects no mask
+# back: MGMT is a classification run on the doctor's request, not a stage.
+
+service:
+  id: mgmt-clf
+  type: classification
+  version: "0.1.0"
+  description: "MGMT promoter methylation status from multiparametric brain MRI (3D DenseNet121, tumour ROI)"
+
+capabilities:
+  lesion_types: [glioblastoma]
+  # Все четыре обязательны: модель принимает тензор 4 x 96 x 96 x 96.
+  # Порядок каналов задаётся ТОЛЬКО вендоренным кодом (vendor/preprocessing.py,
+  # MODALITIES) и здесь намеренно не дублируется.
+  modalities_required: [t1, t1c, t2, t2fl]
+  # Нужна маска опухоли: область интереса вырезается по ней.
+  requires_segmentation: true
+  output:
+    kind: binary_classification
+    classes:
+      0: unmethylated
+      1: methylated
+    # Порог автора. Сервис читает его из вендоренного кода, здесь — для
+    # сведения потребителя манифеста.
+    threshold: 0.5
+
+resources:
+  needs_gpu: true
+  # Автор заморозил CUDA bfloat16 на H100 и пишет, что согласие CPU-пути с
+  # этими результатами не установлено. CPU допустим как запасной, но результат
+  # обязан помечаться непроверенным.
+  cpu_fallback: allowed_but_unverified
+
+model:
+  architecture: "MONAI DenseNet121(spatial_dims=3, in_channels=4, out_channels=1, dropout_prob=0.10)"
+  checkpoint: best_auc.ckpt
+  checkpoint_sha256: "1e282a23bcc3575120a00974ac23fa0b1daef1b459e14e34ae0ba613bbe3ff71"
+  pipeline_id: D0_WI5_NY0
+  mode: roi
+  cohort: combined
+  fold: 2
+
+provenance:
+  author: "Ahsan Shakoor, NSU"
+  package: "MGMT-Preprocessing-Sensitivity-paper3-hdbet-roi-inference"
+  training_commit: "4d5ea346cd437a172fae032890613535d60c821e"
+  training_dataset: "Combined private cohort + UPENN, 515 patients, five folds"
+  licence: "not stated by the author — internal use only until clarified"
+
+# Уровень качества, словами автора. Это не справка: поля доезжают до
+# клинического отчёта вместе с вероятностью, потому что классификатор уровня
+# монетки, поданный как предсказание, опаснее отсутствия функции там, где
+# решают о химиотерапии.
+performance:
+  ensemble_five_folds:
+    accuracy: 0.5745
+    roc_auc: 0.5384
+  selected_fold_2:
+    held_out_accuracy: 0.6064
+    held_out_roc_auc: 0.6481
+    validation_roc_auc: 0.6030
+  # Дословно из README автора.
+  caveat: >-
+    This fold was identified retrospectively by held-out accuracy; these values
+    are not an unbiased estimate of performance for a newly selected model.
+  intended_use: >-
+    Research use only. This model is not clinically validated and cannot
+    replace molecular testing.
+
+# Чем наш путь отличается от авторского. Автор просит не подменять шаги и не
+# называть результат точным воспроизведением — поэтому расхождения едут в
+# ответе сервиса, а не остаются в документации.
+deviations_from_author_pipeline:
+  - "registration: ANTs (rigid, affine since 2026-12-15) instead of FSL FLIRT"
+  - "brain mask: one shared brain mask instead of separate HD-BET masks per modality"
+  - "tumour segmentation: our own nnU-Net GBM service instead of the author's frozen workflow"

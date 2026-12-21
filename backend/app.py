@@ -15,6 +15,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 import json
 import logging
+import re
 import shutil
 import signal
 import subprocess
@@ -69,6 +70,8 @@ from models import (
     NIfTIFilesResponse,
     VolumeReportListResponse,
     LobarReportListResponse,
+    MgmtReportListResponse,
+    MgmtRunResponse,
     McDonaldReportListResponse,
     LesionStatsReport,
     LesionStatsListResponse,
@@ -127,6 +130,8 @@ from database import (
 from websocket_manager import ws_manager
 from pipeline_monitor import pipeline_monitor, PREPROCESSING_CONFIG
 from pipeline_manager import PipelineManager, wait_for_pipeline, append_master_log_note
+from mgmt_jobs import mgmt_jobs, session_key as mgmt_session_key
+from scripts.mgmt_status import run_sessions as run_mgmt_sessions
 import requeue_service
 import numbering
 from fastapi.middleware.cors import CORSMiddleware
@@ -1663,6 +1668,65 @@ async def get_lobar_reports(
         total=len(reports),
         reports=reports
     )
+
+#: Расчёт MGMT ведётся только для глиобластомы и только по BIDS-именам.
+MGMT_PATIENT_ID = re.compile(r"^sub-\d+$")
+MGMT_SESSION_ID = re.compile(r"^ses-\d+$")
+
+
+def _mgmt_run_or_404(run_id: str, db: Session):
+    """Прогон, для которого MGMT вообще имеет смысл."""
+    run = get_pipeline_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Pipeline run not found")
+    if run.lesion_type != "glioblastoma":
+        raise HTTPException(status_code=404, detail="MGMT reports are only available for glioblastoma")
+    return run
+
+
+@app.get("/api/mgmt-report/{run_id}", response_model=MgmtReportListResponse,
+         responses={202: {"model": MgmtReportListResponse, "description": "MGMT inference in progress"}})
+async def get_mgmt_report(run_id: str, response: Response, db: Session = Depends(get_db)):
+    """Research-only MGMT results per session, plus whatever is running right now.
+
+    An empty answer is a normal state, not an error: since 18.12.2026 nothing
+    computes MGMT until the doctor asks for it.
+    """
+    run = _mgmt_run_or_404(run_id, db)
+    layout = pipeline_manager.get_mgmt_layout(run.output_path, run_id)
+    reports = pipeline_manager.get_mgmt_reports(run.output_path, layout)
+    jobs = mgmt_jobs.states(run_id)
+    if any(job.state == "running" for job in jobs.values()):
+        response.status_code = 202  # The open report polls until the job settles.
+    return MgmtReportListResponse(total=len(reports), reports=reports, jobs=jobs)
+
+
+@app.post("/api/mgmt-report/{run_id}/{patient_id}/{session_id}", response_model=MgmtRunResponse,
+          responses={202: {"model": MgmtRunResponse, "description": "Inference started"}})
+async def run_mgmt_report(run_id: str, patient_id: str, session_id: str, response: Response,
+                          db: Session = Depends(get_db)):
+    """Start research-only MGMT inference for one session, on the doctor's request.
+
+    Scoped to a single session on purpose: the answer belongs to the image the
+    doctor is looking at, and the model costs minutes per session.
+    """
+    run = _mgmt_run_or_404(run_id, db)
+    if not (MGMT_PATIENT_ID.match(patient_id) and MGMT_SESSION_ID.match(session_id)):
+        raise HTTPException(status_code=404, detail="Session not found")
+    layout = pipeline_manager.get_mgmt_layout(run.output_path, run_id)
+    for report in pipeline_manager.get_mgmt_reports(run.output_path, layout):
+        if (report.patient_id, report.session_id) == (patient_id, session_id):
+            return MgmtRunResponse(state="done", report=report)
+
+    root = Path(run.output_path)
+    mgmt_jobs.start(run_id, patient_id, session_id, lambda: run_mgmt_sessions(
+        root / layout["stage_05_data"], root / layout["stage_06"],
+        only_case=f"{patient_id}_{session_id}", skip_existing=True, strict=True,
+    ))
+    logger.info("MGMT запрошен для %s / %s", run_id, mgmt_session_key(patient_id, session_id))
+    response.status_code = 202
+    return MgmtRunResponse(state="running")
+
 
 @app.get("/api/mcdonald-reports/{run_id}", response_model=McDonaldReportListResponse)
 async def get_mcdonald_reports(

@@ -10,8 +10,23 @@ import { useEffect, useState } from 'react';
 import { Table, Space, Spin, Alert, Tag, Tooltip, Row, Col, Statistic, Divider, Collapse, Tabs } from 'antd';
 import { MedicineBoxOutlined, ExperimentOutlined, EnvironmentOutlined } from '@ant-design/icons';
 import { getVolumeReports, getLobarReports, getLesionStatsReports, getMcdonaldReports, getPatientMap, getMsTrackingConfig, getLobarPalette } from '../services/api';
+import { MGMT_FOOTNOTE, formatMgmtReport } from '../utils/mgmtReport';
+import useMgmtStatus from '../hooks/useMgmtStatus';
+import MgmtStatus from './MgmtStatus';
 import LongitudinalTimeline from './LongitudinalTimeline';
 import LesionTrajectories from './LesionTrajectories';
+
+//: Стиль серой плашки со сноской внизу блока сессии.
+const FOOTNOTE_STYLE = {
+  marginTop: 20,
+  padding: '10px 14px',
+  background: '#fafafa',
+  borderRadius: 4,
+  border: '1px solid #f0f0f0',
+  fontSize: 12,
+  color: '#888',
+  lineHeight: 1.6,
+};
 
 // Sort report blocks by patient, then session (chronological — ses-001
 // is earliest). Critical for MS where session order carries meaning.
@@ -143,11 +158,21 @@ const normalizeKappaEntity = (info) => {
   return { volumeReports, lobarReports, lesionStatsReports, mcdonaldReports };
 };
 
-const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblastoma', kappaEntityInfo = null, selectedPatientId = null, onPatientsChange = null }) => {
+/**
+ * @param mgmt — состояние MGMT, поднятое в просмотрщик. Под визуализацией
+ *   отчёт управляемый: кнопок две (здесь и в панели), и состояние у них одно.
+ *   Отдельным окном проп не передаётся, и отчёт запрашивает состояние сам.
+ */
+const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblastoma', kappaEntityInfo = null, selectedPatientId = null, onPatientsChange = null, mgmt = null }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [volumeReports, setVolumeReports] = useState([]);
   const [lobarReports, setLobarReports] = useState([]);
+  // На отчёте из Каппы MGMT недоступен: входов прогона (снимки этапа 05 и
+  // маска этапа 06) там нет, а считать его не по чему.
+  const localGbmRun = !kappaEntityInfo && lesionType === 'glioblastoma' && autoLoad ? runId : null;
+  const ownMgmt = useMgmtStatus(mgmt ? null : localGbmRun);
+  const mgmtStatus = mgmt ?? ownMgmt;
   const [lesionStatsReports, setLesionStatsReports] = useState([]);
   const [mcdonaldReports, setMcdonaldReports] = useState([]);
   // Сколько вкладок динамики показывать. Спрашивается у сервера, потому что
@@ -344,12 +369,6 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
     } finally {
       setLoading(false);
     }
-  };
-
-  // Можно вызвать извне для загрузки данных
-  // (используется в ClinicalReport при visible=true)
-  const load = () => {
-    if (!loaded) fetchAllData();
   };
 
   /**
@@ -827,6 +846,16 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
               <Tag>{report.session_id}</Tag>
             </div>
 
+            {mgmtStatus.enabled && (
+              <div style={{ marginBottom: 16 }}>
+                <MgmtStatus
+                  report={mgmtStatus.reportFor(report.patient_id, report.session_id)}
+                  job={mgmtStatus.jobFor(report.patient_id, report.session_id)}
+                  onRun={() => mgmtStatus.run(report.patient_id, report.session_id)}
+                />
+              </div>
+            )}
+
             {/* ===== СЕКЦИЯ 1: Клинические объёмы ===== */}
             <Divider orientation="left" style={{ fontSize: 14 }}>
               <Space><MedicineBoxOutlined /> Объёмы поражения</Space>
@@ -972,18 +1001,14 @@ const ClinicalReportContent = ({ runId, autoLoad = false, lesionType = 'glioblas
               </>
             )}
 
-            {/* Примечание */}
-            <div style={{
-              marginTop: 20,
-              padding: '10px 14px',
-              background: '#fafafa',
-              borderRadius: 4,
-              border: '1px solid #f0f0f0',
-              fontSize: 12,
-              color: '#888',
-              lineHeight: 1.6,
-            }}>
-              Результаты анатомической локализации носят ориентировочный характер.
+            {/* Сноски. Звёздочка показывается, только когда ей есть к чему
+                относиться: плашка без строки с результатом бессмысленна. */}
+            {formatMgmtReport(mgmtStatus.reportFor(report.patient_id, report.session_id)) && (
+              <div style={FOOTNOTE_STYLE}>* {MGMT_FOOTNOTE}</div>
+            )}
+
+            <div style={FOOTNOTE_STYLE}>
+              ** Результаты анатомической локализации носят ориентировочный характер.
               Границы долей определены по популяционному атласу Harvard-Oxford
               и могут не учитывать индивидуальные особенности и масс-эффект опухоли.
               CE+ — контраст-позитивная часть опухоли (усиливающаяся при контрастировании, label&nbsp;4).

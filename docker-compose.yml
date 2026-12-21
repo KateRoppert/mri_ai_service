@@ -199,6 +199,40 @@ services:
     memswap_limit: 4g
     profiles: ["full"]
 
+  # Research-only MGMT classification. С 18.12.2026 это не этап пайплайна:
+  # сервис считает одну сессию по кнопке врача (POST /api/mgmt-report/...).
+  service-mgmt-clf:
+    build:
+      context: ./services
+      dockerfile: mgmt-clf/Dockerfile
+      network: host
+      args:
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        http_proxy: ${HTTP_PROXY:-}
+        https_proxy: ${HTTPS_PROXY:-}
+    image: brain-lesion-mgmt-clf:demo
+    ports:
+      - "5003:5003"
+    environment:
+      - TZ=Asia/Novosibirsk
+      # Потоки для N4 — это 99 % времени расчёта. Умолчание 8 оставляет ядра
+      # сегментации и людям; на выделенной машине можно поднять. Почему это
+      # безопасно — services/mgmt-clf/src/n4_threads.py.
+      - MGMT_N4_THREADS=${MGMT_N4_THREADS:-8}
+    volumes:
+      - ./demo_workspace:/workspace:ro
+      - /home:/home:ro
+      - ./services/mgmt-clf/weights:/app/weights:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    profiles: ["full"]
+
   # Точка приёма СИГМА для демонстрации. Порт наружу не публикуется:
   # веб ходит по имени sigma-emulator, а открытый порт выглядел бы как
   # настоящая платформа. docker-compose.barguzin.yml не трогаем.

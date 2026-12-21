@@ -100,6 +100,9 @@ backend/data/tracks_cache/
 backend/data/slicer_cache/
 # HD-BET model weights, downloaded on first use (~120 MB)
 backend/data/hdbet_weights/
+# Чекпойнт MGMT (45 МБ). Приезжает томом; SHA-256 записан в
+# services/mgmt-clf/vendor/PROVENANCE.md и сверяется сервисом на старте.
+services/mgmt-clf/weights/
 # Очередь и след СИГМА, UUID источников и хранилище эмулятора.
 # В гит не идут: UUID внешнего контура и принятые события — данные машины.
 backend/data/sigma_outbox.json

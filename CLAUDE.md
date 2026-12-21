@@ -24,6 +24,7 @@ python -m pytest backend/ -q
 python -m pytest test_*.py -q
 python -m pytest scripts/ -q
 python -m pytest utils/ -q
+python -m pytest $(git ls-files 'services/*/src/test_*.py') -q   # только своим прогоном: наборы сервисов правят sys.path и ломают сборку backend/
 python -m pytest --import-mode=importlib $(git ls-files 'tests/*.py' | grep /test_) -q   # tracked tests/; resource/ clashes with stdlib without importlib
 cd frontend && npm run lint
 cd frontend && npm test          # vitest, чистые функции без браузера
@@ -38,6 +39,7 @@ orchestrator.py          # CLI-запуск этапов из pipeline_config.ya
 backend/                 # FastAPI: запуски, реестр пациентов, Kappa, маски, WS
 frontend/                # React 19 + Ant Design + NiiVue, axios в src/services/api.js
 scripts/01..08_*.py      # этапы пайплайна (+ preprocessing_steps/, quality_metrics/)
+scripts/mgmt_status.py   # MGMT: не этап, считается по кнопке врача (бэкенд зовёт его сам)
 services/gbm-seg         # nnUNet v1, Quart, порт 5000, lesion_type=glioblastoma
 services/ms-seg          # nnUNet v2 + CATMIL, порт 5001, lesion_type=multiple_sclerosis
 services/common/         # ServiceBase, контракт /predict (JSON с путями, shared volume)
@@ -74,7 +76,8 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
 
 - `pipeline_config.yaml` — мастер-конфиг (пути, workers, enable этапов)
 - `configs/lesion_types.yaml` — required modalities + reference + reports
-- `configs/services.yaml` — URL сегментационных сервисов (docker DNS)
+- `configs/services.yaml` — `services` выбирает сервис по типу поражения,
+  `analysis_services` — по идентификатору анализа (`mgmt`)
 - `configs/kappa_datasets.yaml` — Kappa dataset id по lesion_type
 - `configs/roles.yaml` — логин Kappa → роль (`radiologist` / `expert`), ПМИ таблица 18
 - `configs/quality_config.yaml` — пороги оценки качества, откалиброваны по клинической выборке
@@ -192,10 +195,33 @@ UI в `backend/config.py` нумерует этапы 1–7, пропуская 
   ложью «подключено как есть» и закрывает путь к обновлению из апстрима. Вся
   адаптация в модуле рядом; что взято, под какой лицензией и какие функции
   использовать нельзя — в `PROVENANCE.md` рядом с кодом.
+- **`services/mgmt-clf/vendor/` тоже не правится.** Порядок каналов, размер
+  тензора и порог заданы авторским кодом. Веса `best_auc.ckpt` не коммитятся:
+  разместить в `services/mgmt-clf/weights/`, хэш проверяется при старте.
+  Если зафиксированная сборка PyTorch не запускает CUDA bfloat16 на GPU,
+  сервис использует CPU и помечает результат как не сверенный с CUDA
+  (KI-089).
+- **MGMT считается по кнопке, а не в пайплайне.** Этапом он был ровно один
+  прогон: интерфейс прогона — контракт на семь строк (`ui_stage_script`,
+  `TOTAL_STAGES`), восьмая сущность в него не попала и выглядела как
+  зависание. Теперь `POST /api/mgmt-report/{run}/{patient}/{session}` считает
+  одну сессию, состояние задач живёт в памяти бэкенда
+  (`backend/mgmt_jobs.py`), а долговременный результат — отчёт на диске.
+  Только глиобластома и только с предобработкой на FSL MNI152 1 мм. Около
+  минуты на сессию, и GPU это не меняет: 99 % времени — N4 в авторском
+  препроцессинге, сама сеть считается 0.2 с (замер в KI-089). Зажим ITK в два
+  потока снят снаружи вендоренного кода (`services/mgmt-clf/src/n4_threads.py`,
+  `MGMT_N4_THREADS`, умолчание 8) — измерено, что это меняет вероятность в
+  шестом знаке. Пакетный прогон по датасету остался в CLI: `python scripts/mgmt_status.py <preprocessed>
+  <segmentation> --service-url http://localhost:5003`.
 - **Неимпортированный компонент в JSX роняет весь экран в белое**, и ни
   сборка Vite, ни тесты этого не видят: Vite JSX-идентификаторы не
-  разрешает. Ловит только `react/jsx-no-undef` в `eslint.config.js` — не
-  выключать. Так дважды уезжало в main (`Checkbox`, затем `Tooltip`).
+  разрешает. Статически ловит `react/jsx-no-undef` в `eslint.config.js` — не
+  выключать, оно сильнее всего: проверяет все ветки, не добираясь до них.
+  Так дважды уезжало в main (`Checkbox`, затем `Tooltip`). Тот же путь с
+  18.12.2026 проходится и тестом (`NIfTIViewer.dom.test.jsx` жмёт «Показать
+  доли» и ждёт панель) — заглушка NiiVue обязана запоминать холст в
+  `attachToCanvas`, иначе сцена не догружается и тест проходит мимо.
 - **Фронтовые тесты: чистые функции плюс монтирование.** `npm test` —
   vitest. Логика наложения долей вынесена в
   `frontend/src/utils/lobeOverlay.js` именно ради проверяемости. Заведены
