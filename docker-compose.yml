@@ -199,7 +199,8 @@ services:
     memswap_limit: 4g
     profiles: ["full"]
 
-  # Research-only MGMT classification; stage 09 is opt-in in the pipeline.
+  # Research-only MGMT classification. С 18.12.2026 это не этап пайплайна:
+  # сервис считает одну сессию по кнопке врача (POST /api/mgmt-report/...).
   service-mgmt-clf:
     build:
       context: ./services
