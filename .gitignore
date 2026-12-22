@@ -65,10 +65,21 @@ services/*/weights/
 *.db.bak-*
 *.sqlite
 *.sqlite3
+# Бэкапы базы называются не одним способом, и узкого `*.db.bak-*` не хватает:
+# на баргузине лежали `brain_lesion.db.pre-ms-tracking-20261214`,
+# `brain_lesion.db.backfill375-20261119.bak` и дамп реестра — ни один под
+# правила выше не попадал (KI-100).
+*.bak
+backend/data/brain_lesion.db*
+backend/data/registry-*.json
 
 # Secrets and environment
 .env
-.env.local
+# Любой `.env.<что-угодно>`: копия окружения со всеми секретами делается
+# привычкой перед правкой (`.env.bak-20261211-182411` на баргузине), а
+# `.env.example` значений не несёт и остаётся видимым.
+.env.*
+!.env.example
 *.pem
 *.key
 # Test/development data — kept locally, never committed

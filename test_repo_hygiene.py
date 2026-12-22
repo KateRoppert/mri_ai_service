@@ -70,6 +70,32 @@ def test_the_atlases_and_the_env_example_are_not_reported():
 
 
 @pytest.mark.skipif(not (ROOT / ".git").exists(), reason="не git-репозиторий")
+@pytest.mark.parametrize("path", [
+    ".env.bak-20261211-182411",
+    "backend/data/brain_lesion.db.backfill375-20261119-090402.bak",
+    "backend/data/brain_lesion.db.pre-ms-tracking-20261214-173614",
+    "backend/data/registry-before-375-20261119-090402.json",
+])
+def test_the_backup_shapes_found_on_barguzin_are_ignored(path):
+    """Реальные имена с баргузина, которые проходили мимо `.gitignore`.
+
+    Правило `*.db.bak-*` описывало ровно ту форму имени, которая утекла
+    (KI-100), а рабочие бэкапы называются иначе: суффикс после `.db`, просто
+    `.bak` в конце, отдельный дамп реестра. Один `git add -A` на баргузине
+    отправил бы в публичный репозиторий копию базы и файл с секретами.
+    """
+    done = subprocess.run(["git", "check-ignore", "-q", path], cwd=ROOT)
+    assert done.returncode == 0, f"{path} не игнорируется"
+
+
+@pytest.mark.skipif(not (ROOT / ".git").exists(), reason="не git-репозиторий")
+def test_the_env_example_stays_visible_to_git():
+    """Правила на `.env.*` не должны прятать единственный нужный файл."""
+    assert subprocess.run(["git", "check-ignore", "-q", ".env.example"],
+                          cwd=ROOT).returncode != 0
+
+
+@pytest.mark.skipif(not (ROOT / ".git").exists(), reason="не git-репозиторий")
 def test_the_repository_tracks_no_database_or_clinical_data():
     tracked = subprocess.run(
         ["git", "ls-files"], cwd=ROOT, check=True,
