@@ -105,6 +105,10 @@ class ModalityDetector:
     # "space", "sequence", "slice", "balance", "source", "instance"
     _CE_PATTERN = re.compile(r'(?<![a-z])ce(?![a-z])')
 
+    # DICOM PS3.16 defined terms that mean "this is the head". Used only when
+    # a series carries no description at all — see detect_modality.
+    HEAD_BODY_PARTS = frozenset({"HEAD", "BRAIN", "SKULL"})
+
     @staticmethod
     def _has_ce_marker(text: str) -> bool:
         """Check if 'ce' appears as a standalone contrast-enhanced marker."""
@@ -357,13 +361,30 @@ class ModalityDetector:
             # Create combined text for matching
             combined_text = f"{protocol_name} {series_desc}".strip()
             
-            if not combined_text:
-                self.logger.warning(f"No ProtocolName or SeriesDescription in {dicom_files[0]}")
-                self._cache[series_path] = (None, "", {})
-                return None, "", {}
-            
             # Store readable description for logging
             readable_desc = f"{dcm.get('ProtocolName', 'N/A')} | {dcm.get('SeriesDescription', 'N/A')}"
+
+            # A series with no description at all now reaches the TR/TE
+            # fallback below, and `_is_excluded_anatomy` has no text to refuse
+            # it with. `BodyPartExamined` is then the only anatomy evidence
+            # there is, and it has to decide. Measured on MosMed Sclerosis
+            # (400 series): HEAD on 269, absent on 127, CSPINE on 4 — so the
+            # tag does catch spine, and requiring it would drop a third of the
+            # cohort. An unrecognised value is refused rather than admitted:
+            # that leaves such a series exactly where it is today, dropped,
+            # while admitting it would put an unlisted body part into a brain
+            # modality slot. Described series are untouched by this and keep
+            # going through `_is_excluded_anatomy`, because the text path is
+            # what every cohort in production relies on and this tag is known
+            # to be wrong on some scanners.
+            if not combined_text:
+                body_part = str(dcm.get('BodyPartExamined', '') or '').strip().upper()
+                if body_part and body_part not in self.HEAD_BODY_PARTS:
+                    self._cache[series_path] = (None, readable_desc, {})
+                    self.logger.info(
+                        f"    {series_path.name}: EXCLUDED [no description, "
+                        f"BodyPartExamined='{body_part}']")
+                    return None, readable_desc, {}
 
             # Hard anatomy exclusion (KI-027) — non-brain series (e.g. spine)
             # must never be treated as a brain modality candidate, even if
@@ -412,7 +433,12 @@ class ModalityDetector:
             if modality is None:
                 modality = self._detect_by_technical_params(dcm, has_contrast)
                 if modality:
-                    detection_method = "technical_params"
+                    # Named apart from the described case on purpose: such a
+                    # series carries no text to recognise it by later, so this
+                    # line is the only record that the modality was inferred
+                    # from TR/TE rather than read off a description.
+                    detection_method = ("technical_params_no_description"
+                                        if not combined_text else "technical_params")
 
             # Technical metadata for downstream series scoring (KI-027) —
             # read once here so SeriesDeduplicator never re-reads the DICOM.
