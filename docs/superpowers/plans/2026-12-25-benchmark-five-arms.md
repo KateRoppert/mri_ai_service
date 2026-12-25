@@ -1,8 +1,10 @@
-# Пять рук бенчмарка skull stripping — план реализации
+# Руки бенчмарка skull stripping — план реализации
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Открыть две руки §3.1, которые сегодня дают ноль субъектов — MosMed и MS60 — и переписать §3.1 под пять рук вместо четырёх.
+**Goal:** Открыть открытую руку РС §3.1, которая сегодня даёт ноль субъектов, и переписать §3.1 под то, что в итоге вошло.
+
+**Статус 25.12.2026:** Task 1 сделана и в `main`. Task 2 сделана, затем **откачена** вместе с пятой рукой. Task 3 **отменена**. Остаются Task 4 и Task 5.
 
 **Architecture:** MosMed закрывается снятием преждевременного возврата в `ModalityDetector.detect_modality`: запасной путь по TR/TE там уже есть, но до него не доходит выполнение. MS60 — это NIfTI без DICOM, поэтому он входит двумя отдельными кусками: стратум берётся из таблицы параметров авторов (заголовки врут), а данные — конвертером в BIDS, после которого работает обычный `prepare_data.py`.
 
@@ -114,7 +116,9 @@ git commit -m "fix(stage01): дойти до запасного пути TR/TE, 
 
 ---
 
-### Task 2: MS60 — стратум из таблицы авторов
+### Task 2: MS60 — стратум из таблицы авторов ❌ СДЕЛАНА И ОТКАЧЕНА
+
+> Реализована и проверена на когорте (24 из 60, все 2D), затем откачена вместе с рукой MS60 — см. Task 3. Код есть в истории (`f41ca930` и его revert), если набор когда-нибудь станет пригоден.
 
 **Files:**
 - Create: `research/skull_stripping_benchmark/ms60_slice_thickness.csv`
@@ -185,79 +189,65 @@ git commit -m "feat(ss): брать стратум MS60 из таблицы па
 
 ---
 
-### Task 3: MS60 — конвертер в BIDS
+### Task 3: MS60 — конвертер в BIDS ❌ ОТМЕНЕНА
+
+Отменена 25.12.2026 (Kate): MS60 исключён из §3.1. Причина выяснилась при
+подготовке конвертера и конвертером не лечится.
+
+**У всех 60 томов `qform_code = 0` и `sform_code = 0`.** По стандарту NIfTI
+это означает, что пространственная информация отсутствует; матрица, которую
+отдаёт nibabel, — её собственная подстановка из `pixdim`, то есть 1 мм
+изотропно. Настоящая геометрия другая: срез 3–6 мм по таблице авторов, а в
+плоскости при 512 отсчётах — доли миллиметра. Том «как записан» имеет размеры
+512 × 512 × 19 мм, то есть полметра в ширину и два сантиметра в высоту.
+
+Восстановить разрешение в плоскости не из чего: ни статья набора, ни оба
+приложения его не приводят, а снимки собраны в **двадцати разных центрах**,
+так что одного значения для всех не существует. Этап 05 регистрирует на
+MNI152 по аффинной матрице, а §3.3 среди метрик требует объём мозга в
+миллилитрах — величину, которая при выдуманном поле обзора была бы артефактом
+допущения, а не измерением.
+
+MosMed после Task 1 закрывает открытую руку РС сам: 38 субъектов из 43,
+выборка 24 (2D 15 / 3D 9).
+
+**Что стоит сохранить, если руку когда-нибудь вернут:** раскладка, которую
+ждёт этап 05, — это `sub-<ID>/ses-<N>/anat/sub-<ID>_ses-<N>_<модальность>.nii.gz`,
+где модальность берётся из канона пайплайна (`t1`, `t1c`, `t2`, `t2fl` в
+`configs/lesion_types.yaml`), а **не** суффиксы стандарта BIDS (`T1w`, `T2w`,
+`FLAIR`), как было ошибочно записано в первой редакции этого плана. Для РС
+требуются `[t1, t2, t2fl]`, опорная — `t1`.
+
+---
+
+### Task 4: §3.1 статьи и DEVLOG
 
 **Files:**
-- Create: `research/skull_stripping_benchmark/ms60_to_bids.py`
-- Test: `research/skull_stripping_benchmark/tests/test_ms60_to_bids.py`
+- Modify: `docs/papers/skull_stripping_comparison/paper_skeleton.md`
+- Modify: `docs/papers/skull_stripping_comparison/paper_skeleton_ru.md`
+- Modify: `research/skull_stripping_benchmark/DEVLOG.md`
 
-**Interfaces:**
-- Consumes: раскладка MS60 `Patient-N/<n>-{T1,T2,Flair}.nii` и `<n>-LesionSeg-*.nii`.
-- Produces: `convert(source_root, bids_root, subjects=None) -> list[Path]` — корень вида `sub-XXX/ses-01/anat/sub-XXX_ses-01_{T1w,T2w,FLAIR}.nii.gz`, который `prepare_data.py` принимает как `--input-dir`.
+- [ ] **Step 1: Заполнить таблицу §3.1 по четырём рукам**
 
-Этапы 01 и 03 здесь не нужны: `prepare_data.py` начинает с готового BIDS-корня и зовёт этап 05. Маски очагов (`LesionSeg-*`) не переносятся — бенчмарк сравнивает маски мозга, а не очагов, и лишний файл в `anat/` этап 05 собьёт.
+UPENN-GBM (открытый, глиобластома, пул 207), проприетарный клинический ГБМ (342 субъекта одной поставки, пул 320 после распознавания), MosMed Sclerosis (открытый, РС, пул 38 из 43), проприетарный клинический РС — SibBMS (пул 81 из 82). Числа `<<n>>` заменить фактическими размерами выборки из манифеста: по 24 на руку, валидация 4–5 / тест 19–20.
 
-- [ ] **Step 1: Написать падающий тест на раскладку**
+- [ ] **Step 2: Дописать абзац о трёх рассмотренных и отклонённых публичных наборах РС**
 
-```python
-def test_a_patient_becomes_one_bids_session(tmp_path):
-    source = tmp_path / "data" / "Patient-7"
-    source.mkdir(parents=True)
-    for name in ("7-T1.nii", "7-T2.nii", "7-Flair.nii", "7-LesionSeg-T1.nii"):
-        _write_minimal_nifti(source / name)
+MSLesSeg и Shifts раздаются уже без черепа — снимать в них нечего; у Shifts это сказано в README прямым текстом, MSLesSeg к тому же лежит на сетке MNI152 1 мм. MS60 несёт полную голову, но не несёт геометрии: `qform_code` и `sform_code` равны нулю у всех 60 томов, а разрешение в плоскости не документировано ни в статье, ни в приложениях при 20 центрах-источниках. Три набора, три разные причины — это наблюдение о пригодности публичных данных, и в статье оно уместно ровно как таковое, так же как уже записанное исключение BrainMaGe.
 
-    written = ms60_to_bids.convert(tmp_path / "data", tmp_path / "bids")
+Отдельно отметить, что открытая рука РС держится на MosMed только благодаря правке распознавания модальности (Task 1): до неё набор давал ноль классифицированных субъектов при полностью исправных данных.
 
-    assert {p.name for p in written} == {
-        "sub-007_ses-01_T1w.nii.gz",
-        "sub-007_ses-01_T2w.nii.gz",
-        "sub-007_ses-01_FLAIR.nii.gz",
-    }
-```
+- [ ] **Step 3: Внести то же в английскую версию**
 
-- [ ] **Step 2: Прогнать и убедиться, что падает**
+- [ ] **Step 4: Запись в DEVLOG**
 
-Run: `python -m pytest research/skull_stripping_benchmark/tests/test_ms60_to_bids.py -v`
-Expected: FAIL — модуля нет
+Новая запись сверху: четыре руки, числа выборки, правка распознавания и её замер (0 → 38 из 43; защита отвергла 32 CSPINE и 28 VERTEBRALCRANIUM), и три ловушки — двойной экземпляр UPENN внутри клинической поставки, отсутствие геометрии у MS60 и маска `*-T1.nii`, которой отвечает сегментация очагов.
 
-- [ ] **Step 3: Написать падающий тест на отказ от битого тома**
-
-```python
-def test_a_four_dimensional_volume_is_refused_not_written(tmp_path):
-    """Этап 05 регистрирует трёхмерный объём; 4D он примет и испортит молча."""
-    source = tmp_path / "data" / "Patient-8"
-    source.mkdir(parents=True)
-    _write_minimal_nifti(source / "8-T1.nii", shape=(4, 4, 4, 2))
-
-    with pytest.raises(ValueError, match="Patient-8"):
-        ms60_to_bids.convert(tmp_path / "data", tmp_path / "bids")
-```
-
-- [ ] **Step 4: Прогнать и убедиться, что падает**
-
-Run: `python -m pytest research/skull_stripping_benchmark/tests/test_ms60_to_bids.py -v`
-Expected: FAIL — обе проверки красные
-
-- [ ] **Step 5: Реализовать конвертер**
-
-`convert()` обходит `Patient-N`, отображает суффиксы `T1 -> T1w`, `T2 -> T2w`, `Flair -> FLAIR`, пропускает `LesionSeg-*`, нумерует субъектов как `sub-%03d` по номеру пациента, пишет `.nii.gz` через `nibabel`, отказывается на числе измерений кроме трёх.
-
-- [ ] **Step 6: Прогнать тесты**
-
-Run: `python -m pytest research/skull_stripping_benchmark/tests/ -q`
-Expected: PASS
-
-- [ ] **Step 7: Прогнать на реальном MS60 и подготовить вход бенчмарка**
-
-На баргузине: конвертер по 24 отобранным субъектам, затем `prepare_data.py --input-dir <bids> --output-dir <bench> --lesion-type multiple_sclerosis`. Записать в DEVLOG, сколько томов дошло до registration-space.
-Expected: 24 субъекта, по три модальности, этап 05 без ошибок
-
-- [ ] **Step 8: Коммит**
+- [ ] **Step 5: Коммит**
 
 ```bash
-git add research/skull_stripping_benchmark/ms60_to_bids.py \
-        research/skull_stripping_benchmark/tests/test_ms60_to_bids.py
-git commit -m "feat(ss): конвертер MS60 в BIDS для входа бенчмарка"
+git add docs/papers/skull_stripping_comparison/ research/skull_stripping_benchmark/DEVLOG.md
+git commit -m "docs(ss): пять рук в §3.1, причины исключения MSLesSeg и Shifts"
 ```
 
 ---
@@ -353,34 +343,4 @@ Expected: FO и ME перестают быть почти полностью н�
 ```bash
 git add scripts/01_reorganize_folders.py test_stage01_unmarked_postcontrast.py KNOWN_ISSUES.md
 git commit -m "fix(stage01): распознавать постконтрастный T1 без маркера по порядку съёмки (KI-101)"
-```
-
----
-
-### Task 4: §3.1 статьи и DEVLOG
-
-**Files:**
-- Modify: `docs/papers/skull_stripping_comparison/paper_skeleton.md`
-- Modify: `docs/papers/skull_stripping_comparison/paper_skeleton_ru.md`
-- Modify: `research/skull_stripping_benchmark/DEVLOG.md`
-
-- [ ] **Step 1: Переписать таблицу §3.1 на пять строк**
-
-UPENN-GBM (открытый, глиобластома), проприетарный клинический ГБМ (342 субъекта одной поставки), MosMed Sclerosis (открытый, РС), MS60 (открытый, РС), проприетарный клинический РС — SibBMS. Числа `<<n>>` заменить фактическими размерами выборки из манифеста.
-
-- [ ] **Step 2: Дописать абзац о том, почему открытых наборов РС два**
-
-Ни один не закрывает руку в одиночку: MosMed несёт тег типа сбора, но не имеет описаний серий, MS60 — наоборот. Отдельно записать, что MSLesSeg и Shifts рассмотрены и исключены: оба раздаются уже без черепа, то есть снимать в них нечего. Это наблюдение о доступности данных, и в статье оно уместно ровно как таковое — так же, как уже записанное исключение BrainMaGe.
-
-- [ ] **Step 3: Внести то же в английскую версию**
-
-- [ ] **Step 4: Запись в DEVLOG**
-
-Новая запись сверху: пять рук, числа выборки, обе доработки, и две ловушки — двойной экземпляр UPENN внутри клинической поставки и ложный шаг среза 1.0 мм в заголовках MS60.
-
-- [ ] **Step 5: Коммит**
-
-```bash
-git add docs/papers/skull_stripping_comparison/ research/skull_stripping_benchmark/DEVLOG.md
-git commit -m "docs(ss): пять рук в §3.1, причины исключения MSLesSeg и Shifts"
 ```
