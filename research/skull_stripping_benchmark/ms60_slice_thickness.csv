@@ -1,0 +1,71 @@
+# Толщина среза T1 по субъектам MS60, мм.
+#
+# Заголовки NIfTI этого набора объявляют z-шаг 1.0 мм у всех 60 томов при
+# 18-32 срезах, то есть потеряли настоящее значение; MRAcquisitionType в
+# NIfTI не существует вовсе. Без этой таблицы запасное правило по толщине
+# (>= 3 мм -> 2D) прочло бы 1.0 и записало весь набор в 3D - наоборот.
+#
+# Источник: "Supplementary Table 2 for  sequence parameters .xlsx" из состава
+# самого набора, блок T1-w, столбец "Slice Thickness". Сверено с каталогами
+# данных: 60 строк, 60 каталогов, расхождений нет.
+subject,t1_slice_thickness_mm
+Patient-1,5
+Patient-2,5
+Patient-3,5
+Patient-4,5
+Patient-5,5
+Patient-6,5
+Patient-7,5
+Patient-8,5
+Patient-9,3
+Patient-10,5
+Patient-11,5
+Patient-12,5
+Patient-13,5
+Patient-14,5
+Patient-15,5
+Patient-16,5
+Patient-17,5
+Patient-18,5
+Patient-19,5
+Patient-20,5
+Patient-21,5
+Patient-22,5
+Patient-23,5
+Patient-24,5
+Patient-25,5
+Patient-26,5
+Patient-27,5
+Patient-28,5
+Patient-29,5
+Patient-30,5
+Patient-31,4.5
+Patient-32,5
+Patient-33,5
+Patient-34,5
+Patient-35,5
+Patient-36,5
+Patient-37,5
+Patient-38,5
+Patient-39,5
+Patient-40,5
+Patient-41,5
+Patient-42,5
+Patient-43,6
+Patient-44,5
+Patient-45,5
+Patient-46,5
+Patient-47,5
+Patient-48,5
+Patient-49,5
+Patient-50,5
+Patient-51,5
+Patient-52,5
+Patient-53,4
+Patient-54,3.5
+Patient-55,5
+Patient-56,5
+Patient-57,5
+Patient-58,5
+Patient-59,5
+Patient-60,5

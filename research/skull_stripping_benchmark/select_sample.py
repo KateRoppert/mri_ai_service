@@ -28,6 +28,7 @@ import argparse
 import csv
 import logging
 import random
+import re
 from pathlib import Path
 from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
@@ -50,6 +51,9 @@ class Arm(NamedTuple):
     lesion_type: str
     depth: int
     exclude: FrozenSet[str] = frozenset()
+    # Set for a cohort that ships NIfTI instead of DICOM: names the table of
+    # real slice thicknesses, beside this script, that the stratum comes from.
+    thickness_table: Optional[str] = None
 
 
 DATASETS = {
@@ -78,7 +82,8 @@ DATASETS_FULL = {
     # Fifth arm, added 2026-12-25 (Kate): the open MS side is covered twice,
     # because neither cohort covers it alone. MosMed carries the 2D/3D tag but
     # no series description; MS60 is full-head NIfTI with no such tag at all.
-    "MS60": Arm("brain_fm/MS60/data", "multiple_sclerosis", 1),
+    "MS60": Arm("brain_fm/MS60/data", "multiple_sclerosis", 1,
+                thickness_table="ms60_slice_thickness.csv"),
 }
 
 # "dry-run" is this laptop's partial copies — the 2026-12-21 draw, kept so it
@@ -247,6 +252,53 @@ def subject_acquisition(subject_dir: Path, reference_modality: str,
     return None, None
 
 
+# MS60 names its volumes `<n>-T1.nii`, `<n>-T2.nii`, `<n>-Flair.nii` and its
+# lesion masks `<n>-LesionSeg-T1.nii`. The mask answers a `*-T1.nii` glob and
+# sorts *before* the scan ("1-L" < "1-T"), so the name is matched whole rather
+# than globbed — a mask shares the scan's grid and header, and nothing
+# downstream would look wrong if one were handed back.
+NIFTI_MODALITY_SUFFIX = {"t1": "T1", "t2": "T2", "t2fl": "Flair"}
+
+
+def load_thickness_table(path: Path) -> Dict[str, float]:
+    """subject -> slice thickness in mm; `#` lines carry provenance, not data."""
+    with open(path, encoding="utf-8") as handle:
+        rows = (line for line in handle if not line.startswith("#"))
+        return {row["subject"]: float(row["t1_slice_thickness_mm"])
+                for row in csv.DictReader(rows)}
+
+
+def subject_acquisition_nifti(subject_dir: Path,
+                              thickness_by_subject: Dict[str, float],
+                              reference_modality: str = "t1",
+                              ) -> Tuple[Optional[str], Optional[str]]:
+    """(kind, file name) for a cohort that ships NIfTI instead of DICOM.
+
+    Neither DICOM signal survives the conversion: NIfTI has no
+    `MRAcquisitionType` at all, and MS60's headers claim 1.0 mm over 18-32
+    slices, which would read as 3D for a cohort that is entirely 2D. The
+    thickness therefore comes from the authors' table, and a subject absent
+    from it stays unclassified rather than taking a default.
+    """
+    try:
+        suffix = NIFTI_MODALITY_SUFFIX[reference_modality]
+    except KeyError:
+        raise ValueError(
+            f"нет соответствия имени файла для модальности {reference_modality!r}"
+        ) from None
+
+    thickness = thickness_by_subject.get(subject_dir.name)
+    if thickness is None:
+        return None, None
+
+    pattern = re.compile(rf"\d+-{suffix}\.nii(\.gz)?")
+    scan = next((path for path in sorted(subject_dir.iterdir())
+                 if path.is_file() and pattern.fullmatch(path.name)), None)
+    if scan is None:
+        return None, None
+    return classify_acquisition(None, thickness), scan.name
+
+
 def subject_dirs(dataset_dir: Path, depth: int,
                  exclude: FrozenSet[str] = frozenset()) -> List[Path]:
     """Subject directories `depth` levels down, minus the excluded families.
@@ -266,12 +318,18 @@ def subject_dirs(dataset_dir: Path, depth: int,
 
 
 def survey(dataset_dir: Path, lesion_type: str, depth: int, detector,
-           exclude: FrozenSet[str] = frozenset()) -> Dict[str, Optional[str]]:
+           exclude: FrozenSet[str] = frozenset(),
+           thickness_table: Optional[str] = None) -> Dict[str, Optional[str]]:
     subjects = subject_dirs(dataset_dir, depth, exclude)
     reference = REFERENCE_MODALITY[lesion_type]
+    table = (load_thickness_table(Path(__file__).resolve().parent / thickness_table)
+             if thickness_table else None)
     labels: Dict[str, Optional[str]] = {}
     for subject in subjects:
-        kind, series = subject_acquisition(subject, reference, detector)
+        if table is not None:
+            kind, series = subject_acquisition_nifti(subject, table, reference)
+        else:
+            kind, series = subject_acquisition(subject, reference, detector)
         labels[subject.name] = kind
         print(f"  {subject.name}: {kind or 'не определён'}"
               f"{f' ({series})' if series else ''}", flush=True)
@@ -308,7 +366,7 @@ def main() -> None:
         print(f"### {name} ({arm.lesion_type}, reference "
               f"{REFERENCE_MODALITY[arm.lesion_type]})")
         labels = survey(directory, arm.lesion_type, arm.depth, detector,
-                        arm.exclude)
+                        arm.exclude, arm.thickness_table)
         picked = stratified_sample(labels, args.size, args.seed)
         validation, test = split_validation(picked, args.validation_fraction, args.seed)
         for subject, kind in sorted(picked.items()):
