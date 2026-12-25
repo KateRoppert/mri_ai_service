@@ -3,6 +3,70 @@
 Updated at the end of each working session: date · done · blockers · next step.
 Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
 
+## 2026-12-25 (the real sample, on the real cohorts — four arms, not five)
+
+- **Done:** the sample §3.1 needs, drawn on barguzin in one run
+  (`--layout full`, seed 20261221, 96 rows):
+  `/home/e.roppert/ss_experiment/sample/sample_manifest.csv`, outside git.
+
+  | arm | selected | 2D | 3D | unresolved | pool |
+  |---|---|---|---|---|---|
+  | UPENN-GBM | 24 | 12 | 12 | 0 | 207 |
+  | clinical-GBM | 24 | 7 | 17 | 22 | 342 |
+  | MosMed-MS | 24 | 15 | 9 | 5 | 43 |
+  | clinical-MS | 24 | 12 | 12 | 1 | 82 |
+
+- **The 2026-12-21 draw was misleading about the stratum, not just small.** On
+  four local UPENN subjects every one read 3D, which looked like a degenerate
+  axis. The full 207 hold 21 2D against 186 3D, and the draw balances 12/12.
+  What survives is narrower and real: **the clinical GBM arm has exactly seven
+  2D subjects in 342**, and the draw took all seven. §4 must say so.
+- **MosMed went from 0 to 38 of 43 classified** — see the stage 01 fix below.
+  It is the open MS arm on its own now.
+- **Trap: `from_dropbox/dicom` contains a second copy of UPENN**, identical to
+  `from_dropbox/UPENN` down to the subject list, 13 GB each. Walking the
+  clinical delivery at depth 2 swept it in and drew 24 from 549 instead of 342,
+  silently. The arm now carries `exclude={"UPENN"}`.
+- **Trap: `Med_test/test500` is 549 symlinks**, not data. `find -type d` and
+  `rsync` without `-L` see nothing there.
+
+### Stage 01: the TR/TE fallback was unreachable (fixed, on `main`)
+
+`detect_modality` documents a technical-parameter fallback as level 3 of its
+cascade, and it was dead code for the case it was written for: an early return
+on an empty description fired first. No MosMed series carries `ProtocolName`
+or `SeriesDescription`; all carry `MRAcquisitionType`, `SliceThickness`, TR and
+TE. Removing the early return disarms `_is_excluded_anatomy` as well, which is
+not hypothetical here — MS patients are imaged head and spine in one study.
+Anatomy is now decided by `BodyPartExamined` **when and only when** there is no
+text, as an allowlist. Measured: **60 series rejected, 32 `CSPINE` and 28
+`VERTEBRALCRANIUM`** — the second value would not have been on a blocklist,
+which is the whole argument for the allowlist.
+
+### Three public MS datasets examined and rejected
+
+- **MSLesSeg** (75) and **Shifts MS** (52 + 186) ship **already skull-stripped**
+  — Shifts says so in its README, MSLesSeg is on the MNI152 1 mm grid.
+- **MS60** (60) ships **no geometry**: `qform_code` and `sform_code` are 0 on
+  all 60 volumes, so the affine nibabel reports is its own fallback, 1 mm
+  isotropic. As stored each volume is 512 × 512 × 19 mm. Slice thickness is in
+  the dataset's supplement; in-plane resolution is nowhere, across 20
+  contributing centres. A stratum-from-table implementation was written and
+  measured (24 of 60, all 2D) and then **reverted together with the arm**
+  (`f41ca930`, `6184bb49`), because registration and brain volume in ml would
+  have followed from an assumed field of view.
+- Found while preparing the MS60 converter and worth keeping: stage 05 reads
+  `sub-<ID>/ses-<N>/anat/sub-<ID>_ses-<N>_<modality>.nii.gz` with the
+  pipeline's own modality names (`t1`, `t1c`, `t2`, `t2fl`), **not** BIDS
+  suffixes; and a `*-T1.nii` glob matches `<n>-LesionSeg-T1.nii`, which sorts
+  first — same grid, same header, so the substitution would be invisible.
+
+- **Blockers:** none. **Next step:** the logged timing run — `tool_matrix.csv`
+  still has an empty `seconds` column on all 60 rows while §3.2 quotes
+  per-volume costs as measured and §4.3 cannot be written. Then the sweep over
+  the four arms. Open: **KI-101**, the unmarked post-contrast T1 that costs the
+  clinical GBM arm 22 subjects.
+
 ## 2026-12-21 (sample selection — and §3.1 does not fit the data)
 
 - **Done:** `select_sample.py` + 12 tests. Kate chose the stratum: **2D versus 3D

@@ -35,13 +35,61 @@
 
 ## 3. Methods
 ### 3.1 Datasets
-| Dataset | Type | Access | Subjects (val/test) |
-|---|---|---|---|
-| UPENN-GBM | Glioblastoma | Open | <<n>> |
-| MosMed Sclerosis | MS | Open | <<n>> |
-| Proprietary clinical GBM | Glioblastoma | Closed | <<n>> |
-| Proprietary clinical MS | MS | Closed | <<n>> |
-- Stratified sampling 20–30/dataset; 20% validation / 80% test at subject level.
+
+| Dataset | Type | Access | Pool | Sample (2D/3D) | val/test |
+|---|---|---|---|---|---|
+| UPENN-GBM | Glioblastoma | Open | 207 | 24 (12/12) | 4/20 |
+| Proprietary clinical GBM | Glioblastoma | Closed | 342 | 24 (7/17) | 4/20 |
+| MosMed Sclerosis | MS | Open | 43 | 24 (15/9) | 5/19 |
+| Proprietary clinical MS (SibBMS) | MS | Closed | 82 | 24 (12/12) | 4/20 |
+
+96 subjects in total. The sample is stratified by the acquisition kind of the
+reference modality — 2D against 3D — because that is the axis along which the
+tools diverge: a thin 2D slab is poorly conditioned for registration to a 1 mm
+atlas. Split 20% validation / 80% test at subject level. The whole sample was
+drawn in a single run of `select_sample.py` with seed 20261221 and is
+reproducible from the repository.
+
+**The 2D stratum of the clinical GBM arm is seven subjects, and the draw took
+all seven.** The pool of 342 holds no more (313 are 3D). Any claim in §4 about
+how the tools behave on 2D glioblastoma data rests on those seven observations;
+in the other three arms both strata are populated.
+
+**Unclassified subjects** — 22 of 342, 5 of 43, 1 of 82 — are those for which
+no reference modality was found. For the clinical GBM arm the cause is
+established: a post-contrast T1 is present but carries neither a marker in its
+description nor a `ContrastBolusAgent`, and differs from the pre-contrast
+series only in acquisition time. This is a property of the delivery, not an
+image-quality exclusion.
+
+**The open MS arm exists only because of a fix to modality detection.** No
+MosMed series carries `ProtocolName` or `SeriesDescription`, while
+`MRAcquisitionType`, slice thickness, TR and TE are present throughout. A
+TR/TE fallback was already in the pipeline and written for exactly this case,
+but was unreachable behind an early return; removing it took the arm from zero
+subjects with a reference modality to 38 of 43. That required replacing one
+safeguard with another: with no description, the text-based rejection of
+non-brain series stops working too, and MS patients are routinely imaged head
+and cervical spine in one study. An allowlist on `BodyPartExamined` rejected 60
+series — 32 `CSPINE` and 28 `VERTEBRALCRANIUM`; a blocklist would not have
+contained the second value.
+
+**Three further public MS datasets were examined and not used**, each for its
+own reason. We report this as an observation about the fitness of open data for
+the skull-stripping task specifically:
+
+- **MSLesSeg** (75 subjects) and **Shifts MS** (52 labelled, 186 unlabelled)
+  are distributed **already skull-stripped**. Shifts states this in the
+  README shipped with it; MSLesSeg is additionally on a 182 × 218 × 182 grid,
+  i.e. in MNI152 1 mm space. There is nothing left to strip.
+- **MS60** (60 subjects) carries a full head but **carries no geometry**:
+  `qform_code` and `sform_code` are zero on all 60 volumes, which in the NIfTI
+  standard means no spatial information is stated. The dataset's supplement
+  gives slice thickness but not in-plane resolution, and the scans come from
+  twenty centres, so no single value exists to assume. Atlas registration and
+  brain volume in millilitres (§3.3) would then follow from an assumed field of
+  view, quadratically so.
+
 - Inputs: NIfTI after MNI152 registration, before skull stripping (see 3.5).
 
 ### 3.2 Tools
