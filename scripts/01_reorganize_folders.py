@@ -60,6 +60,10 @@ class SeriesInfo:
     ti_ms: Optional[float] = None
     has_contrast: bool = False
     is_derived_reconstruction: bool = False
+    # SeriesTime (0008,0031), HHMMSS. The only thing that separates an
+    # unmarked post-contrast T1 from its pre-contrast twin — see
+    # promote_unmarked_postcontrast and KI-101.
+    series_time: Optional[str] = None
 
 
 @dataclass
@@ -447,6 +451,11 @@ class ModalityDetector:
                 'ti_ms': self._safe_float_tag(dcm, (0x0018, 0x0082)),
                 'has_contrast': has_contrast,
                 'is_derived_reconstruction': is_derived_reconstruction,
+                # By keyword, not by tuple: dcm.get((0x0008, 0x0031)) returns the
+                # DataElement, whose str() is its repr — "(0008,0031) Series Time
+                # TM: '093110'" — and that still sorts almost right, so it would
+                # not have shown up as a fault.
+                'series_time': str(dcm.get('SeriesTime', '') or '').strip() or None,
             }
 
             # Cache result
@@ -931,6 +940,73 @@ class DatasetScanner:
         return None
 
 
+# Shortest gap between a pre- and post-contrast T1 in the clinical delivery is
+# ten minutes and the longest forty; a sequence repeated for motion follows
+# immediately, within one sequence duration. Eight minutes sits between the
+# two with margin on both sides.
+MIN_CONTRAST_GAP_SECONDS = 8 * 60
+
+
+def _series_time_seconds(value: Optional[str]) -> Optional[int]:
+    """DICOM TM (HHMMSS[.FFFFFF]) as seconds since midnight, or None."""
+    text = (value or "").strip()
+    if len(text) < 6 or not text[:6].isdigit():
+        return None
+    return int(text[0:2]) * 3600 + int(text[2:4]) * 60 + int(text[4:6])
+
+
+def promote_unmarked_postcontrast(series_list: List[SeriesInfo],
+                                  logger: Optional[logging.Logger] = None,
+                                  ) -> List[SeriesInfo]:
+    """Call the last of several matched T1 series t1c when nothing else can (KI-101).
+
+    Some studies carry a post-contrast T1 that says so nowhere: no contrast
+    marker in the description, no `ContrastBolusAgent`, identical parameters to
+    the pre-contrast series. Measured on the clinical delivery, 22 of 342
+    subjects resolved no t1c for this reason while the scan was present — and
+    t1c is glioblastoma's reference modality, so those studies either fail
+    completeness or register the wrong series.
+
+    The only remaining signal is order: contrast is given once, and the scan
+    after it comes last. Required: no t1c anywhere in the session, at least two
+    T1 series, a known time on each, and a gap between the first and the last
+    of at least MIN_CONTRAST_GAP_SECONDS.
+
+    Geometry is deliberately *not* required to match. Measured across all 20
+    affected subjects of the delivery, the pair is a thick 2D T1 before and a
+    thin 3D volume after — `T1W_FFE` 5 mm then `sT1W_3D_TFE` 1 mm,
+    `t1_fl2d_sag_4mm` then `t1_mprage_fs_sag_1mm_iso` — which is the standard
+    glioblastoma protocol, not an exception. Requiring one slice thickness
+    recognised 5 of 22 subjects; the time gap recognises 20.
+
+    What it still cannot separate is two studies of the same patient on one
+    date, which `group_by_date` merges into one session.
+    """
+    t1_series = [s for s in series_list if s.modality == 't1']
+    if (any(s.modality == 't1c' for s in series_list)
+            or len(t1_series) < 2
+            or any(s.series_time is None for s in t1_series)):
+        return series_list
+
+    moments = [_series_time_seconds(s.series_time) for s in t1_series]
+    if any(moment is None for moment in moments):
+        return series_list
+    if max(moments) - min(moments) < MIN_CONTRAST_GAP_SECONDS:
+        return series_list
+
+    latest = t1_series[moments.index(max(moments))]
+    latest.modality = 't1c'
+    if logger:
+        others = ", ".join(sorted(s.series_time for s in t1_series if s is not latest))
+        logger.info(
+            f"    {latest.original_path.name}: t1 -> t1c "
+            f"[unmarked post-contrast, KI-101: last of {len(t1_series)} matched T1 "
+            f"series at {latest.series_time}, others at {others}; "
+            f"no contrast marker and no ContrastBolusAgent] "
+            f"({latest.series_description})")
+    return series_list
+
+
 class SessionGrouper:
     """Group series by date into sessions."""
 
@@ -959,6 +1035,12 @@ class SessionGrouper:
         sessions = []
         for date in sorted(date_groups.keys()):
             session = SessionInfo(date=date)
+
+            # Before the modality slots are filled: a study may hold a
+            # post-contrast T1 that nothing identifies as one (KI-101). Done
+            # here because the decision needs the whole session, and
+            # detect_modality only ever sees one series.
+            promote_unmarked_postcontrast(date_groups[date], self.logger)
 
             # Group series by modality within session
             for series in date_groups[date]:
@@ -1731,6 +1813,7 @@ def _process_one_patient_core(
                 ti_ms=tech_meta.get('ti_ms'),
                 has_contrast=tech_meta.get('has_contrast', False),
                 is_derived_reconstruction=tech_meta.get('is_derived_reconstruction', False),
+                series_time=tech_meta.get('series_time'),
             )
             series_info.slice_count = len(find_dicom_files(series_dir))
             series_list.append(series_info)
