@@ -122,3 +122,74 @@ def test_the_series_classifier_loads_in_a_bare_interpreter():
 
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert "loaded" in proc.stdout
+
+
+class TestLayouts:
+    """Where the cohorts live differs by machine, and that is not a detail.
+
+    The dry run of 2026-12-21 drew from this laptop's partial copies — UPENN 4
+    subjects, MosMed 3, SibBMS 3 — because that is all it holds. The full
+    cohorts are on barguzin. A map hardcoded to one machine silently draws the
+    wrong sample on the other: `survey()` skips a missing directory with a
+    printed line, so a sample of four reads as a successful run.
+    """
+
+    def test_the_full_layout_carries_every_arm_the_paper_promises(self):
+        """§3.1 gained a fifth arm on 2026-12-25 (Kate): MosMed and MS60 both."""
+        assert set(select_sample.LAYOUTS["full"]) == {
+            "UPENN-GBM", "clinical-GBM", "MosMed-MS", "clinical-MS", "MS60",
+        }
+
+    def test_every_arm_names_a_lesion_type_the_benchmark_knows(self):
+        for layout in select_sample.LAYOUTS.values():
+            for name, arm in layout.items():
+                assert arm.lesion_type in select_sample.REFERENCE_MODALITY, name
+                assert arm.depth >= 1, name
+
+    def test_the_clinical_arm_leaves_out_the_public_cohort_filed_inside_it(self):
+        """`from_dropbox/dicom` holds UPENN beside the eight clinical families.
+
+        A second copy of the public cohort sits at `from_dropbox/dicom/UPENN`,
+        identical to `from_dropbox/UPENN` down to the subject list. Walking the
+        delivery at depth 2 therefore swept 207 public subjects into the
+        clinical arm: the first survey on barguzin drew its 24 from 549
+        subjects instead of 342.
+        """
+        assert select_sample.LAYOUTS["full"]["clinical-GBM"].exclude == frozenset({"UPENN"})
+
+
+class TestSubjectDirs:
+    def _delivery(self, tmp_path):
+        for family, subject in (("BA", "BA2"), ("BO", "BO-10"), ("UPENN", "Upenn-gbm-00022")):
+            (tmp_path / family / subject).mkdir(parents=True)
+        (tmp_path / "missed_data.docx").write_text("не каталог")
+        return tmp_path
+
+    def test_an_excluded_family_contributes_no_subjects(self, tmp_path):
+        found = select_sample.subject_dirs(self._delivery(tmp_path), depth=2,
+                                           exclude=frozenset({"UPENN"}))
+
+        assert [p.name for p in found] == ["BA2", "BO-10"]
+
+    def test_without_an_exclusion_every_family_counts(self, tmp_path):
+        found = select_sample.subject_dirs(self._delivery(tmp_path), depth=2)
+
+        assert len(found) == 3
+
+    def test_loose_files_beside_the_families_are_not_subjects(self, tmp_path):
+        found = select_sample.subject_dirs(self._delivery(tmp_path), depth=1)
+
+        assert "missed_data.docx" not in [p.name for p in found]
+
+    def test_only_restricts_the_run_to_the_named_arms(self):
+        chosen = select_sample.resolve_layout("full", ["clinical-MS", "MS60"])
+
+        assert set(chosen) == {"clinical-MS", "MS60"}
+
+    def test_a_misspelled_arm_is_refused_rather_than_silently_skipped(self):
+        """A typo must cost a second, not a survey over ceph that ends empty."""
+        with pytest.raises(ValueError, match="clinical-ms"):
+            select_sample.resolve_layout("full", ["clinical-ms"])
+
+    def test_the_dry_run_layout_is_kept_so_december_21_can_be_re_derived(self):
+        assert select_sample.LAYOUTS["dry-run"]["clinical-GBM"][0] == "clinical_dicom"

@@ -29,7 +29,7 @@ import csv
 import logging
 import random
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
 # A slice this thick is a 2D slab whatever the console called it. Only used
 # when the scanner left MRAcquisitionType empty, which happens on some Philips
@@ -40,12 +40,75 @@ ACQ_2D_MIN_THICKNESS_MM = 3.0
 # directories below it). The layouts genuinely differ, so the depth is stated
 # rather than guessed: UPENN nests its subjects under `dicom/`, the private
 # cohorts group them by two-letter prefix.
+class Arm(NamedTuple):
+    """One row of paper §3.1: where its subjects live and how they are nested.
+
+    `exclude` names first-level directories to skip, which is not a nicety:
+    the clinical delivery has the public UPENN cohort filed inside it.
+    """
+    relative: str
+    lesion_type: str
+    depth: int
+    exclude: FrozenSet[str] = frozenset()
+
+
 DATASETS = {
-    "UPENN-GBM": ("UPENN-GBM/dicom", "glioblastoma", 1),
-    "clinical-GBM": ("clinical_dicom", "glioblastoma", 2),
-    "MosMed-MS": ("MosMed", "multiple_sclerosis", 1),
-    "clinical-MS": ("SibBMS", "multiple_sclerosis", 1),
+    "UPENN-GBM": Arm("UPENN-GBM/dicom", "glioblastoma", 1),
+    "clinical-GBM": Arm("clinical_dicom", "glioblastoma", 2),
+    "MosMed-MS": Arm("MosMed", "multiple_sclerosis", 1),
+    "clinical-MS": Arm("SibBMS", "multiple_sclerosis", 1),
 }
+
+# The cohorts themselves, on barguzin's ceph mount. `from_dropbox` is the
+# single source: `Med_test/test500` beside it is a farm of 549 symlinks into
+# it, holding no data of its own, and the laptop's `clinical_dicom` and
+# `dropbox_33` are two slices of this one delivery (BA+BO+FO and KA).
+# Depth 2 for the clinical arm because the delivery groups subjects by the
+# two-letter family directory; everything else lists subjects directly.
+DATASETS_FULL = {
+    # Two identical copies of the public cohort exist, `from_dropbox/UPENN`
+    # and `from_dropbox/dicom/UPENN` — same 207 subjects, 13 GB each. The arm
+    # reads the first; the clinical arm below must skip the second.
+    "UPENN-GBM": Arm("from_dropbox/UPENN", "glioblastoma", 1),
+    "clinical-GBM": Arm("from_dropbox/dicom", "glioblastoma", 2,
+                        exclude=frozenset({"UPENN"})),
+    "MosMed-MS": Arm("MosMed_Sclerosis/SCLEROSIS21_172/SCLEROSIS21_172",
+                     "multiple_sclerosis", 1),
+    "clinical-MS": Arm("SibBMS/MS", "multiple_sclerosis", 1),
+    # Fifth arm, added 2026-12-25 (Kate): the open MS side is covered twice,
+    # because neither cohort covers it alone. MosMed carries the 2D/3D tag but
+    # no series description; MS60 is full-head NIfTI with no such tag at all.
+    "MS60": Arm("brain_fm/MS60/data", "multiple_sclerosis", 1),
+}
+
+# "dry-run" is this laptop's partial copies — the 2026-12-21 draw, kept so it
+# stays re-derivable. "full" is the real cohorts. Default is "full": a sample
+# drawn from four UPENN subjects is not the paper's sample.
+LAYOUTS = {"dry-run": DATASETS, "full": DATASETS_FULL}
+
+
+def resolve_layout(layout: str, only=None) -> Dict[str, Arm]:
+    """The arms to survey, refusing a name that is not in the layout.
+
+    `survey()` skips a missing directory with a printed line, so a mistyped arm
+    would otherwise cost a full walk over ceph and end with a manifest short of
+    one dataset — the kind of failure that reads as success.
+    """
+    try:
+        arms = LAYOUTS[layout]
+    except KeyError:
+        raise ValueError(
+            f"неизвестная раскладка {layout!r}; есть: {', '.join(sorted(LAYOUTS))}"
+        ) from None
+    if not only:
+        return dict(arms)
+    unknown = [name for name in only if name not in arms]
+    if unknown:
+        raise ValueError(
+            f"нет такой руки в раскладке {layout!r}: {', '.join(unknown)}; "
+            f"есть: {', '.join(arms)}"
+        )
+    return {name: arms[name] for name in only}
 REFERENCE_MODALITY = {"glioblastoma": "t1c", "multiple_sclerosis": "t1"}
 
 
@@ -184,10 +247,27 @@ def subject_acquisition(subject_dir: Path, reference_modality: str,
     return None, None
 
 
-def survey(dataset_dir: Path, lesion_type: str, depth: int,
-           detector) -> Dict[str, Optional[str]]:
-    subjects = [p for p in sorted(dataset_dir.glob("/".join(["*"] * depth)))
-                if p.is_dir()]
+def subject_dirs(dataset_dir: Path, depth: int,
+                 exclude: FrozenSet[str] = frozenset()) -> List[Path]:
+    """Subject directories `depth` levels down, minus the excluded families.
+
+    Loose files beside the families — the delivery ships `missed_data.docx`
+    and friends — are not subjects and are dropped here rather than failing
+    later on a DICOM read.
+    """
+    found = []
+    for path in sorted(dataset_dir.glob("/".join(["*"] * depth))):
+        if not path.is_dir():
+            continue
+        if path.relative_to(dataset_dir).parts[0] in exclude:
+            continue
+        found.append(path)
+    return found
+
+
+def survey(dataset_dir: Path, lesion_type: str, depth: int, detector,
+           exclude: FrozenSet[str] = frozenset()) -> Dict[str, Optional[str]]:
+    subjects = subject_dirs(dataset_dir, depth, exclude)
     reference = REFERENCE_MODALITY[lesion_type]
     labels: Dict[str, Optional[str]] = {}
     for subject in subjects:
@@ -205,24 +285,36 @@ def main() -> None:
     parser.add_argument("--size", type=int, default=24, help="subjects per dataset (§3.1: 20-30)")
     parser.add_argument("--validation-fraction", type=float, default=0.2)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--layout", default="full", choices=sorted(LAYOUTS),
+                        help="Which machine's cohort paths to use")
+    parser.add_argument("--only", default=None,
+                        help="Comma-separated arm names to survey (default: all)")
     args = parser.parse_args()
+
+    only = [name.strip() for name in args.only.split(",")] if args.only else None
+    try:
+        arms = resolve_layout(args.layout, only)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     detector = _detector()
     args.out.mkdir(parents=True, exist_ok=True)
     rows = []
-    for name, (relative, lesion_type, depth) in DATASETS.items():
-        directory = args.datasets_root / relative
+    for name, arm in arms.items():
+        directory = args.datasets_root / arm.relative
         if not directory.is_dir():
             print(f"### {name}: {directory} отсутствует — пропуск")
             continue
-        print(f"### {name} ({lesion_type}, reference "
-              f"{REFERENCE_MODALITY[lesion_type]})")
-        labels = survey(directory, lesion_type, depth, detector)
+        print(f"### {name} ({arm.lesion_type}, reference "
+              f"{REFERENCE_MODALITY[arm.lesion_type]})")
+        labels = survey(directory, arm.lesion_type, arm.depth, detector,
+                        arm.exclude)
         picked = stratified_sample(labels, args.size, args.seed)
         validation, test = split_validation(picked, args.validation_fraction, args.seed)
         for subject, kind in sorted(picked.items()):
             rows.append({
-                "dataset": name, "lesion_type": lesion_type, "subject_id": subject,
+                "dataset": name, "lesion_type": arm.lesion_type,
+                "subject_id": subject,
                 "acquisition": kind,
                 "split": "validation" if subject in validation else "test",
             })
