@@ -135,9 +135,20 @@ class TestLayouts:
     """
 
     def test_the_full_layout_carries_every_arm_the_paper_promises(self):
-        """§3.1 gained a fifth arm on 2026-12-25 (Kate): MosMed and MS60 both."""
+        """Four arms. A fifth was added and dropped the same day (Kate).
+
+        MS60 was taken on as a second open MS cohort while MosMed looked
+        unusable, then dropped once it turned out to ship **no spatial
+        geometry at all**: qform_code and sform_code are 0 on all 60 volumes
+        and the voxel size reads 1 mm isotropic against a real 0.4-1 mm
+        in-plane and 3-6 mm slice. The in-plane figure appears nowhere in the
+        dataset or its paper, and the scans come from 20 different centres, so
+        it cannot be reconstructed. Stage 05 registers by the affine, and the
+        benchmark reports brain volume in ml — a quantity that would then be
+        an artefact of whatever field of view we assumed.
+        """
         assert set(select_sample.LAYOUTS["full"]) == {
-            "UPENN-GBM", "clinical-GBM", "MosMed-MS", "clinical-MS", "MS60",
+            "UPENN-GBM", "clinical-GBM", "MosMed-MS", "clinical-MS",
         }
 
     def test_every_arm_names_a_lesion_type_the_benchmark_knows(self):
@@ -182,9 +193,9 @@ class TestSubjectDirs:
         assert "missed_data.docx" not in [p.name for p in found]
 
     def test_only_restricts_the_run_to_the_named_arms(self):
-        chosen = select_sample.resolve_layout("full", ["clinical-MS", "MS60"])
+        chosen = select_sample.resolve_layout("full", ["clinical-MS", "MosMed-MS"])
 
-        assert set(chosen) == {"clinical-MS", "MS60"}
+        assert set(chosen) == {"clinical-MS", "MosMed-MS"}
 
     def test_a_misspelled_arm_is_refused_rather_than_silently_skipped(self):
         """A typo must cost a second, not a survey over ceph that ends empty."""
@@ -193,85 +204,3 @@ class TestSubjectDirs:
 
     def test_the_dry_run_layout_is_kept_so_december_21_can_be_re_derived(self):
         assert select_sample.LAYOUTS["dry-run"]["clinical-GBM"][0] == "clinical_dicom"
-
-
-class TestNiftiAcquisition:
-    """MS60 is NIfTI, so neither of the DICOM signals is available.
-
-    `MRAcquisitionType` does not exist in NIfTI at all, and the header's
-    z-spacing is wrong: all 60 volumes claim 1.0 mm over 18-32 slices. The
-    authors' supplementary table carries the real figure, committed beside
-    this benchmark as `ms60_slice_thickness.csv`.
-    """
-
-    def _subject(self, tmp_path, name="Patient-1", files=("1-T1.nii",)):
-        subject = tmp_path / name
-        subject.mkdir()
-        for filename in files:
-            (subject / filename).write_bytes(b"")
-        return subject
-
-    def test_the_authors_table_decides_the_stratum_not_the_header(self, tmp_path):
-        subject = self._subject(tmp_path)
-
-        kind, source = select_sample.subject_acquisition_nifti(
-            subject, {"Patient-1": 5.0})
-
-        assert kind == "2D"
-        assert source == "1-T1.nii"
-
-    def test_a_three_dimensional_subject_would_be_recognised_as_one(self, tmp_path):
-        """The rule is not hardcoded to this cohort's answer."""
-        subject = self._subject(tmp_path)
-
-        kind, _source = select_sample.subject_acquisition_nifti(
-            subject, {"Patient-1": 1.0})
-
-        assert kind == "3D"
-
-    def test_the_lesion_segmentation_is_not_mistaken_for_the_scan(self, tmp_path):
-        """`*-T1.nii` also matches `1-LesionSeg-T1.nii`, and it sorts first.
-
-        A glob would therefore hand back the lesion mask: same grid, same
-        header, so nothing downstream would look wrong.
-        """
-        subject = self._subject(
-            tmp_path, files=("1-LesionSeg-T1.nii", "1-T1.nii"))
-
-        _kind, source = select_sample.subject_acquisition_nifti(
-            subject, {"Patient-1": 5.0})
-
-        assert source == "1-T1.nii"
-
-    def test_a_subject_missing_from_the_table_is_not_guessed(self, tmp_path):
-        subject = self._subject(tmp_path, name="Patient-61")
-
-        kind, source = select_sample.subject_acquisition_nifti(subject, {})
-
-        assert (kind, source) == (None, None)
-
-    def test_a_subject_without_the_scan_is_not_guessed_either(self, tmp_path):
-        subject = self._subject(tmp_path, files=("1-LesionSeg-T1.nii",))
-
-        kind, source = select_sample.subject_acquisition_nifti(
-            subject, {"Patient-1": 5.0})
-
-        assert (kind, source) == (None, None)
-
-
-class TestThicknessTable:
-    def test_the_committed_table_covers_every_ms60_subject(self):
-        """60 subjects on disk, 60 rows — checked against the cohort in 2026-12."""
-        table = select_sample.load_thickness_table(
-            Path(select_sample.__file__).resolve().parent / "ms60_slice_thickness.csv")
-
-        assert len(table) == 60
-        assert table["Patient-1"] == 5.0
-        assert all(value >= 3.0 for value in table.values())
-
-    def test_comment_lines_carry_provenance_and_are_not_data(self, tmp_path):
-        table_file = tmp_path / "t.csv"
-        table_file.write_text("# откуда взято\nsubject,t1_slice_thickness_mm\n"
-                              "Patient-1,5\n", encoding="utf-8")
-
-        assert select_sample.load_thickness_table(table_file) == {"Patient-1": 5.0}
