@@ -144,17 +144,28 @@ The measurement includes process start and model load, because stage 05 invokes
 each tool as one subprocess per volume: this is the cost the pipeline pays, not
 a steady-state cost.
 
-**HD-BET's cost follows from a memory trade, not from the model.** Until October
-2026 the tool was called through its own CLI, which forked about thirteen torch
-processes for one file and held 5.1 GB; a volume then cost 15 s. After stage 05
-began running out of memory on 3D 0.35 mm sessions, the call was replaced by a
-single-worker runner around the same predictor: 5.1 GB down to roughly 2 GB, at
-2.7× the time. The mask is all but unchanged — one voxel differs out of
-1,380,262. Within one configuration the tool is bit-reproducible (two runs, same
-SHA-256), so that voxel is attributable to the change of call path. The pipeline
-chose memory, which is right for batch processing; the comparison needs the
-caveat that 41 s describes the pipeline's configuration rather than HD-BET as
-such.
+**HD-BET's cost is almost entirely test-time augmentation.** Phase breakdown on
+one volume: model load 1.0 s, prediction 38.3 s, mask application 0.2 s. With
+TTA off the prediction takes 7.0 s — 5.4× less. Mask disagreement was measured
+on all twelve subjects: Dice from 0.99675 to 0.99810, median 0.99733, volume
+within −6.15 to +5.69 ml, and no validation verdict moved. The volume delta is
+symmetric, i.e. a boundary shift rather than systematic under- or
+over-stripping. Which of the two is more nearly correct is not decided by this
+data: there are no reference masks (§3.3), and TTA earns its keep on rare hard
+cases that twelve clean subjects need not contain. On that evidence TTA is off
+on both working machines (KI-102), and the §3.2 costs describe the TTA
+configuration. nnU-Net's worker count, against
+our first hypothesis, costs nothing: four preprocessing and eight export workers
+instead of one gave the same time within noise (38.7 against 39.5 s), so the
+October 2026 move to a single-worker runner for memory (5.1 GB down to ~2 GB)
+was indeed free of a speed penalty, exactly as it claimed.
+
+A September measurement of the same tool on the same subject gave 15 s, and the
+gap to today's 41 s is not explained by the code: HD-BET 2.0.1, nnunetv2 2.9.0
+and torch 2.11.0+cu128 are identical across both images, the TTA flag is derived
+identically on both call paths, and within one configuration the tool is
+bit-reproducible (two runs, same SHA-256). The September value is therefore not
+used in the comparison, and cost is quoted from the 2026-12-28 measurement.
 
 **BET is the only tool with a wide spread**, and the spread is not noise: the
 eight runs that passed validation fell within 2.4–4.8 s, while the four rejected

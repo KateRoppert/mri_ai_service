@@ -23,18 +23,25 @@ Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
   `web.Dockerfile`; `is_available()` is False there and True in `ss-research`.
   Not a benchmark problem — the matrix runs in the research image — but stage 05
   could not fall back to deepbet on the deployed stack today.
-- **HD-BET went 15.3 s -> 41.4 s, and it is a deliberate trade, not a
-  regression.** `e8ceffc1` (2026-10-12) replaced HD-BET's CLI with
-  `hdbet_runner.py` at one worker after stage 05 was OOM-killed on SibBMS
-  ses-005/006: ~13 torch processes and 5.1 GB became one worker and ~2 GB. The
-  commit measured memory, not time; this run measures the time, 2.7×. The
-  commit's "bit-identical mask" is **almost** right: one voxel differs out of
-  1 380 262. Two runs in the same configuration gave the same SHA-256, so the
-  voxel belongs to the call-path change, not to GPU nondeterminism.
-- **My first explanation was wrong and the check killed it.** I expected PTX JIT
-  for Blackwell (sm_120) in a newer image. Both images carry the same torch
-  2.11.0+cu128 with sm_120 in `get_arch_list()` against a device capability of
-  (12, 0). The answer was in `git log`, not in the GPU.
+- **HD-BET's 41 s is test-time augmentation, and nothing else.** Phase
+  breakdown on one volume: model load 1.0 s, prediction 38.3 s, mask
+  application 0.2 s. With TTA off the prediction is 7.2 s — **5.4×** — and the
+  mask moves by Dice 0.9972, +2.64 ml of ~1380. `tile_step_size` 0.5 -> 0.75
+  changed neither time nor mask (possibly the knob did not take; not worth
+  pursuing while TTA dominates).
+- **Two explanations of mine died on measurement, in this order.** (a) PTX JIT
+  for Blackwell in a newer image: both images carry the same torch
+  2.11.0+cu128 with sm_120 in `get_arch_list()` against device capability
+  (12, 0), and identical HD-BET 2.0.1 / nnunetv2 2.9.0. (b) The October
+  single-worker change (`e8ceffc1`): four preprocessing and eight export
+  workers instead of one give **38.7 s against 39.5 s**, i.e. nothing. That
+  commit's own claim of "same time" was right and I had contradicted it from a
+  correlation with its date. **Check the claim before overturning it** — the
+  commit had measured what I was re-measuring.
+- **So the September 15 s is unexplained and will not be quoted.** Code,
+  flags, library versions and image are identical; within one configuration
+  the tool is bit-reproducible (two runs, same SHA-256). §3.2 now cites only
+  the 2026-12-28 measurement and says so.
 - **BET's run time separates its good masks from its bad ones, with no
   overlap.** Eight runs that passed validation: 2.4–4.8 s. Four rejected or
   flagged: 5.8–11.8 s. The same split, on the same subjects, in September's run
