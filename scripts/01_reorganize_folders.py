@@ -977,7 +977,8 @@ def promote_unmarked_postcontrast(series_list: List[SeriesInfo],
     thin 3D volume after — `T1W_FFE` 5 mm then `sT1W_3D_TFE` 1 mm,
     `t1_fl2d_sag_4mm` then `t1_mprage_fs_sag_1mm_iso` — which is the standard
     glioblastoma protocol, not an exception. Requiring one slice thickness
-    recognised 5 of 22 subjects; the time gap recognises 20.
+    recognised 5 of 22 subjects; the time gap recognises 19 of them, the
+    twentieth being ME3 below.
 
     What it still cannot separate is two studies of the same patient on one
     date, which `group_by_date` merges into one session.
