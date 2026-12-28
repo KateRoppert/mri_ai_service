@@ -204,3 +204,182 @@ class TestSubjectDirs:
 
     def test_the_dry_run_layout_is_kept_so_december_21_can_be_re_derived(self):
         assert select_sample.LAYOUTS["dry-run"]["clinical-GBM"][0] == "clinical_dicom"
+
+
+# --- Parity with the pipeline's own series classification ------------------
+#
+# The survey labels a subject by its *reference* modality — t1c for
+# glioblastoma — so whatever the pipeline would or would not recognise as that
+# series decides whether the subject enters the draw at all. The benchmark
+# therefore runs stage 01's detector rather than a copy of its rules. Two
+# things sat outside that detector and were missed:
+#
+#   1. Since KI-101 a post-contrast T1 with no marker is promoted to t1c at
+#      **session** level, by `promote_unmarked_postcontrast`. A per-series
+#      detector cannot make that call. 22 of 342 clinical glioblastoma
+#      subjects were counted as unresolved for want of it.
+#   2. `ModalityDetector` takes the anatomy and sequence exclusions as a
+#      constructor argument. The survey passed none, so a cervical-spine T1 —
+#      routine in a multiple sclerosis study — was eligible to become the
+#      series a subject is labelled by.
+
+import logging
+
+import pydicom
+from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
+
+
+def _write_series(directory: Path, *, description="t1_mprage_tra",
+                  series_time=None, study_date=None, acquisition_type="3D",
+                  thickness=1.0, body_part="HEAD", contrast=None) -> Path:
+    """One minimal MR series, enough for the real detector to read."""
+    directory.mkdir(parents=True, exist_ok=True)
+    ds = Dataset()
+    ds.SeriesDescription = ds.ProtocolName = description
+    ds.Modality = "MR"
+    ds.SOPClassUID = MRImageStorage
+    ds.SOPInstanceUID = generate_uid()
+    ds.SeriesInstanceUID = generate_uid()
+    ds.StudyInstanceUID = generate_uid()
+    ds.PatientID = "TEST"
+    ds.MRAcquisitionType = acquisition_type
+    ds.SliceThickness = thickness
+    ds.BodyPartExamined = body_part
+    if series_time is not None:
+        ds.SeriesTime = series_time
+    if study_date is not None:
+        ds.StudyDate = study_date
+    if contrast is not None:
+        ds.ContrastBolusAgent = contrast
+    ds.file_meta = FileMetaDataset()
+    ds.file_meta.MediaStorageSOPClassUID = MRImageStorage
+    ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+    ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    pydicom.dcmwrite(directory / "0001.dcm", ds, enforce_file_format=True)
+    return directory
+
+
+@pytest.fixture
+def detector():
+    return select_sample._detector()
+
+
+class TestSessionLevelPromotion:
+    """KI-101, seen from the benchmark rather than from the pipeline."""
+
+    def test_an_unmarked_post_contrast_t1_counts_as_the_reference_modality(
+            self, tmp_path, detector):
+        """FO08's shape: a thick 2D T1, then a thin 3D volume 13 minutes later.
+
+        No contrast marker, empty ContrastBolusAgent — the pipeline promotes
+        the later series to t1c on the time gap alone, and the subject is a
+        usable glioblastoma subject. Counting it as unresolved understated the
+        clinical arm's pool by 19 subjects.
+        """
+        subject = tmp_path / "FO08"
+        _write_series(subject / "s1_t1w_ffe", description="T1W_FFE",
+                      series_time="103714", study_date="20261225",
+                      acquisition_type="2D", thickness=5.0)
+        _write_series(subject / "s2_st1w_3d_tfe", description="sT1W_3D_TFE",
+                      series_time="105026", study_date="20261225",
+                      acquisition_type="3D", thickness=1.0)
+
+        kind, series = select_sample.subject_acquisition(subject, "t1c", detector)
+
+        assert kind == "3D"
+        assert series == "s2_st1w_3d_tfe"
+
+    def test_the_benchmark_inherits_the_pipelines_eight_minute_threshold(
+            self, tmp_path, detector):
+        """ME3: a genuine contrast pair four minutes apart, given up on purpose.
+
+        The survey must not hold a second, looser copy of the rule. If the
+        pipeline will not resolve a t1c for this subject, the benchmark has no
+        business drawing it as one — the subject would be measured on a series
+        the pipeline never hands stage 05.
+        """
+        subject = tmp_path / "ME3"
+        _write_series(subject / "s1_t1w_se", description="T1W_SE",
+                      series_time="165155.47000", study_date="20261225",
+                      acquisition_type="2D", thickness=5.5)
+        _write_series(subject / "s2_st1w_3d_iso", description="sT1W_3D_ISO",
+                      series_time="165556.03000", study_date="20261225",
+                      acquisition_type="3D", thickness=1.0)
+
+        assert select_sample.subject_acquisition(subject, "t1c", detector) == (None, None)
+
+    def test_two_studies_of_one_subject_are_not_one_session(
+            self, tmp_path, detector):
+        """A follow-up months later is a second session, not a contrast pair.
+
+        The promotion is a session-level decision, and a subject directory can
+        hold several studies. Compared across the whole subject, two single-T1
+        studies look exactly like a pre/post pair: same clock gap, no t1c
+        anywhere. Grouping by date is what keeps the survey from inventing a
+        contrast series out of a follow-up.
+        """
+        subject = tmp_path / "BO-104"
+        _write_series(subject / "first_t1", series_time="103714",
+                      study_date="20230325")
+        _write_series(subject / "second_t1", series_time="105026",
+                      study_date="20230410")
+
+        assert select_sample.subject_acquisition(subject, "t1c", detector) == (None, None)
+
+    def test_the_session_date_is_read_from_a_dated_folder(
+            self, tmp_path, detector):
+        """UPENN names its session folders `MM-DD-YYYY-...` and ships no StudyDate.
+
+        Stage 01 resolves the date from a dated ancestor folder first and only
+        then from the tags. Reading the tags alone would file every UPENN
+        series under one undated group, merging a patient's sessions.
+        """
+        subject = tmp_path / "UPENN-GBM-00036"
+        session = subject / "03-08-2012-NA-BrainTumor-13096"
+        _write_series(session / "s1_t1", description="T1W_FFE",
+                      series_time="103714", acquisition_type="2D", thickness=5.0)
+        _write_series(session / "s2_t1", description="sT1W_3D_TFE",
+                      series_time="105026", acquisition_type="3D", thickness=1.0)
+
+        kind, series = select_sample.subject_acquisition(subject, "t1c", detector)
+
+        assert (kind, series) == ("3D", "s2_t1")
+
+    def test_a_marked_t1c_is_still_the_series_the_subject_is_labelled_by(
+            self, tmp_path, detector):
+        """The ordinary path must be untouched: a real t1c wins over a guess."""
+        subject = tmp_path / "BO-10"
+        _write_series(subject / "s1_t1", series_time="103714",
+                      study_date="20261225", acquisition_type="2D", thickness=5.0)
+        _write_series(subject / "s2_t1", series_time="105026",
+                      study_date="20261225", acquisition_type="2D", thickness=4.0)
+        _write_series(subject / "s3_t1_ce", description="t1_mprage_ce",
+                      series_time="110000", study_date="20261225",
+                      acquisition_type="3D", thickness=1.0)
+
+        kind, series = select_sample.subject_acquisition(subject, "t1c", detector)
+
+        assert (kind, series) == ("3D", "s3_t1_ce")
+
+
+class TestDetectorParity:
+    def test_the_detector_carries_the_pipelines_anatomy_exclusions(
+            self, tmp_path, detector):
+        """A cervical spine T1 must not become a multiple sclerosis subject's
+        reference series.
+
+        MS patients are routinely imaged head and spine in one study, and
+        `configs/series_scoring.yaml` lists spine, cervical, pituitary, orbit
+        and neck for exactly that reason. The exclusion is a constructor
+        argument of `ModalityDetector`, so a survey that omits it silently
+        keeps those series — and then reports the subject's acquisition kind
+        from a spine slab.
+        """
+        subject = tmp_path / "P000067"
+        _write_series(subject / "s1_cervical",
+                      description="t1_tse_sag cervical spine",
+                      series_time="103714", study_date="20261225",
+                      acquisition_type="2D", thickness=3.0)
+
+        assert select_sample.subject_acquisition(subject, "t1", detector) == (None, None)

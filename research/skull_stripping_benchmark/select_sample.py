@@ -191,12 +191,23 @@ def split_validation(picked: Dict[str, str], fraction: float,
     return validation, test
 
 
-def _detector():
+_STAGE01 = None
+
+
+def _stage01():
     """`scripts/01_reorganize_folders.py` by path: its name is not importable.
 
     Imported lazily so the pure functions above stay testable without pydicom
-    or the stage's own imports.
+    or the stage's own imports, and kept because the survey needs two things
+    out of this module that must never drift apart: the per-series
+    `ModalityDetector`, and the session-level `promote_unmarked_postcontrast`
+    which is part of the same classification but cannot be decided one series
+    at a time (KI-101).
     """
+    global _STAGE01
+    if _STAGE01 is not None:
+        return _STAGE01
+
     import importlib.util
     import sys
 
@@ -215,7 +226,51 @@ def _detector():
     spec = importlib.util.spec_from_file_location("_reorganize_for_sampling", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.ModalityDetector(logging.getLogger("select_sample"))
+    _STAGE01 = module
+    return module
+
+
+def _detector():
+    """Stage 01's detector, configured the way stage 01 configures it.
+
+    `scoring_config` is not optional in practice: it carries the anatomy and
+    sequence exclusions (spine, cervical, pituitary, orbit, neck; diffusion,
+    perfusion), and multiple sclerosis studies routinely image head and spine
+    in one go. A survey that omits it leaves a cervical T1 eligible to become
+    the series a subject is labelled by — and then reports that subject's
+    acquisition kind from a spine slab.
+
+    `lesion_type` is deliberately left unset: one detector serves all four
+    arms, and the argument only selects a DICOM `Modality` tag map used for
+    non-MRI work.
+    """
+    module = _stage01()
+    from utils.config_loader import load_series_scoring_config
+
+    return module.ModalityDetector(
+        logging.getLogger("select_sample"),
+        scoring_config=load_series_scoring_config(),
+    )
+
+
+def _session_date(series: Path, subject_dir: Path, scanner) -> str:
+    """The series' session date, resolved in the order stage 01 resolves it.
+
+    A dated ancestor folder first (UPENN names sessions `MM-DD-YYYY-...`,
+    the clinical archives `YYYY-MM-DD`), then the series folder's own name,
+    then the DICOM tags.
+
+    `""` when nothing carries a date. Stage 01 drops such a series outright;
+    the survey keeps it, grouped with the other undated ones, so that wiring
+    the session-level rule in changes the subject pool for that reason only.
+    """
+    ancestors = [p for p in series.parents
+                 if p == subject_dir or subject_dir in p.parents]
+    for name in [p.name for p in ancestors] + [series.name]:
+        date = scanner.parse_date_from_series_name(name)
+        if date:
+            return date
+    return scanner.parse_date_from_dicom(series) or ""
 
 
 def _series_dirs(subject_dir: Path):
@@ -227,14 +282,49 @@ def _series_dirs(subject_dir: Path):
 
 def subject_acquisition(subject_dir: Path, reference_modality: str,
                         detector) -> Tuple[Optional[str], Optional[str]]:
-    """(kind, series name) for the subject's reference modality."""
+    """(kind, series name) for the subject's reference modality.
+
+    Every series of the subject is classified before any one of them is
+    chosen, because since KI-101 the modality is not a per-series answer: a
+    post-contrast T1 carrying no marker is recognised only by comparing one
+    session's T1 series against each other, and t1c is glioblastoma's
+    reference modality. That costs a full walk where the previous version
+    could stop at the first match — the price of asking the question the
+    pipeline asks. Twenty-two of 342 clinical subjects were counted as
+    unresolved for want of it.
+
+    Series are grouped by session date before the rule is applied, the way
+    `SessionGrouper.group_by_date` groups them: two single-T1 studies months
+    apart otherwise look exactly like a pre/post pair.
+    """
     import pydicom
 
+    stage01 = _stage01()
+    classified = []
     for series in _series_dirs(subject_dir):
         modality, _reason, tech = detector.detect_modality(series)
-        if modality != reference_modality:
+        if not modality:
             continue
-        for child in sorted(series.iterdir()):
+        classified.append(stage01.SeriesInfo(
+            original_path=series,
+            patient_id=subject_dir.name,
+            date=_session_date(series, subject_dir, stage01.DatasetScanner),
+            modality=modality,
+            slice_thickness_mm=tech.get("slice_thickness_mm"),
+            series_time=tech.get("series_time"),
+        ))
+
+    sessions: Dict[str, List] = {}
+    for info in classified:
+        sessions.setdefault(info.date, []).append(info)
+    for session in sessions.values():
+        # Rewrites `modality` in place, on the very objects `classified` holds.
+        stage01.promote_unmarked_postcontrast(session)
+
+    for info in classified:
+        if info.modality != reference_modality:
+            continue
+        for child in sorted(info.original_path.iterdir()):
             if not child.is_file():
                 continue
             try:
@@ -243,9 +333,9 @@ def subject_acquisition(subject_dir: Path, reference_modality: str,
                 continue
             kind = classify_acquisition(
                 ds.get("MRAcquisitionType"),
-                tech.get("slice_thickness_mm") or ds.get("SliceThickness"),
+                info.slice_thickness_mm or ds.get("SliceThickness"),
             )
-            return kind, series.name
+            return kind, info.original_path.name
     return None, None
 
 
