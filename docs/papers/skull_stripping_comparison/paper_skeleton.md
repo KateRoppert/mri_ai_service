@@ -48,19 +48,48 @@ reference modality — 2D against 3D — because that is the axis along which th
 tools diverge: a thin 2D slab is poorly conditioned for registration to a 1 mm
 atlas. Split 20% validation / 80% test at subject level. The whole sample was
 drawn in a single run of `select_sample.py` with seed 20261221 and is
-reproducible from the repository.
+reproducible from the repository. The draw was redone on 2026-12-28, after
+post-contrast T1 detection returned 19 subjects to the pool (below): the seed is
+the same, but the clinical GBM pool is not, and `random.sample` over a longer
+list picks differently. Eleven of that arm's 24 subjects changed; the other
+three arms are identical subject for subject. This is a property of any
+stratified draw — reproducibility rests on the pair (seed, pool), not on the
+seed alone.
 
 **The 2D stratum of the clinical GBM arm is seven subjects, and the draw took
-all seven.** The pool of 342 holds no more (313 are 3D). Any claim in §4 about
+all seven.** The pool of 342 holds no more (332 are 3D). Any claim in §4 about
 how the tools behave on 2D glioblastoma data rests on those seven observations;
 in the other three arms both strata are populated.
 
-**Unclassified subjects** — 22 of 342, 5 of 43, 1 of 82 — are those for which
-no reference modality was found. For the clinical GBM arm the cause is
-established: a post-contrast T1 is present but carries neither a marker in its
-description nor a `ContrastBolusAgent`, and differs from the pre-contrast
-series only in acquisition time. This is a property of the delivery, not an
-image-quality exclusion.
+**Unclassified subjects** — 3 of 342, 5 of 43, 1 of 82 — are those for which no
+reference modality was found. None was excluded on image quality.
+
+The clinical GBM arm held 22 of them, and the cause turned out to be fixable: a
+post-contrast T1 is present but carries neither a marker in its description nor
+a `ContrastBolusAgent`, and differs from the pre-contrast series only in
+acquisition time. The one signal left is acquisition order, and reading it is a
+**session-level** decision, not a per-series one: it needs every T1 of one study
+at once. The rule promotes the last T1 to t1c when the session holds no t1c, two
+or more T1 series, a known time on each, and at least eight minutes between the
+first and the last. Nineteen of the 22 came back. All 19 landed in the 3D
+stratum, because the post-contrast series *is* the thin 3D volume while the
+pre-contrast one is a thick 2D slab (`T1W_FFE` 5 mm then `sT1W_3D_TFE` 1 mm).
+That is why this arm's 2D stratum is still seven subjects: the pool grew along
+one stratum only.
+
+The remaining three: two carry no T1 series at all, so there is nothing to
+promote; the third is a genuine pair four minutes apart, which the threshold
+deliberately does not catch. The two errors do not cost the same. A missed
+promotion is loud — the study fails completeness and a person sees it. A false
+promotion is silent — a non-contrast T1 becomes glioblastoma's reference
+modality and segmentation runs on it without a sign. The rule must fail towards
+missing.
+
+**The effect on the sample is smaller than the effect on the pool.** Of the 19
+subjects returned, one was drawn. The other ten newcomers are 3D subjects that
+were already eligible and were reshuffled in by the longer list. The fix changes
+who *can* be measured — 320 classifiable subjects of 342 became 339 — rather
+than the contents of this particular sample.
 
 **The open MS arm exists only because of a fix to modality detection.** No
 MosMed series carries `ProtocolName` or `SeriesDescription`, while

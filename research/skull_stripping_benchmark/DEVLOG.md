@@ -3,6 +3,58 @@
 Updated at the end of each working session: date · done · blockers · next step.
 Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
 
+## 2026-12-28 (the sample redrawn: the pool grew, the sample reshuffled)
+
+- **Done:** the session-level t1c promotion (KI-101) is now part of the survey,
+  and the four-arm sample is redrawn on barguzin — same seed 20261221, 96 rows,
+  same path. The pre-KI-101 draw is kept beside it as
+  `sample/sample_manifest_pre_ki101.csv`; log in
+  `survey_four_arms_ki101.log`.
+
+  | arm | selected | 2D | 3D | unresolved | pool |
+  |---|---|---|---|---|---|
+  | UPENN-GBM | 24 | 12 | 12 | 0 | 207 |
+  | clinical-GBM | 24 | 7 | 17 | **3** (was 22) | 342 |
+  | MosMed-MS | 24 | 15 | 9 | 5 | 43 |
+  | clinical-MS | 24 | 12 | 12 | 1 | 82 |
+
+- **Why the survey could not see the fix.** `subject_acquisition` asked
+  `detect_modality` one series at a time, and since KI-101 part of stage 01's
+  classification lives outside the detector: an unmarked post-contrast T1 is
+  recognised only by comparing one session's T1 series against each other. The
+  survey now classifies every series of a subject, groups them by session date
+  the way `SessionGrouper` does, applies the production
+  `promote_unmarked_postcontrast` to each group, and only then picks the
+  reference modality. The stage 01 module is loaded once and kept: the detector
+  and the promotion are two halves of one rule and must not drift apart.
+- **Measured against the previous survey, across all 674 subjects: 19 labels
+  changed, every one of them `unresolved -> 3D`, every one in clinical-GBM.**
+  Nothing else moved — which is what makes the redraw attributable to one cause.
+- **The pool grew along one stratum only.** The post-contrast series *is* the
+  thin 3D volume; the pre-contrast one is the thick 2D slab. So clinical-GBM
+  went 313 -> 332 in 3D and stayed at **7** in 2D. The seven-subject caveat in
+  §3.1 survives the fix untouched.
+- **A same-seed draw is not a same draw.** The 19 recovered subjects lengthen
+  the 3D list, so `random.sample` picks differently: 11 of clinical-GBM's 24
+  changed, and only **one** of the 19 recovered subjects was itself drawn. The
+  other three arms are identical subject for subject. Reproducibility rests on
+  (seed, pool), not on the seed.
+- **Second parity gap, found on the way and fixed: the survey built its
+  `ModalityDetector` with no `scoring_config`**, so the pipeline's anatomy and
+  sequence exclusions (spine, cervical, pituitary, orbit, neck; diffusion,
+  perfusion) were empty — a cervical T1 was eligible to become the series an MS
+  subject is labelled by. Measured: passing the config changed **no label on
+  any arm**, so it is a latent hazard closed rather than a correction, and the
+  sample's numbers owe nothing to it.
+- **Cost: the survey is now linear in subject size, not in depth to the first
+  hit.** A session-level question needs every series, so the early return is
+  gone. SibBMS `P030737` — a viewer-CD export with 272 directories and 20 049
+  files, bundled JRE included — took about fifteen minutes on its own.
+- **Next:** the logged timing run still has an empty `seconds` column in
+  `tool_matrix.csv` on all 60 rows, while §3.2 quotes per-volume cost as
+  measured and §4.3 cannot be written without it. Then the sweep over the four
+  arms.
+
 ## 2026-12-25 (the real sample, on the real cohorts — four arms, not five)
 
 - **Done:** the sample §3.1 needs, drawn on barguzin in one run
