@@ -3,6 +3,56 @@
 Updated at the end of each working session: date · done · blockers · next step.
 Tracks actual vs estimated timeline (estimate: 6–8 weeks part-time).
 
+## 2026-12-28, later (the timing run: `seconds` filled, and two findings)
+
+- **Done:** `tool_matrix.csv` has all 60 rows timed. The CSV was rebuilt by an
+  actual re-strip of all five tools over the same twelve atlas-space heads, in
+  `brain-lesion-web:ss-research`; log `ss_experiment/matrix_timing.log`, the
+  pre-run state kept as `tool_matrix_pre_timing.csv` and `masks_pre_timing/`.
+
+  | tool | median | range | spread | device |
+  |---|---|---|---|---|
+  | mni_mask | 0.5 s | 0.5–0.6 | 1.2× | CPU |
+  | deepbet | 2.9 s | 2.3–4.4 | 1.9× | CPU |
+  | bet | 4.2 s | **2.4–11.8** | **4.9×** | CPU |
+  | synthstrip | 4.6 s | 4.4–6.0 | 1.4× | CPU |
+  | hdbet | 41.4 s | 41.1–45.7 | 1.1× | GPU |
+
+- **The production container cannot run deepbet.** `mri_ai_service-web-1` runs
+  `brain-lesion-web:demo`, a build predating the deepbet line in
+  `web.Dockerfile`; `is_available()` is False there and True in `ss-research`.
+  Not a benchmark problem — the matrix runs in the research image — but stage 05
+  could not fall back to deepbet on the deployed stack today.
+- **HD-BET went 15.3 s -> 41.4 s, and it is a deliberate trade, not a
+  regression.** `e8ceffc1` (2026-10-12) replaced HD-BET's CLI with
+  `hdbet_runner.py` at one worker after stage 05 was OOM-killed on SibBMS
+  ses-005/006: ~13 torch processes and 5.1 GB became one worker and ~2 GB. The
+  commit measured memory, not time; this run measures the time, 2.7×. The
+  commit's "bit-identical mask" is **almost** right: one voxel differs out of
+  1 380 262. Two runs in the same configuration gave the same SHA-256, so the
+  voxel belongs to the call-path change, not to GPU nondeterminism.
+- **My first explanation was wrong and the check killed it.** I expected PTX JIT
+  for Blackwell (sm_120) in a newer image. Both images carry the same torch
+  2.11.0+cu128 with sm_120 in `get_arch_list()` against a device capability of
+  (12, 0). The answer was in `git log`, not in the GPU.
+- **BET's run time separates its good masks from its bad ones, with no
+  overlap.** Eight runs that passed validation: 2.4–4.8 s. Four rejected or
+  flagged: 5.8–11.8 s. The same split, on the same subjects, in September's run
+  three months earlier and a different image. The volumes explain it — the two
+  slowest produced 2956 and 1946 ml against a normal ~1500, so BET kept skull
+  and neck, and a larger grown region costs more time. Cost and error share a
+  cause, which makes run time a free screening signal **for this tool**. n=12,
+  one cohort: an observation to test on the §3.1 sample, and the reason §4.3
+  now names its axes and this hypothesis.
+- **Everything except HD-BET is bit-identical across runs**; the only verdict
+  that moved (`sub-021` hdbet, 1125.3 ml) moved because the December gate
+  recalibration raised `DEFAULT_REVIEW_MIN_ML` from 900 to 1200, not because
+  anything about the mask changed.
+- **Next:** `performance_scatter.png` for §4.3 — nothing generates it yet;
+  `analyze_matrix.py` computes consensus DSC only and never reads `seconds`.
+  Then the sweep over the four arms, which rebuilds the heads under the current
+  stage 05 registration (these twelve predate `8d68bae`).
+
 ## 2026-12-28 (the sample redrawn: the pool grew, the sample reshuffled)
 
 - **Done:** the session-level t1c promotion (KI-101) is now part of the survey,

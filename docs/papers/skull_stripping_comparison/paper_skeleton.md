@@ -125,10 +125,46 @@ the skull-stripping task specifically:
 <<Table: tool, year, type, install, tuned params. From manifests.>>
 
 Implemented as of 2026-09-15: BET (FSL), HD-BET, SynthStrip, deepbet, MNI mask
-(strict and loose — a baseline rather than a competitor). Measured cost per volume in the project's own container on the
-dropbox_33 subjects: deepbet 2–3 s (CPU), SynthStrip 4 s (CPU), BET 5 s (CPU),
-HD-BET 15 s (GPU), MNI mask 0.5 s. deepbet is the only learned tool whose
-weights ship inside its wheel; the others download or mount them.
+(strict and loose — a baseline rather than a competitor). deepbet is the only
+learned tool whose weights ship inside its wheel; the others download or mount
+them.
+
+**Cost per volume** was measured on 2026-12-28 over twelve dropbox_33 subjects
+in atlas space, one run per (tool, subject) pair, on an RTX 5070 Ti Laptop:
+
+| Tool | Median | Range | Spread | Device |
+|---|---|---|---|---|
+| MNI mask | 0.5 s | 0.5–0.6 | 1.2× | CPU |
+| deepbet | 2.9 s | 2.3–4.4 | 1.9× | CPU |
+| BET | 4.2 s | **2.4–11.8** | **4.9×** | CPU |
+| SynthStrip | 4.6 s | 4.4–6.0 | 1.4× | CPU |
+| HD-BET | 41.4 s | 41.1–45.7 | 1.1× | GPU |
+
+The measurement includes process start and model load, because stage 05 invokes
+each tool as one subprocess per volume: this is the cost the pipeline pays, not
+a steady-state cost.
+
+**HD-BET's cost follows from a memory trade, not from the model.** Until October
+2026 the tool was called through its own CLI, which forked about thirteen torch
+processes for one file and held 5.1 GB; a volume then cost 15 s. After stage 05
+began running out of memory on 3D 0.35 mm sessions, the call was replaced by a
+single-worker runner around the same predictor: 5.1 GB down to roughly 2 GB, at
+2.7× the time. The mask is all but unchanged — one voxel differs out of
+1,380,262. Within one configuration the tool is bit-reproducible (two runs, same
+SHA-256), so that voxel is attributable to the change of call path. The pipeline
+chose memory, which is right for batch processing; the comparison needs the
+caveat that 41 s describes the pipeline's configuration rather than HD-BET as
+such.
+
+**BET is the only tool with a wide spread**, and the spread is not noise: the
+eight runs that passed validation fell within 2.4–4.8 s, while the four rejected
+or flagged ones took 5.8–11.8 s, with no overlap. The measurement was repeated
+three months apart in different images — same split, same subjects. The volumes
+explain it: the slowest runs produced masks of 2956 and 1946 ml against a normal
+~1500, i.e. BET kept skull and neck, and the larger the region it grows, the
+longer it computes. Cost and error share one cause. On twelve subjects of one
+cohort this is an observation rather than a result; it is to be tested on the
+full §3.1 sample.
 
 Two further candidates were considered and excluded, and the reasons differ.
 
@@ -313,6 +349,9 @@ in a way volume and component gates barely see — the catastrophe gates catch 1
 ### 4.1 Per-tool quality (table) <<auto from analyze_matrix.py>>
 ### 4.2 Tool × dataset interaction (heatmap) <<dsc_heatmap_tool_x_dataset.png>>
 ### 4.3 Performance vs quality trade-off <<performance_scatter.png>>
+<<Axes: cost per volume (§3.2) against DSC to the leave-one-out consensus
+(`consensus_dsc.csv`). Test §3.2's observation on the full sample: for BET,
+run time separates passing from failing masks with no overlap.>>
 ### 4.4 Leakage / over-stripping <<leakage_comparison.png>>
 ### 4.5 Qualitative examples <<visual_examples/>>
 ### 4.6 Statistical tests <<from statistical_analysis.ipynb>>
