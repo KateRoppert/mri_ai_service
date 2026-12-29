@@ -151,6 +151,8 @@ git commit -m "feat(ss): фермы символьных ссылок на 96 с
 
 **Интерфейсы:**
 - Потребляет: `preprocessing_steps.reorient.process_subject_reorient(subject_dir, output_dir, modalities, target_orientation="LPS")`
+  — умолчание функции `LPS`, но обе рабочие машины настроены на **`LAS`**,
+  поэтому ориентация берётся из живого конфига, а не из умолчания;
   и `preprocessing_steps.bias_correction.process_subject_bias_correction(subject_dir, output_dir, modalities, params, temp_dir=None, max_spacing_mm=None)`.
   Оба принимают **каталог `anat`** и выводят в BIDS-зеркало.
 - Отдаёт: `native_head(run_dir, subject, session, out_dir, config_path, modality="t1") -> Path`
@@ -174,7 +176,7 @@ def test_a_volume_already_coarser_than_the_limit_keeps_its_grid(tmp_path):
 
 - [ ] **Шаг 3: Реализовать `native_head(...) -> Path`**
 
-Порядок строго продакшн-овый: `process_subject_reorient` в LPS, затем
+Порядок строго продакшн-овый: `process_subject_reorient` в ориентацию из конфига, затем
 `process_subject_bias_correction` с `max_spacing_mm` из
 `steps.registration.params.max_registration_spacing_mm` живого конфига
 (умолчание 1.0). Параметры N4 — из `steps.bias_correction.params` того же
@@ -419,7 +421,7 @@ ADD-5 — за вопрос, есть ли в этих признаках сиг
 
 - [ ] **Шаг 1: §3.5 — вход обхода**
 
-Переписать: нативный объём после reorient в LPS и N4 на копии ≤1 мм, то есть
+Переписать: нативный объём после reorient в ориентацию из конфига (на обеих машинах `LAS`) и N4 на копии ≤1 мм, то есть
 то, что этап 05 передаёт стрипперу с 14.10.2026. Сказать, что прежняя матрица
 на двенадцати субъектах относится к атласному пространству и потому с новой не
 сопоставима.

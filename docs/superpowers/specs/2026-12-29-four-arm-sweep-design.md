@@ -197,7 +197,7 @@ UPENN нужен).
 воспроизводит то, что этап 05 делает до стриппинга, потому что сам этап это
 удаляет. Два шага, оба из продакшн-кода, не копии:
 
-1. reorient (`preprocessing_steps/reorientation.py`),
+1. reorient (`preprocessing_steps/reorient.py`), ориентация из конфига,
 2. N4 (`preprocessing_steps/bias_correction.py`) с параметрами живого
    `preprocessing_config.yaml`.
 
