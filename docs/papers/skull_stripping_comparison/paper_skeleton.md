@@ -13,9 +13,13 @@
   prior art ranks strippers on glioma (Thakur 2020) but not on MS or a combined clinical cohort,
   and never *selects* among competing tools.
 - Contributions:
-  (1) a **manifest-driven, lesion-type-aware selection component** for skull stripping built as a
+  (1) a **lesion-type-aware selection component** for skull stripping built as a
       **cascade of validated stripper agents** (fault-tolerant: unavailable/invalid → next agent;
-      mask-integrity validation gates each step) — MAS-ready, reusable (the headline contribution);
+      mask-integrity validation gates each step) — MAS-ready, reusable (the headline
+      contribution). Selection here is made on a feature known **before** the run: lesion type,
+      two or three values, a lookup table in the manifest. Routing each subject by the
+      characteristics of **its own image** is not claimed in this work — its feasibility is
+      examined in §4.8 and the router itself is deferred;
   (2) the first **combined GBM + MS** comparison on a **heterogeneous clinical multi-center**
       cohort, including the under-studied MS arm;
   (3) a **cost/quality** analysis (GPU DL tools vs a dilated atlas mask) for production deployment;
@@ -394,7 +398,17 @@ run time separates passing from failing masks with no overlap.>>
 - Recommended 2 production winners + parameters.
 
 ## 6. Conclusion
-<<Two winners, when to use which, future work.>>
+<<Two winners, when to use which.>>
+
+**Next step: runtime selection from image characteristics.** This work routes by lesion
+type, a coarse feature but one known in advance. §4.8 asks whether there is signal in the
+characteristics of the image itself (the eight stage 04 quality metrics, acquisition kind,
+lesion type) — that is, whether the winning tool is predictable per patient. A positive
+answer makes a learned router worth building; it is not built on the §3.1 sample, because 96
+observations against ten features would overfit, and such a router needs an order of
+magnitude more subjects. A separate strand is a hardware-aware policy: each tool's cost is
+measured (§3.2), and on weak hardware a choice between tools of comparable quality should
+fall to the cheaper one. Neither is claimed here.>>
 
 ## References
 <<From literature_notes.md.>>
