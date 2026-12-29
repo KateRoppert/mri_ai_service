@@ -45,11 +45,21 @@ class Arm(NamedTuple):
 
     `exclude` names first-level directories to skip, which is not a nicety:
     the clinical delivery has the public UPENN cohort filed inside it.
+
+    `extra_roots` is for an arm that physically lives in more than one place,
+    each entry a `(relative path, depth)` pair. The clinical glioblastoma arm
+    is one: 85 KA subjects sit in the shared delivery at depth 2, and
+    KA117-KA152 sit beside it at depth 1, because `from_dropbox` belongs to
+    `root:storage` and the group has no write bit. The depth travels with its
+    own root rather than in a second parallel tuple — a root added without its
+    depth would otherwise take the wrong one silently, and a cohort that comes
+    out short reads as success.
     """
     relative: str
     lesion_type: str
     depth: int
     exclude: FrozenSet[str] = frozenset()
+    extra_roots: Tuple[Tuple[str, int], ...] = ()
 
 
 DATASETS = {
@@ -66,12 +76,24 @@ DATASETS = {
 # Depth 2 for the clinical arm because the delivery groups subjects by the
 # two-letter family directory; everything else lists subjects directly.
 DATASETS_FULL = {
-    # Two identical copies of the public cohort exist, `from_dropbox/UPENN`
-    # and `from_dropbox/dicom/UPENN` — same 207 subjects, 13 GB each. The arm
-    # reads the first; the clinical arm below must skip the second.
-    "UPENN-GBM": Arm("from_dropbox/UPENN", "glioblastoma", 1),
+    # The whole public cohort, 630 subjects, as downloaded from TCIA. Two
+    # partial copies of 207 also sit on the machine (`from_dropbox/UPENN` and
+    # `from_dropbox/dicom/UPENN`, identical, 13 GB each); every survey up to
+    # 2026-12-28 read one of them while the full download was already there.
+    # The full copy is richer per subject — 1501 files against 508 on
+    # UPENN-GBM-00022, since it keeps spectroscopy and perfusion series that
+    # `sequence_exclude` drops — and it covers all 247 subjects of the
+    # external metrics table, which the working copy did not. Sessions are
+    # named `MM-DD-YYYY-...`, which `parse_date_from_series_name` handles.
+    "UPENN-GBM": Arm("nbia/nbia/manifest-1669766397961/UPENN-GBM",
+                     "glioblastoma", 1),
+    # The clinical delivery, plus the 33 subjects that lived only on the
+    # laptop until 2026-12-29. They sit beside the delivery rather than inside
+    # it because `from_dropbox` belongs to `root:storage` with no group write
+    # bit; the arm therefore reads two roots at two depths.
     "clinical-GBM": Arm("from_dropbox/dicom", "glioblastoma", 2,
-                        exclude=frozenset({"UPENN"})),
+                        exclude=frozenset({"UPENN"}),
+                        extra_roots=(("Med_test/KA_117_152", 1),)),
     "MosMed-MS": Arm("MosMed_Sclerosis/SCLEROSIS21_172/SCLEROSIS21_172",
                      "multiple_sclerosis", 1),
     "clinical-MS": Arm("SibBMS/MS", "multiple_sclerosis", 1),
