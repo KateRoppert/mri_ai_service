@@ -18,9 +18,26 @@ at once:
     *other* tools, and that needs every tool's mask;
   * the first rows of the benchmark table itself.
 
-Input is the atlas-space skull-on volume rebuilt by `atlas_space.py`, which is
-exactly what Stage 05 hands its stripper: registration has happened, stripping
-has not. No Stage 05 re-run is needed.
+Input is whichever volume the tools are to be judged on, and that changed under
+this script's feet. Until 2026-10-14 stage 05 stripped **after** registration,
+so the atlas-space volume `atlas_space.py` rebuilds was exactly what a stripper
+received. Since then the default is `before_registration`: stripping happens in
+native space and the registration that follows is brain-to-brain, so what the
+tool sees is the native volume `native_space.py` rebuilds, and no atlas-space
+volume exists at that moment at all.
+
+`--space native` (the default) therefore measures production; `--space atlas`
+is kept because the twelve-subject matrix of §3.2 lives there and the external
+metrics table is in MNI152 too. Every row records which space it came from: the
+two are not comparable, and a matrix that does not say which is which invites
+them to be averaged.
+
+HD-BET is measured under both configurations by default. Production runs with
+test-time augmentation off since KI-102, a decision taken on twelve
+glioblastoma subjects in atlas space; `--hdbet-tta both` settles it on both
+lesion types. The two appear as separate tools, `hdbet` and `hdbet_notta`,
+because the CSV merges on (subject, session, tool) and a shared name would make
+one silently replace the other.
 
 Tool parameters come from the live `preprocessing_config.yaml` rather than
 being restated here, so the comparison reflects the settings production
@@ -28,11 +45,15 @@ actually uses. Each tool reads the shared `tool_params` block and ignores keys
 that are not its own — the same contract Stage 05 relies on.
 
 Usage (inside the web container — that is where FSL, FreeSurfer and HD-BET
-live):
+live; note that `docker exec -u uid:gid` carries only the primary group, so a
+cohort under a group-readable directory needs that group as the primary one):
     python run_tool_matrix.py \
-        --run-dir    /path/to/run \
+        --run-dir /path/to/run \
+        --out-dir /path/to/matrix          # --space native, subjects from the run
+    python run_tool_matrix.py --space atlas \
+        --run-dir /path/to/run \
         --traces-dir /path/to/traces \
-        --out-dir    /path/to/matrix
+        --out-dir /path/to/matrix
 """
 
 import argparse
@@ -42,6 +63,7 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 import nibabel as nib
 import numpy as np
@@ -52,12 +74,39 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from atlas_space import DEFAULT_ATLAS, alignment_ok, head_paths, to_atlas_space  # noqa: E402
+from native_space import native_head  # noqa: E402
 from scripts.preprocessing_steps.skull_stripping.dispatcher import STRIPPERS  # noqa: E402
 from scripts.preprocessing_steps.skull_stripping.validation import validate_mask  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_TOOLS = ["hdbet", "synthstrip", "bet", "mni_mask"]
+DEFAULT_TOOLS = ["hdbet", "synthstrip", "bet", "deepbet", "mni_mask"]
+
+# Which spaces a row can be measured in. `native` is what stage 05 hands its
+# stripper since 2026-10-14 (strip before registration); `atlas` is the older
+# arrangement, kept because the twelve-subject matrix of §3.2 lives there and
+# the external metrics table is in MNI152 too.
+SPACES = ("native", "atlas")
+
+# HD-BET under both configurations. The name and the flag are spelled here
+# once: a name chosen in the runner beside a flag chosen in the row would
+# drift, and the merge key is (subject, session, tool) — two configurations
+# sharing a name silently replace each other.
+HDBET_RUNS = {
+    "on": [("hdbet", False)],
+    "off": [("hdbet_notta", True)],
+    "both": [("hdbet", False), ("hdbet_notta", True)],
+}
+
+
+def hdbet_runs(choice: str):
+    """[(tool name, disable_tta)] for `--hdbet-tta`."""
+    try:
+        return list(HDBET_RUNS[choice])
+    except KeyError:
+        raise ValueError(
+            f"неизвестная конфигурация TTA {choice!r}; есть: "
+            f"{', '.join(sorted(HDBET_RUNS))}") from None
 
 # Columns beyond the identifying ones. Fixed order so the CSV stays diffable
 # across runs and a new metric cannot silently reshuffle existing columns.
@@ -81,6 +130,25 @@ def subjects_from_traces(traces_dir: Path):
     for trace_file in sorted(traces_dir.glob("*.json")):
         trace = json.loads(trace_file.read_text())
         yield trace["subject"], trace["session"]
+
+
+def subjects_for(run_dir: Path, traces_dir, space: str, modality: str = "t1"):
+    """(subject, session) pairs to measure, from wherever this space has them.
+
+    A cascade trace is written *after* stripping — which is the thing the
+    sweep measures — so a native-space sweep has none to read and takes its
+    subjects from the run itself. The atlas path keeps reading traces, so the
+    twelve-subject matrix stays re-derivable.
+    """
+    if space not in SPACES:
+        raise ValueError(
+            f"неизвестное пространство {space!r}; есть: {', '.join(SPACES)}")
+    if space == "native":
+        import native_space
+        return native_space.subjects_from_run(run_dir, modality)
+    if traces_dir is None:
+        raise ValueError("для пространства atlas нужен --traces-dir")
+    return list(subjects_from_traces(Path(traces_dir)))
 
 
 def prepare_head(run_dir: Path, subject: str, session: str, modality: str,
@@ -110,7 +178,9 @@ def prepare_head(run_dir: Path, subject: str, session: str, modality: str,
 
 
 def run_one(tool: str, head_path: Path, out_dir: Path, tool_params: dict,
-            subject: str, session: str, metrics_only: bool = False) -> dict:
+            subject: str, session: str, metrics_only: bool = False,
+            space: str = "native", stripper_name: Optional[str] = None,
+            extra_params: Optional[dict] = None) -> dict:
     """One tool on one subject. Failures are recorded, not raised: a tool that
     cannot run on a subject is itself a benchmark result.
 
@@ -118,7 +188,12 @@ def run_one(tool: str, head_path: Path, out_dir: Path, tool_params: dict,
     again — what you want after changing a metric or a threshold, since a
     re-strip would also re-measure timing on a differently loaded machine.
     """
-    row = {"subject": subject, "session": session, "tool": tool}
+    # `tool` is the row's identity (hdbet vs hdbet_notta); `stripper_name` is
+    # which stripper actually runs. They differ only where one tool is measured
+    # under two configurations, and keeping them apart is what stops the two
+    # rows from sharing a merge key and overwriting each other.
+    stripper_name = stripper_name or tool
+    row = {"subject": subject, "session": session, "tool": tool, "space": space}
     stripped = out_dir / tool / f"{subject}_{session}_stripped.nii.gz"
     mask = out_dir / tool / f"{subject}_{session}_mask.nii.gz"
 
@@ -135,7 +210,7 @@ def run_one(tool: str, head_path: Path, out_dir: Path, tool_params: dict,
         row["review_flags"] = ";".join(check["review_flags"])
         return row
 
-    stripper = STRIPPERS[tool]()
+    stripper = STRIPPERS[stripper_name]()
     if not stripper.is_available():
         row.update(success=False, error="tool not available on this machine",
                    seconds=0.0)
@@ -144,7 +219,8 @@ def run_one(tool: str, head_path: Path, out_dir: Path, tool_params: dict,
     mask.parent.mkdir(parents=True, exist_ok=True)
 
     start = time.perf_counter()
-    result = stripper.strip(head_path, stripped, mask, tool_params)
+    result = stripper.strip(head_path, stripped, mask,
+                            {**tool_params, **(extra_params or {})})
     row["seconds"] = round(time.perf_counter() - start, 2)
 
     if not result.get("success"):
@@ -169,8 +245,17 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--traces-dir", type=Path, required=True)
+    parser.add_argument("--traces-dir", type=Path, default=None,
+                        help="Only for --space atlas; native takes its "
+                             "subjects from the run itself")
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--space", default="native", choices=SPACES,
+                        help="What the tools are measured on: the native "
+                             "volume stage 05 hands its stripper (default), "
+                             "or the older atlas-space volume")
+    parser.add_argument("--hdbet-tta", default="both",
+                        choices=sorted(HDBET_RUNS),
+                        help="HD-BET configurations to measure")
     parser.add_argument("--tools", nargs="+", default=DEFAULT_TOOLS)
     parser.add_argument("--modality", default="t1")
     parser.add_argument("--atlas", type=Path, default=DEFAULT_ATLAS)
@@ -190,21 +275,43 @@ def main():
     tool_params = load_tool_params(args.config)
     logger.info("Tool params from %s: %s", args.config.name, tool_params)
 
-    heads_dir = args.out_dir / "heads"
+    heads_dir = args.out_dir / ("heads" if args.space == "atlas"
+                                else "heads_native")
     masks_dir = args.out_dir / "masks"
     rows = []
 
-    for subject, session in subjects_from_traces(args.traces_dir):
+    try:
+        subjects = subjects_for(args.run_dir, args.traces_dir, args.space,
+                                args.modality)
+    except ValueError as exc:
+        parser.error(str(exc))
+    logger.info("%d subjects in %s space", len(subjects), args.space)
+
+    # One row per configuration, not per stripper: HD-BET is measured twice.
+    planned = []
+    for tool in args.tools:
+        if tool == "hdbet":
+            planned.extend((name, "hdbet", {"disable_tta": off})
+                           for name, off in hdbet_runs(args.hdbet_tta))
+        else:
+            planned.append((tool, tool, {}))
+
+    for subject, session in subjects:
         try:
-            head = prepare_head(args.run_dir, subject, session, args.modality,
-                                args.atlas, heads_dir)
+            if args.space == "native":
+                head = native_head(args.run_dir, subject, session, heads_dir,
+                                   args.config, args.modality)
+            else:
+                head = prepare_head(args.run_dir, subject, session,
+                                    args.modality, args.atlas, heads_dir)
         except (FileNotFoundError, RuntimeError) as exc:
             logger.warning("%s: skipped — %s", subject, exc)
             continue
 
-        for tool in args.tools:
+        for tool, stripper_name, extra in planned:
             row = run_one(tool, head, masks_dir, tool_params, subject, session,
-                          args.metrics_only)
+                          args.metrics_only, space=args.space,
+                          stripper_name=stripper_name, extra_params=extra)
             rows.append(row)
             if row.get("success"):
                 # A hard rejection carries no review flags, so printing only
@@ -232,7 +339,8 @@ def write_csv(csv_path: Path, rows: list):
     was added to an existing matrix, and the only reason it was recoverable
     is that the masks themselves were still on disk.
     """
-    columns = (["subject", "session", "tool", "success", "error", "seconds"]
+    columns = (["subject", "session", "tool", "space", "success", "error",
+                "seconds"]
                + METRIC_COLUMNS + ["valid", "reason", "review_flags"])
     merged = {}
     if csv_path.exists():

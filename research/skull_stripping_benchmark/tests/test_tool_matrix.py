@@ -188,3 +188,108 @@ def test_write_csv_replaces_a_rerun_of_the_same_cell(tmp_path: Path):
 
     assert len(rows) == 1
     assert rows[0]["mask_volume_ml"] == "1450"
+
+
+# --- Space and the two HD-BET configurations -------------------------------
+#
+# Since 2026-10-14 stage 05 strips before registration, so the volume a tool
+# receives is native, not atlas-space. The matrix therefore has to say which
+# space a row was measured in, and the sweep runs HD-BET twice — with the
+# augmentation production turned off (KI-102) and without it — to settle on
+# both lesion types what twelve glioblastoma subjects could not.
+
+
+def test_the_no_tta_run_is_a_row_of_its_own_not_an_overwrite(tmp_path: Path):
+    """Merge key is (subject, session, tool). Two configurations of one tool
+    must differ in `tool`, or the second silently replaces the first — which
+    is how 48 rows were lost when deepbet was appended."""
+    csv_path = tmp_path / "tool_matrix.csv"
+    run_tool_matrix.write_csv(csv_path, [_row("sub-001", "hdbet", 1400),
+                                         _row("sub-001", "hdbet_notta", 1403)])
+
+    import csv as _csv
+    with csv_path.open() as handle:
+        rows = list(_csv.DictReader(handle))
+
+    assert len(rows) == 2
+    assert {r["tool"] for r in rows} == {"hdbet", "hdbet_notta"}
+
+
+def test_every_row_records_the_space_it_was_measured_in(tmp_path: Path):
+    """Atlas-space rows (the twelve-subject matrix) and native-space rows (the
+    sweep) are not comparable; a matrix that does not say which is which
+    invites them to be averaged together."""
+    csv_path = tmp_path / "tool_matrix.csv"
+    run_tool_matrix.write_csv(csv_path, [{**_row("sub-001", "hdbet", 1400),
+                                          "space": "native"}])
+
+    import csv as _csv
+    with csv_path.open() as handle:
+        rows = list(_csv.DictReader(handle))
+
+    assert "space" in rows[0]
+    assert rows[0]["space"] == "native"
+
+
+def test_hdbet_configurations_are_named_once_and_shared(tmp_path: Path):
+    """The tool name and its `disable_tta` must not be spelled in two places:
+    a name set in the runner and a flag set in the row would drift."""
+    assert run_tool_matrix.hdbet_runs("on") == [("hdbet", False)]
+    assert run_tool_matrix.hdbet_runs("off") == [("hdbet_notta", True)]
+    assert run_tool_matrix.hdbet_runs("both") == [("hdbet", False),
+                                                  ("hdbet_notta", True)]
+
+
+def test_subjects_come_from_the_run_when_there_are_no_traces(tmp_path: Path):
+    """A cascade trace is written after stripping, which is what the sweep
+    measures — so for a native-space sweep there are none to read."""
+    anat = tmp_path / "nifti" / "sub-001" / "ses-001" / "anat"
+    anat.mkdir(parents=True)
+    (anat / "sub-001_ses-001_t1.nii.gz").write_bytes(b"")
+
+    assert run_tool_matrix.subjects_for(tmp_path, None, "native") == [
+        ("sub-001", "ses-001")]
+
+
+def test_an_unknown_space_is_refused_rather_than_defaulted():
+    with pytest.raises(ValueError, match="nowhere"):
+        run_tool_matrix.subjects_for(Path("/tmp"), None, "nowhere")
+
+
+def test_the_column_order_is_fixed_so_the_csv_stays_diffable(tmp_path: Path):
+    """A metric added in the middle would reshuffle every existing column and
+    make two matrices impossible to diff."""
+    csv_path = tmp_path / "tool_matrix.csv"
+    run_tool_matrix.write_csv(csv_path, [_row("sub-001", "hdbet", 1400)])
+
+    header = csv_path.read_text().splitlines()[0].split(",")
+
+    assert header[:7] == ["subject", "session", "tool", "space", "success",
+                          "error", "seconds"]
+    assert header[-3:] == ["valid", "reason", "review_flags"]
+
+
+def test_hdbet_tta_off_alone_produces_only_the_notta_row():
+    assert [name for name, _ in run_tool_matrix.hdbet_runs("off")] == [
+        "hdbet_notta"]
+
+
+def test_an_unknown_tta_choice_is_refused_rather_than_defaulted():
+    with pytest.raises(ValueError, match="sometimes"):
+        run_tool_matrix.hdbet_runs("sometimes")
+
+
+def test_the_atlas_space_still_needs_its_traces(tmp_path: Path):
+    """Falling back to the run would silently measure a different cohort."""
+    with pytest.raises(ValueError, match="traces"):
+        run_tool_matrix.subjects_for(tmp_path, None, "atlas")
+
+
+def test_a_row_name_is_not_required_to_be_a_stripper():
+    """`hdbet_notta` is a row identity; the stripper behind it is `hdbet`.
+    Checking row names against STRIPPERS would reject the sweep's own plan."""
+    from scripts.preprocessing_steps.skull_stripping.dispatcher import STRIPPERS
+
+    names = [name for name, _ in run_tool_matrix.hdbet_runs("both")]
+    assert "hdbet_notta" in names
+    assert "hdbet_notta" not in STRIPPERS
